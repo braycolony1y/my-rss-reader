@@ -529,6 +529,10 @@
                     style="background-image: url('/public/astronaut.png'); background-size: contain; background-repeat: no-repeat; background-position: center bottom;">
                 </div>
             </div>
+            <div x-show="sidebarExpanded || isMobile" class="px-4 pb-4 flex flex-wrap gap-3 text-xs">
+                <button type="button" class="underline" @click="logout()">Sign out</button>
+                <button type="button" class="underline" x-show="!authLegacy" @click="logout(true)">Sign out everywhere</button>
+            </div>
         </div>
 
 

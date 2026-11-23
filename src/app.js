@@ -1,8 +1,13 @@
 import * as summaryEngine from '../summary-engine.js';
 import { registerFilterLogRoutes } from './smart/prefilter/log-routes.js';
 import { sourceCooldown } from './articles/source-cooldown.js';
-import { acquireOpenCliBrowserOriginLease, releaseOpenCliBrowserOriginLease, startVozWarmTab } from './opencli-reader.js';
+import { acquireOpenCliBrowserOriginLease, releaseOpenCliBrowserOriginLease, revealOpenCliReaderVerification, startVozWarmTab } from './opencli-reader.js';
 import { authMiddleware } from './middleware/auth.js';
+import { loadSessionAuth } from './auth/session.js';
+import { createRemoteViewTickets } from './remote-view/tickets.js';
+import { createX11VncBridge } from './remote-view/bridge.js';
+import { createRemoteViewUpgrade } from './remote-view/upgrade.js';
+import { isRemoteVerificationPending, registerRemoteViewRoutes } from './routes/remote-view-routes.js';
 import { createPdfService } from './exports/pdf-service.js';
 import { registerPdfRoutes } from './routes/pdf-routes.js';
 import { isVozThreadUrl } from './voz-thread-state.js';
@@ -58,7 +63,7 @@ import { isSmartRefreshActive } from './smart/refresh/coordination.js';
 
 // Construct one owner per subsystem. Deferred callbacks below connect the
 // Smart engine and feed ingestion without module cycles or duplicate state.
-export async function createApplication({ isMainModule = false, databaseStore } = {}) {
+export async function createApplication({ isMainModule = false, databaseStore, sessionDataDir } = {}) {
     const config = loadConfiguration();
 
     const lifecycle = installProcessHandlers();
@@ -69,6 +74,17 @@ export async function createApplication({ isMainModule = false, databaseStore } 
     const database = databaseStore || createDatabaseStore();
 
     await database.initializeWriterLock(!process.env.SKIP_DB_LOCK && isMainThread && isMainModule);
+    const password = database.env.ADMIN_PASSWORD;
+    const legacyMode = process.env.RSS_AUTH_LEGACY_COOKIE;
+    if (!password) console.warn('[AUTH] ADMIN_PASSWORD is unset. Sign-in is disabled.');
+    else if (legacyMode === 'allow') console.warn('[AUTH] Legacy cookie authentication is enabled. The auth=true cookie can be forged.');
+    const auth = await loadSessionAuth({
+        dataDir: sessionDataDir,
+        secret: process.env.RSS_SESSION_SECRET,
+        password,
+        legacyMode
+    });
+    http.app.locals.sessionAuth = auth;
     await sourceCooldown.initialize(database.env.RSS_DATA, { lazy: true });
 
     const logs = captureOperationalLogs();
@@ -76,6 +92,19 @@ export async function createApplication({ isMainModule = false, databaseStore } 
     const worker = createParserWorker();
 
     const progress = createArticleProgress();
+    const enabled = process.env.RSS_REMOTE_VIEW !== '0';
+    const allowedOrigins = process.env.RSS_ALLOWED_ORIGINS;
+    const tickets = createRemoteViewTickets();
+    const bridge = createX11VncBridge({ onArticleProgress: progress.onArticleProgress });
+    const remoteViewUpgrade = createRemoteViewUpgrade({
+        auth, tickets, bridge, enabled, allowedOrigins,
+        trustProxy: http.app.get('trust proxy fn'),
+        isPending: requestId => isRemoteVerificationPending(progress.articleFetchProgress.get(requestId))
+    });
+    registerRemoteViewRoutes({
+        app: http.app, progress, tickets, bridge, enabled, allowedOrigins,
+        revealVerification: revealOpenCliReaderVerification
+    });
 
     const cache = createArticleCache({
         env: database.env,
@@ -397,7 +426,8 @@ export async function createApplication({ isMainModule = false, databaseStore } 
         app: http.app,
         processStartTime: lifecycle.processStartTime,
         fetchHistory: logs.fetchHistory,
-        env: database.env,
+        auth,
+        allowedOrigins,
         manualSyncProgress: sync.manualSyncProgress,
         pruneOldEntries: logs.pruneOldEntries,
         systemLogs: logs.systemLogs,
@@ -519,6 +549,9 @@ export async function createApplication({ isMainModule = false, databaseStore } 
     return {
         app: http.app,
         port: config.PORT,
+        listenHost: config.LISTEN_HOST,
+        remoteViewUpgrade,
+        closeRemoteViews: bridge.closeAll,
         startBackgroundServices: async () => {
             startVozWarmTab();
             await boardCache.initialize();

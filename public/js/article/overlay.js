@@ -29,6 +29,12 @@ const ReaderArticleOverlay = {
                 overlayMethodPreferences: {},
                 overlayTryingMethod: false,
                 overlayMethodError: '',
+                remoteVerificationAvailable: null,
+                remoteVerificationOpen: false,
+                remoteVerificationState: '',
+                remoteVerificationViewOnly: false,
+                remoteVerificationFit: true,
+                remoteVerificationRetried: false,
 
                 articleFetchStrategyLabel(strategy) {
                     return ({
@@ -319,6 +325,7 @@ const ReaderArticleOverlay = {
                     const requestId = 'article-method-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
                     this.releaseArticleReaderSession();
                     this.overlayRequestId = requestId;
+                    this.remoteVerificationRetried = false;
                     this.overlayProgress = { message: 'Rejecting this result and choosing the next reader method…' };
                     if (this.overlayProgressInterval) clearInterval(this.overlayProgressInterval);
                     const updateProgress = async () => {
@@ -358,6 +365,7 @@ const ReaderArticleOverlay = {
                             if (this.overlayProgressInterval) clearInterval(this.overlayProgressInterval);
                             this.overlayProgressInterval = null;
                             this.overlayTryingMethod = false;
+                            ReaderPublisherVerification.finishRemote(this, requestId, Boolean(this.overlayMethodError));
                         }
                     }
                 },
@@ -390,6 +398,7 @@ const ReaderArticleOverlay = {
 
                 restoreArticleOverlay(snapshot, updateHistory = true) {
                     if (!snapshot?.overlayArticle) return;
+                    this.releaseArticleReaderSession();
                     ReaderOverlayLifecycle.cancel(this);
                     this.overlayRequestId = '';
                     this.articleOverlayOpen = true;
@@ -430,6 +439,9 @@ const ReaderArticleOverlay = {
                 },
 
                 releaseArticleReaderSession() {
+                    if (this.remoteVerificationOpen || this.overlayProgress?.publisherVerification) {
+                        ReaderPublisherVerification.closeRemote(this, { forget: true });
+                    }
                     if (!this.overlayRequestId) return;
                     fetch('/api/article-reader-session/close', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -547,6 +559,7 @@ const ReaderArticleOverlay = {
                     this.overlayMethodError = '';
                     this.setArticleCopyState('idle');
                     this.overlayRequestId = requestId;
+                    this.remoteVerificationRetried = options.remoteVerificationRetried === true;
                     this.overlayProgress = { message: 'Preparing article reader…' };
                     this.overlayArticle = { ...article };
                     if (this.cacheMember(article) && !isVoz) this.articleContentCache?.delete(this.articleReaderUrl(article)); // VOZ_KEEP_RAM_CACHE_V5
@@ -693,6 +706,7 @@ const ReaderArticleOverlay = {
                             if (this.overlayProgressInterval) clearInterval(this.overlayProgressInterval);
                             this.overlayProgressInterval = null;
                             this.isLoadingOverlay = false;
+                            ReaderPublisherVerification.finishRemote(this, requestId, Boolean(this.overlayError));
                         }
                     }
                 },

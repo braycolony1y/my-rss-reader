@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
+import { x11Env } from './x11-env.js';
 
 /*
  * Shared browser-profile health, fast-fail and auto-recovery helper.
@@ -359,10 +360,7 @@ export function createChromiumRestarter({
         // delete it from under a running browser.
         if (!pids.some(alive)) detail.removedLocks = removeStaleLocks(userDataDir, fsImpl);
 
-        const launchEnv = { ...env };
-        launchEnv.DISPLAY ||= ':0';
-        const xauth = path.join(os.homedir(), '.Xauthority');
-        if (!launchEnv.XAUTHORITY && fsImpl.existsSync(xauth)) launchEnv.XAUTHORITY = xauth;
+        const launchEnv = x11Env(env, filename => fsImpl.existsSync(filename));
         const child = spawn(command, [
             `--user-data-dir=${userDataDir}`,
             '--no-first-run', '--no-default-browser-check', '--disable-session-crashed-bubble',

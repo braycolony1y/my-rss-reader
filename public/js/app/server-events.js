@@ -7,6 +7,7 @@ const ReaderAppServerEvents = {
                 // APP_EVENT_STREAM_CLIENT_V1
                 serverEvents: null,
                 serverEventsConnected: false,
+                serverEventSessionTimer: null,
                 serverEventsFallbackTimer: null,
                 serverEventUserStateTimer: null,
 
@@ -28,8 +29,12 @@ const ReaderAppServerEvents = {
                     this.serverEvents =
                         source;
 
+                    let checkingSession = false;
                     const connected =
                         () => {
+                            if (this.serverEvents !== source) return;
+                            clearTimeout(this.serverEventSessionTimer);
+                            this.serverEventSessionTimer = null;
                             this.serverEventsConnected =
                                 true;
                         };
@@ -260,18 +265,31 @@ const ReaderAppServerEvents = {
                         if (this.selectedFilterType === 'board') this.fetchData(false, false, true);
                     });
 
-                    source.onerror =
-                        () => {
-                            this.serverEventsConnected =
-                                false;
-
-                            /*
-                             * EventSource reconnects automatically.
-                             */
-                        };
+                    source.onerror = () => {
+                        if (this.serverEvents !== source) return;
+                        this.serverEventsConnected = false;
+                        if (checkingSession || this.serverEventSessionTimer !== null) return;
+                        this.serverEventSessionTimer = setTimeout(async () => {
+                            this.serverEventSessionTimer = null;
+                            checkingSession = true;
+                            try {
+                                const response = await fetch('/api/session');
+                                const session = response.ok ? await response.json() : null;
+                                if (session?.authenticated === false && this.serverEvents === source && !this.serverEventsConnected) {
+                                    this.showLogin();
+                                }
+                            } catch {
+                                // Fetch and stream failures can both be transient.
+                            } finally {
+                                checkingSession = false;
+                            }
+                        }, 250);
+                    };
                 },
 
                 stopServerEvents() {
+                    clearTimeout(this.serverEventSessionTimer);
+                    this.serverEventSessionTimer = null;
                     clearTimeout(
                         this.serverEventUserStateTimer
                     );

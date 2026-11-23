@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import { isIP } from 'node:net';
 import { promisify } from 'util';
 import { execFile } from 'child_process';
 
@@ -17,6 +18,14 @@ export function loadConfiguration() {
     const execFileAsync = promisify(execFile);
 
     const PORT = process.env.PORT || 3000;
+    const LISTEN_HOST = process.env.RSS_LISTEN_HOST || undefined;
+    if (LISTEN_HOST && !isIP(LISTEN_HOST)) {
+        const hostname = LISTEN_HOST.replace(/\.$/, '');
+        const hostnameLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+        if (hostname.length > 253 || !hostname.split('.').every(label => hostnameLabel.test(label))) {
+            throw new Error('Invalid RSS_LISTEN_HOST: expected an IP address or hostname without spaces.');
+        }
+    }
 
     const CF_PROXY_BASE = 'https://rss-proxy.k1d.workers.dev/?url=';
 
@@ -43,6 +52,7 @@ export function loadConfiguration() {
         JINA_READER_BASE,
         BROWSER_HEADERS,
         CF_PROXY_BASE,
-        PORT
+        PORT,
+        LISTEN_HOST
     };
 }

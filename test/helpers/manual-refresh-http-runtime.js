@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import assert from 'node:assert/strict';
 import {createApplication} from '../../src/app.js';
 import {verifyManualRefreshHttp} from './manual-refresh-smoke.js';
 
@@ -14,13 +15,20 @@ globalThis.fetch = async url => {
     return new Response('<rss><channel><title>Manual refresh fixture</title><item><title>Recovered story</title>'
         + '<link>https://manual.example.test/article</link></item></channel></rss>');
 };
-const application = await createApplication();
+const application = await createApplication({ sessionDataDir: 'database_state' });
 const server = application.app.listen(0, '127.0.0.1');
 await new Promise((resolve, reject) => {server.once('listening', resolve); server.once('error', reject);});
 try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const login = await realFetch(base + '/api/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: process.env.ADMIN_PASSWORD })
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.getSetCookie()[0].split(';')[0];
     await verifyManualRefreshHttp(async (endpoint, {method = 'GET', body} = {}) => {
-        const response = await realFetch(`http://127.0.0.1:${server.address().port}${endpoint}`, {
-            method, headers: {Cookie: 'auth=true', 'Content-Type': 'application/json'},
+        const response = await realFetch(base + endpoint, {
+            method, headers: {Cookie: cookie, 'Content-Type': 'application/json'},
             ...(body ? {body: JSON.stringify(body)} : {})
         });
         return {status: response.status, data: await response.json()};

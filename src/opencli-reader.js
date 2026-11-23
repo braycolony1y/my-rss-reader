@@ -1620,6 +1620,7 @@ function createOpenCliReaderPool(origin) {
                 .catch(() => false)
                 .then(allowed => {
                     if (child.connected && pool.jobs.has(jobId)) {
+                        if (allowed) job.waitingForVerification = true;
                         child.send({
                             type: 'verification-decision',
                             jobId,
@@ -1627,6 +1628,12 @@ function createOpenCliReaderPool(origin) {
                         });
                     }
                 });
+            return;
+        }
+
+        if (message?.type === 'verification-ended' && job) {
+            job.waitingForVerification = false;
+            job.onVerificationEnd?.();
             return;
         }
 
@@ -1688,7 +1695,20 @@ function createOpenCliReaderPool(origin) {
     return pool;
 }
 
-export function runOpenCliReader(kwargs, canWait = () => false) {
+export function revealOpenCliReaderVerification(url, requestId) {
+    let pool;
+    try {
+        pool = openCliReaderPools.get(getOpenCliReaderOrigin({ url }));
+    } catch {
+        return;
+    }
+    if (!pool?.child.connected) return;
+    const job = [...pool.jobs.values()].find(entry => entry.waitingForVerification && entry.url === url
+        && (requestId === undefined || entry.requestId === requestId));
+    if (job) pool.child.send({ type: 'reveal-verification', jobId: job.jobId }, () => {});
+}
+
+export function runOpenCliReader(kwargs, canWait = () => false, { onVerificationEnd, requestId } = {}) {
     let origin;
 
     try {
@@ -1713,6 +1733,9 @@ export function runOpenCliReader(kwargs, canWait = () => false) {
             resolve,
             reject,
             canWait,
+            onVerificationEnd,
+            requestId,
+            url: kwargs.url,
             timer: null
         };
 
@@ -1743,6 +1766,8 @@ if (process.argv[2] === '--reader-pool-worker') {
     let shuttingDown = false;
     const queue = [];
     const verificationWaiters = new Map();
+    let waitingJobId = null;
+    let revealInFlight;
 
     const writeChunkToString = chunk =>
         Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '');
@@ -1765,6 +1790,21 @@ if (process.argv[2] === '--reader-pool-worker') {
 
         reply({ type: 'verification', jobId });
     });
+
+    async function revealActivePage() {
+        const target = activePage?.getActivePage();
+        if (!target || revealInFlight) return;
+        let timer;
+        try {
+            revealInFlight = activePage.selectTab(target);
+            await Promise.race([revealInFlight, new Promise(resolve => { timer = setTimeout(resolve, 5000); })]);
+        } catch {
+            // The reader can continue if its tab was closed or the bridge is unavailable.
+        } finally {
+            clearTimeout(timer);
+            revealInFlight = undefined;
+        }
+    }
 
     const closeReaderTabAndExit = async (code = 0) => {
         if (activePage) {
@@ -1815,7 +1855,17 @@ if (process.argv[2] === '--reader-pool-worker') {
                 command.func,
                 activePage,
                 kwargs,
-                () => askForVerification(jobId)
+                async () => {
+                    const allowed = await askForVerification(jobId);
+                    if (allowed) waitingJobId = jobId;
+                    return allowed;
+                },
+                {
+                    onHumanWaitEnd() {
+                        waitingJobId = null;
+                        reply({ type: 'verification-ended', jobId });
+                    }
+                }
             );
 
             reply({
@@ -1903,6 +1953,11 @@ if (process.argv[2] === '--reader-pool-worker') {
             if (message?.type === 'verification-decision') {
                 const resolver = verificationWaiters.get(String(message.jobId || ''));
                 if (resolver) resolver(message.allowed === true);
+                return;
+            }
+
+            if (message?.type === 'reveal-verification') {
+                if (waitingJobId && message.jobId === waitingJobId) void revealActivePage();
                 return;
             }
 

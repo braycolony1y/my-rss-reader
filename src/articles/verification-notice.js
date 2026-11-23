@@ -23,7 +23,7 @@ export function createVerificationNoticeMiddleware(updateProgress) {
                 message: 'This source requires security verification. Complete it in the reader’s Chrome window, or open the original article. Then retry if reading does not resume.'
             };
             res.publisherVerificationNotice = notice;
-            updateProgress(context.requestId, 'verification', notice.message, { publisherVerification: notice, requiresHumanVerification: true });
+            updateProgress(context.requestId, 'verification', notice.message, { publisherVerification: notice });
         };
         res.json = payload => json(withVerificationNotice(res, payload));
         next();

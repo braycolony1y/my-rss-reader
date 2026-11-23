@@ -99,6 +99,58 @@ test('verification Retry explicitly bypasses the server cache', () => {
     assert.equal(options.bypassCache, true);
 });
 
+test('progress closes the remote view, then retries a failed reader once after a remote session', () => {
+    const context = { window: {} };
+    vm.runInNewContext(readFileSync(new URL('../public/js/article/verification-notice.js', import.meta.url), 'utf8'), context);
+    const notices = context.window.ReaderPublisherVerification;
+    const attempts = [];
+    const component = {
+        articleOverlayOpen: true, isLoadingOverlay: true, overlayRequestId: 'active', overlayArticle: { link: url },
+        overlayProgress: { publisherVerification: { url }, requiresHumanVerification: true },
+        remoteVerificationOpen: true, articleContentCache: new Map([[url, {}]]),
+        articleReaderUrl: article => article.link,
+        openArticleOverlay: (article, options) => { attempts.push({ article, options }); }
+    };
+    let disconnects = 0;
+    const active = { requestId: 'active', used: true, rfb: { disconnect() { disconnects++; } } };
+    notices.remoteRequests.set(component, active);
+    notices.applyProgress(component, { requiresHumanVerification: false }, 'another');
+    assert.equal(component.remoteVerificationOpen, true);
+    notices.applyProgress(component, { stage: 'fetching' }, 'active');
+    assert.equal(component.remoteVerificationOpen, false);
+    assert.equal(disconnects, 1);
+    assert.equal(attempts.length, 0);
+    notices.applyProgress(component, { done: true, failed: true }, 'active');
+    assert.equal(attempts.length, 0);
+    component.isLoadingOverlay = false;
+    notices.finishRemote(component, 'active', true);
+    notices.applyProgress(component, { done: true, failed: true }, 'active');
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].options.bypassCache, true);
+    assert.equal(attempts[0].options.remoteVerificationRetried, true);
+    assert.equal(component.articleContentCache.has(url), false);
+    notices.remoteRequests.set(component, { requestId: 'active', used: true });
+    notices.finishRemote(component, 'active', true);
+    assert.equal(attempts.length, 1);
+});
+
+test('switching the overlay request closes the old remote view and resets its toolbar', () => {
+    const context = { window: {} };
+    vm.runInNewContext(readFileSync(new URL('../public/js/article/verification-notice.js', import.meta.url), 'utf8'), context);
+    const notices = context.window.ReaderPublisherVerification;
+    const component = { remoteVerificationOpen: true, remoteVerificationViewOnly: true, remoteVerificationFit: false };
+    let disconnected = false;
+    notices.remoteRequests.set(component, { requestId: 'old', used: true, rfb: { disconnect() { disconnected = true; } } });
+    notices.requestChanged(component, 'old');
+    assert.equal(disconnected, false);
+    notices.requestChanged(component, 'new');
+    assert.equal(disconnected, true);
+    assert.equal(component.remoteVerificationOpen, false);
+    assert.equal(component.remoteVerificationViewOnly, false);
+    assert.equal(component.remoteVerificationFit, true);
+    assert.equal(notices.remoteRequests.has(component), false);
+});
+
 test('a failed reset cannot disappear from storage when another publisher resets concurrently', async () => {
     const f = await fixture(), other = 'https://other.test/article';
     await assert.rejects(f.cooldown.run(url, blocked)); await assert.rejects(f.cooldown.run(other, blocked));

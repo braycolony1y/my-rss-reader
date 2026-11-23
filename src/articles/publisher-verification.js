@@ -46,22 +46,48 @@ export function isVerificationPage(data) {
         || isPublisherVerification(data);
 }
 
-export async function readWithHumanVerification(read, page, kwargs, canWait) {
+export async function readWithHumanVerification(read, page, kwargs, canWait, { onHumanWaitEnd } = {}) {
+    async function waitForArticle(data, evaluate) {
+        let waiting = false;
+        try {
+            while (isVerificationPage(data)) {
+                if (!await canWait()) throw Object.assign(publisherVerificationError(), { message: 'Publisher verification blocked this fetch.' });
+                waiting = true;
+                await page.wait(1);
+                data = await evaluate();
+            }
+            return data;
+        } finally {
+            if (waiting) onHumanWaitEnd?.();
+        }
+    }
+
+    // OpenCLI can reject navigation before the extractor runs. Confirm the
+    // challenge on the existing tab and wait there, preserving its state.
+    async function goto(...args) {
+        try {
+            return await page.goto(...args);
+        } catch (error) {
+            if (!isPublisherVerification(error) || !page.getActivePage?.()) throw error;
+            const evaluate = () => page.evaluate(() => ({
+                title: document.title,
+                contentHtml: document.body?.outerHTML.slice(0, 120000) || '',
+                diagnostics: { frames: Array.from(document.querySelectorAll('iframe'), frame => ({ src: frame.src })) }
+            }));
+            const data = await evaluate().catch(() => null);
+            if (!isVerificationPage(data)) throw error;
+            await waitForArticle(data, evaluate);
+        }
+    }
+
     const guardedPage = new Proxy(page, {
         get(target, key) {
-            if (key !== 'evaluate') {
-                const value = target[key];
-                return typeof value === 'function' ? value.bind(target) : value;
+            if (key === 'goto') return goto;
+            if (key === 'evaluate') {
+                return async (...args) => waitForArticle(await target.evaluate(...args), () => target.evaluate(...args));
             }
-            return async (...args) => {
-                let data = await target.evaluate(...args);
-                while (isVerificationPage(data)) {
-                    if (!await canWait()) throw Object.assign(publisherVerificationError(), { message: 'Publisher verification blocked this fetch.' });
-                    await target.wait(1);
-                    data = await target.evaluate(...args);
-                }
-                return data;
-            };
+            const value = target[key];
+            return typeof value === 'function' ? value.bind(target) : value;
         }
     });
     return read(guardedPage, kwargs, false);

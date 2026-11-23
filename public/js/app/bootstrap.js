@@ -2,15 +2,55 @@
 // Methods retain their original bodies and receive the Alpine proxy as this.
 const ReaderAppBootstrap = {
     create() {
+        let authGeneration = 0;
         return {
                 isLoggedIn: false,
+                authLegacy: false,
                 password: '',
+                loginError: '',
+
+                showLogin() {
+                    authGeneration++;
+                    document.cookie = 'auth=; Max-Age=0; Path=/; SameSite=Lax';
+                    window.__rssInitialDataRequest = null;
+                    if (this.articleOverlayOpen) this.closeArticleOverlay({ closeAll: true });
+                    this.stopServerEvents();
+                    this.isLoggedIn = false;
+                    this.authLegacy = false;
+                },
+
+                installSessionGuard() {
+                    const request = globalThis.fetch.bind(globalThis);
+                    globalThis.fetch = async (input, options) => {
+                        const generation = authGeneration;
+                        const response = await request(input, options);
+                        if (response.status !== 401 || generation !== authGeneration) return response;
+                        const url = new URL(input?.url ?? input, window.location.href);
+                        if (url.origin !== window.location.origin || !url.pathname.startsWith('/api/') || url.pathname === '/api/login') return response;
+                        const sessionRequired = await response.clone().text().then(body => {
+                            if (body.trim().toLowerCase() === 'unauthorized') return true;
+                            try {
+                                const error = JSON.parse(body);
+                                return error?.code === 'SESSION_REQUIRED' || /^unauthorized$/i.test(error?.error);
+                            } catch { return false; }
+                        }).catch(() => false);
+                        if (sessionRequired && generation === authGeneration) this.showLogin();
+                        return response;
+                    };
+                    const early = window.__rssInitialDataRequest;
+                    const generation = authGeneration;
+                    early?.promise.then(() => {
+                        if (early.sessionRequired && generation === authGeneration) this.showLogin();
+                    });
+                },
 
                 async initApp() {
+                    this.installSessionGuard();
                     setInterval(() => { if (document.hidden) return; this.clockNow = Date.now(); this.updateSourceTimes(); }, 30000);
                     document.addEventListener('visibilitychange', () => { this.clockNow = Date.now(); this.updateSourceTimes(); });
                     document.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') this.toggleSourceTime(event); });
                     this.$watch('isLoggedIn', () => this.loadCacheState());
+                    this.$watch('overlayRequestId', requestId => ReaderPublisherVerification.requestChanged(this, requestId));
                     // While the reader is open the feed behind it is static, dimmed and
                     // mostly covered. Flag it so CSS can drop the per-frame backdrop
                     // filters and glow blurs that would otherwise be re-evaluated under
@@ -27,7 +67,11 @@ const ReaderAppBootstrap = {
                     });
                     setInterval(() => { if (!document.hidden) this.loadCacheState(); }, 60000);
                     this.installTooltipDismissListeners();
-                    if (document.cookie.includes('auth=true')) {
+                    const generation = authGeneration;
+                    const session = await fetch('/api/session').then(response => response.ok ? response.json() : null).catch(() => null);
+                    if (session && !session.authenticated && generation === authGeneration) this.showLogin();
+                    if (session?.authenticated && generation === authGeneration) {
+                        this.authLegacy = session.legacy === true;
                         this.isLoggedIn = true;
                         this.loadCacheState();
                         this.fetchContentFilterSettings();
@@ -260,20 +304,37 @@ const ReaderAppBootstrap = {
                 },
 
                 async login() {
+                    authGeneration++;
+                    this.loginError = '';
+                    window.__rssInitialDataRequest = null;
                     const res = await fetch('/api/login', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ password: this.password })
                     });
                     if (res.ok) {
+                        authGeneration++;
                         this.isLoggedIn = true;
-                        document.cookie = "auth=true; path=/; max-age=31536000";
+                        this.authLegacy = false;
+                        this.password = '';
                         this.startServerEvents();
                         await this.fetchContentFilterSettings();
                         await this.fetchSmartSources();
                         await this.fetchData();
                         this.expandedCategories = this.categories.map(c => c.name);
+                    } else if (res.status === 429) {
+                        alert('Too many sign-in attempts. Try again in ' + res.headers.get('Retry-After') + ' seconds.');
+                    } else if (res.status === 503 && (await res.json().catch(() => null))?.code === 'LOGIN_DISABLED') {
+                        this.loginError = 'Sign-in is disabled: server has no admin password configured';
                     } else alert('Incorrect password');
+                },
+
+                async logout(everywhere = false) {
+                    if (this.authLegacy) return this.showLogin();
+                    const response = await fetch(everywhere ? '/api/logout-everywhere' : '/api/logout', { method: 'POST' }).catch(() => null);
+                    if (response?.status === 401 && !this.isLoggedIn) return;
+                    if (!response?.ok) return alert('Could not sign out. Try again.');
+                    this.showLogin();
                 },
         };
     }

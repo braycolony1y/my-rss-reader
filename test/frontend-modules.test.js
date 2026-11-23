@@ -41,6 +41,7 @@ test('composed production shell retains synchronous Alpine startup and a single 
     assert.equal((html.match(/x-data="rssApp\(\)"/g) || []).length, 1);
     assert.equal((html.match(/<template x-for="\(article, articleIndex\) in displayedArticles"/g) || []).length, 1);
     assert.match(html, /<script src="\/script\.js\?v=[^"]+"><\/script>/);
+    assert.match(html, /x-show="!isLoggedIn"[^>]*class="[^"]*fixed inset-0[^"\n]*z-\[1000\]/);
     assert.ok(html.indexOf('/api/data?') < html.indexOf('alpinejs/collapse'));
     assert.ok(html.indexOf('dataset.imageFocus') < html.indexOf('src="/public/image-focus.js'));
     new vm.Script(await renderer.script());
@@ -71,6 +72,197 @@ test('head prefetch preserves authentication, saved-state guards and Smart route
     assert.equal(global.get('smartMode'), null, 'Top mode is never requested');
     assert.equal(global.get('limit'), '40');
     for (const options of [{ auth: false }, { saved: true }, { hash: '#category/Forum' }, { disabledStorage: true }]) assert.deepEqual(run(options), []);
+});
+
+test('head prefetch discards an unauthorized response and clears the stale hint', async () => {
+    const html = readFileSync(READER_ASSET_PATHS.index, 'utf8');
+    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][1][1];
+    const document = { cookie: 'auth=true' };
+    const window = { innerWidth: 390 };
+    const storage = { getItem: () => null };
+    vm.runInNewContext(script, {
+        document, window, location: { hash: '' }, localStorage: storage, sessionStorage: storage, URLSearchParams,
+        fetch: async () => new Response('Unauthorized', { status: 401 })
+    });
+    assert.equal(await window.__rssInitialDataRequest.promise, null);
+    assert.equal(window.__rssInitialDataRequest.sessionRequired, true);
+    assert.match(document.cookie, /^auth=; Max-Age=0; Path=\//);
+});
+
+function authBootstrap(fetch, initialRequest) {
+    const window = { location: new URL('https://reader.example/'), addEventListener() {}, __rssInitialDataRequest: initialRequest };
+    const document = { cookie: 'auth=true', addEventListener() {} };
+    const storage = { getItem: () => null };
+    const context = vm.createContext({ window, document, fetch, URL, setInterval() {}, setTimeout() {}, alert() {},
+        localStorage: storage, sessionStorage: storage });
+    vm.runInContext(readFileSync(new URL('../public/js/app/bootstrap.js', import.meta.url), 'utf8'), context);
+    const app = vm.runInContext('ReaderAppBootstrap.create()', context);
+    const noop = () => {};
+    Object.assign(app, { $watch: noop, installTooltipDismissListeners: noop, loadCacheState: noop, fetchSmartSettings: noop,
+        fetchContentFilterSettings: noop, fetchSmartSources: noop, fetchUniversalUserStateSnapshot: noop, fetchData: noop,
+        startServerEvents: noop, stopServerEvents: noop, fetchSyncStatus: noop, getFilterFromHash: noop,
+        fetchGeminiDebugStats: noop, closeArticleOverlay: noop, categories: [], userPreferences: {} });
+    return { app, document, context, window };
+}
+
+function installEventStream(app, context) {
+    const timers = new Map();
+    let nextTimer = 0;
+    context.setTimeout = (callback, delay) => {
+        assert.equal(delay, 250);
+        timers.set(++nextTimer, callback);
+        return nextTimer;
+    };
+    context.clearTimeout = timer => timers.delete(timer);
+    context.EventSource = class {
+        constructor(url) { assert.equal(url, '/api/events'); }
+        addEventListener() {}
+        close() { this.closed = true; }
+    };
+    vm.runInContext(readFileSync(new URL('../public/js/app/server-events.js', import.meta.url), 'utf8'), context);
+    Object.assign(app, vm.runInContext('ReaderAppServerEvents.create()', context));
+    app.startServerEvents();
+    return { timers, runTimer() {
+        assert.equal(timers.size, 1);
+        const [id, callback] = timers.entries().next().value;
+        timers.delete(id);
+        return callback();
+    } };
+}
+
+test('an unauthenticated session shows login and never restores the private app from a legacy hint', async () => {
+    const { app, document, window } = authBootstrap(async url => {
+        assert.equal(url, '/api/session');
+        return Response.json({ authenticated: false, legacy: false });
+    });
+    app.fetchData = () => assert.fail('Loaded protected app data');
+    await app.initApp();
+    assert.equal(app.isLoggedIn, false);
+    assert.equal(app.authLegacy, false);
+    assert.equal(window.__rssInitialDataRequest, null);
+    assert.match(document.cookie, /^auth=; Max-Age=0; Path=\//);
+});
+
+test('a late unauthorized head prefetch sends the reader back to login', async () => {
+    const pending = Promise.withResolvers();
+    const early = { promise: pending.promise };
+    const { app, document } = authBootstrap(async () => Response.json({ authenticated: true }), early);
+    await app.initApp();
+    assert.equal(app.isLoggedIn, true);
+    early.sessionRequired = true;
+    pending.resolve(null);
+    await pending.promise;
+    assert.equal(app.isLoggedIn, false);
+    assert.match(document.cookie, /^auth=; Max-Age=0; Path=\//);
+});
+
+test('session guard returns the original response and sends only same-origin session failures to login', async () => {
+    for (const unauthorized of ['Unauthorized', JSON.stringify({ code: 'SESSION_REQUIRED' })]) {
+        const { app, context, document } = authBootstrap(async url => url === '/api/session'
+            ? Response.json({ authenticated: true }) : new Response(unauthorized, { status: 401 }));
+        await app.initApp();
+        assert.equal(app.isLoggedIn, true);
+        await context.fetch('/api/login');
+        await context.fetch('https://external.example/api/data');
+        assert.equal(app.isLoggedIn, true);
+        const response = await context.fetch(new Request('https://reader.example/api/data'));
+        assert.equal(await response.text(), unauthorized);
+        assert.equal(app.isLoggedIn, false);
+        assert.match(document.cookie, /^auth=; Max-Age=0; Path=\//);
+    }
+});
+
+test('sign out everywhere uses the dedicated endpoint and an old 401 cannot sign out a fresh login', async () => {
+    const pending = Promise.withResolvers();
+    const requests = [];
+    const { app, context } = authBootstrap(async url => {
+        requests.push(url);
+        if (url === '/api/session') return Response.json({ authenticated: true });
+        if (url === '/api/data') return pending.promise;
+        return new Response('OK');
+    });
+    await app.initApp();
+    const stale = context.fetch('/api/data');
+    await app.logout(true);
+    assert.equal(app.isLoggedIn, false);
+    await app.login();
+    pending.resolve(new Response('Unauthorized', { status: 401 }));
+    await stale;
+    assert.equal(app.isLoggedIn, true);
+    assert.deepEqual(requests, ['/api/session', '/api/data', '/api/logout-everywhere', '/api/login']);
+});
+
+test('EventSource errors coalesce into a session check and show login when the session is gone', async () => {
+    let checks = 0;
+    const pending = Promise.withResolvers();
+    const { app, context, document } = authBootstrap(async url => {
+        assert.equal(url, '/api/session');
+        return ++checks === 1 ? Response.json({ authenticated: true }) : pending.promise;
+    });
+    await app.initApp();
+    const { timers, runTimer } = installEventStream(app, context);
+    const source = app.serverEvents;
+    source.onopen();
+    source.onerror();
+    source.onerror();
+    assert.equal(app.serverEventsConnected, false);
+    assert.equal(checks, 1);
+    const check = runTimer();
+    source.onerror();
+    assert.equal(checks, 2);
+    assert.equal(timers.size, 0);
+    pending.resolve(Response.json({ authenticated: false }));
+    await check;
+    assert.equal(app.isLoggedIn, false);
+    assert.equal(source.closed, true);
+    assert.equal(app.serverEvents, null);
+    assert.match(document.cookie, /^auth=; Max-Age=0; Path=\//);
+    source.onerror();
+    assert.equal(timers.size, 0);
+});
+
+test('EventSource reconnects after a temporary failure and ignores checks from a replaced stream', async () => {
+    const pending = Promise.withResolvers();
+    let checks = 0;
+    const { app, context } = authBootstrap(async url => {
+        assert.equal(url, '/api/session');
+        if (++checks === 1) return Response.json({ authenticated: true });
+        if (checks === 2) throw new Error('offline');
+        return pending.promise;
+    });
+    await app.initApp();
+    const { timers, runTimer } = installEventStream(app, context);
+    const source = app.serverEvents;
+    source.onerror();
+    source.onopen();
+    assert.equal(timers.size, 0);
+    source.onerror();
+    await runTimer();
+    assert.equal(app.isLoggedIn, true);
+    assert.equal(app.serverEvents, source);
+    assert.equal(timers.size, 0);
+    source.onerror();
+    const check = runTimer();
+    app.stopServerEvents();
+    app.startServerEvents();
+    assert.notEqual(app.serverEvents, source);
+    pending.resolve(Response.json({ authenticated: false }));
+    await check;
+    assert.equal(app.isLoggedIn, true);
+    assert.equal(checks, 3);
+});
+
+test('disabled login shows the server configuration error in the login panel', async () => {
+    const { app, context } = authBootstrap(async url => {
+        assert.equal(url, '/api/login');
+        return Response.json({ code: 'LOGIN_DISABLED' }, { status: 503 });
+    });
+    context.alert = () => assert.fail('Login used the incorrect-password alert');
+    await app.login();
+    assert.equal(app.isLoggedIn, false);
+    assert.equal(app.loginError, 'Sign-in is disabled: server has no admin password configured');
+    const template = readFileSync(new URL('../public/components/login.html', import.meta.url), 'utf8');
+    assert.match(template, /x-show="loginError" x-text="loginError" role="alert"/);
 });
 
 test('Not interested popup is composed from keyword modules only; the old rule picker is gone', async () => {

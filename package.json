@@ -15,6 +15,7 @@
   "dependencies": {
     "@huggingface/transformers": "4.3.0",
     "@jackwener/opencli": "file:../OpenCLI-1.8.8/jackwener-opencli-1.8.8.tgz",
+    "@novnc/novnc": "1.7.0",
     "cheerio": "^1.2.0",
     "dompurify": "^3.4.12",
     "dotenv": "^17.3.1",

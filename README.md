@@ -38,6 +38,45 @@ The production service compiles Tailwind CSS before starting. After backend chan
 sudo systemctl restart rss-reader
 ```
 
+## Remote publisher verification
+
+When OpenCLI is waiting for publisher verification, **Solve it here** opens
+the reader's X11 desktop in the article modal. Use HTTPS through a reverse proxy
+such as cloudflared that supports WebSocket upgrades, preserves the reader's
+host, and forwards the HTTPS scheme. The remote view exposes the whole display
+and starts with full keyboard and mouse control. Run it on a dedicated browser
+desktop.
+
+| Environment variable | Default and purpose |
+| --- | --- |
+| `RSS_LISTEN_HOST` | HTTP bind address. Unset or empty binds on all interfaces. Set to `127.0.0.1` when the reader is only reached through a cloudflared tunnel with service URL `http://127.0.0.1:<port>`. Accepts an IP address or hostname without spaces. Invalid values stop startup. |
+| `RSS_REMOTE_VIEW` | Enabled. Set to `0` to disable remote connections. |
+| `ADMIN_PASSWORD` | Required for sign-in. When unset, startup logs a warning and `POST /api/login` returns HTTP 503 with `{"code":"LOGIN_DISABLED"}`. |
+| `RSS_SESSION_SECRET` | If unset, the reader reuses or generates `database_state/.session-secret` under the app root with mode `0600`. Password or secret changes invalidate signed sessions and trusted-device cookies. |
+| `RSS_AUTH_LEGACY_COOKIE` | `off`. The explicit value `allow` accepts the forgeable `auth=true` cookie on ordinary reader routes when an admin password is configured, and logs a startup warning. Remote verification and session revocation always require a signed session. |
+| `RSS_ALLOWED_ORIGINS` | Comma-separated additional origins allowed to request and redeem tickets or sign out. Same-origin requests are allowed by default. |
+| `RSS_REMOTE_VIEW_TICKET_MS` | `30000`. Lifetime of a single-use ticket. |
+| `RSS_REMOTE_VIEW_IDLE_MS` | `180000`. Disconnect after this long without keyboard, pointer movement or button changes, or clipboard activity. |
+| `RSS_REMOTE_VIEW_MAX_MS` | `600000`. Maximum lifetime of a remote view. |
+| `RSS_REMOTE_VIEW_X11VNC` | `x11vnc` on PATH. The process uses `DISPLAY` (default `:0`) and `XAUTHORITY` (default `~/.Xauthority` when present). |
+
+Sign in again after upgrading from the previous cookie format. Signed sessions
+have a rolling 30-day expiration and an absolute limit of 90 days from sign-in.
+The sidebar's **Sign out** action (`POST /api/logout`) revokes the current session.
+**Sign out everywhere** (`POST /api/logout-everywhere`) invalidates all signed
+sessions, including the current one. Both actions require a signed cookie and an
+allowed `Origin`. Keep `database_state/.session-revocations.json` private and
+persistent alongside the secret so sign-outs survive restarts. The reader writes
+revocation state atomically with mode `0600`. If the file is corrupt or unreadable,
+the reader logs an error, quarantines the file, and invalidates all signed sessions.
+
+Successful sign-in also sets `rss_device`, a signed, one-year cookie scoped to
+`/api/login` with `HttpOnly`, `SameSite=Lax`, and `Secure` over HTTPS. It survives
+both sign-out actions. The password is still required. More than 20 failed
+password checks in ten minutes pauses sign-in for clients without a valid device
+cookie for ten minutes. Trusted devices can continue to try their password, subject
+to both per-device and per-IP backoff. Login backoff groups IPv6 clients by `/64`.
+
 ## Server PDF downloads
 
 The reader's PDF button queues a persistent job on the VPS and downloads the finished

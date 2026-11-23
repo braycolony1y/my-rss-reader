@@ -34,18 +34,44 @@ test('background CAPTCHA leaves tab cleanup to the owning reader pool', async ()
     assert.equal(page.focused, false);
 });
 
-test('the active article waits for manual verification and then resumes', async () => {
+test('the active article waits without selecting its tab and then resumes', async () => {
     const page = fakePage([blocked, blocked, article]);
     let prompts = 0;
+    const events = [];
     const result = await readWithHumanVerification(read, page, {}, () => {
         assert.equal(page.closed, false);
         prompts++;
         return true;
+    }, {
+        onHumanWaitEnd: () => events.push('finished')
     });
     assert.equal(result, article);
     assert.equal(prompts, 2);
+    assert.deepEqual(events, ['finished']);
     assert.equal(page.focused, false);
     assert.equal(page.closed, false);
+});
+
+test('a challenged navigation waits on the same tab before extracting', async () => {
+    const page = fakePage([blocked, article, blocked, article]);
+    let navigations = 0;
+    let waitsEnded = 0;
+    page.getActivePage = () => 'known-target';
+    page.goto = async () => {
+        navigations++;
+        throw new Error('Navigation did not become usable: Just a moment…');
+    };
+    const readPage = async guarded => {
+        await guarded.goto('https://publisher.example/article');
+        return guarded.evaluate('extract');
+    };
+    const result = await readWithHumanVerification(readPage, page, {}, () => true, {
+        onHumanWaitEnd: () => waitsEnded++
+    });
+    assert.equal(result, article);
+    assert.equal(navigations, 1);
+    assert.equal(page.focused, false);
+    assert.equal(waitsEnded, 2);
 });
 
 test('leaving the article during verification rejects without closing the shared source tab', async () => {

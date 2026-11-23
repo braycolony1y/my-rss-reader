@@ -6,6 +6,7 @@ import express from 'express';
 
 export function createHttpApp() {
     const app = express();
+    app.set('trust proxy', 'loopback');
 
     let lastHttpActivityAt = Date.now();
 

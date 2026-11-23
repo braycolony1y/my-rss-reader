@@ -1,10 +1,14 @@
-import { authMiddleware } from '../middleware/auth.js';
+import { authenticate, authMiddleware, strictAuth } from '../middleware/auth.js';
+import { createLoginBackoff } from '../auth/login-backoff.js';
+import { createRemoteViewOriginCheck } from '../remote-view/upgrade.js';
 
 export function registerDiagnosticRoutes({
     app,
     processStartTime,
     fetchHistory,
-    env,
+    auth = app.locals.sessionAuth,
+    allowedOrigins,
+    now = Date.now,
     manualSyncProgress,
     pruneOldEntries,
     systemLogs,
@@ -43,12 +47,33 @@ export function registerDiagnosticRoutes({
         res.json({ status: 'ok' });
     });
 
+    const backoff = createLoginBackoff({ now });
     app.post('/api/login', (req, res) => {
-        if (req.body.password === env.ADMIN_PASSWORD) {
-            res.status(200).send('OK');
-        } else {
-            res.status(401).send('Unauthorized');
-        }
+        res.set('Cache-Control', 'no-store');
+        if (!auth.configured) return res.status(503).json({ code: 'LOGIN_DISABLED' });
+        const deviceId = auth.verifyDevice(req);
+        const result = backoff.attempt(req.ip, () => auth.checkPassword(req.body?.password), deviceId);
+        if (result.retryAfter) return res.set('Retry-After', String(result.retryAfter)).sendStatus(429);
+        if (!result.accepted) return res.sendStatus(401);
+        auth.issue(res, req);
+        auth.issueDevice(res, req, deviceId);
+        return res.status(200).send('OK');
+    });
+
+    const allowed = createRemoteViewOriginCheck({ allowedOrigins });
+    for (const [route, revoke] of [['logout', auth.revoke], ['logout-everywhere', auth.revokeEverywhere]]) {
+        app.post('/api/' + route, strictAuth, async (req, res) => {
+            res.set('Cache-Control', 'no-store');
+            if (!allowed(req)) return res.sendStatus(403);
+            await revoke(req.authSession);
+            auth.clear(res);
+            res.json({ ok: true });
+        });
+    }
+
+    app.get('/api/session', (req, res) => {
+        const authenticated = authenticate(req, res, auth);
+        res.set('Cache-Control', 'no-store').json({ authenticated, legacy: Boolean(req.authLegacy) });
     });
 
     app.get('/api/sync-progress', authMiddleware, (req, res) => {

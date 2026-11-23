@@ -199,7 +199,11 @@ test('startup restores persisted aliases alongside the server snapshot and pendi
         hiddenStates: [local.originalLink, server.originalLink, server.link],
         hiddenStateAliases: { [server.originalLink]: server.link }
     };
-    const fetch = async url => url === '/api/user-states' ? { ok: true, json: async () => snapshot } : { ok: false };
+    const fetch = async url => {
+        if (url === '/api/session') return { ok: true, json: async () => ({ authenticated: true, legacy: false }) };
+        if (url === '/api/user-states') return { ok: true, json: async () => snapshot };
+        return { ok: false };
+    };
     const app = readingState(fetch, context);
     for (const path of ['app/persistence', 'app/bootstrap', 'feeds/page-session']) loadClientModule(context, path);
     Object.assign(app, vm.runInContext('ReaderAppPersistence.create()', context), {

@@ -34,21 +34,29 @@ export function registerEventRoutes({ app } = {}) {
         res.write('retry: 5000\n');
         res.write(encodeEvent('ready', { connected: true }));
 
+        const auth = app.locals.sessionAuth;
+        const session = req.authSession;
+        const stopWatching = session && auth.onRevocation(session, endSessionStream);
         const heartbeat = setInterval(() => {
+            if (session && !auth.isActive(session)) return endSessionStream();
             try {
                 res.write(`: heartbeat ${Date.now()}\n\n`);
             } catch {
-                clearInterval(heartbeat);
-                clients.delete(res);
+                cleanup();
             }
         }, 25000);
 
-        const cleanup = () => {
+        function cleanup() {
             clearInterval(heartbeat);
             clients.delete(res);
-        };
+            stopWatching?.();
+        }
 
-        req.on('close', cleanup);
-        req.on('aborted', cleanup);
+        function endSessionStream() {
+            cleanup();
+            res.end();
+        }
+
+        res.once('close', cleanup);
     });
 }

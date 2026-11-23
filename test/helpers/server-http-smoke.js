@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
+import { WebSocket } from 'ws';
 import { createApplication } from '../../src/app.js';
 
 const feedUrl = 'https://refactor.example/feed.xml';
@@ -25,18 +28,56 @@ globalThis.fetch = async (url, options) => {
     }
     throw new Error('Unexpected external request in isolated smoke test: ' + target);
 };
-const application = await createApplication();
+const remoteViewSmoke = process.argv.includes('--remote-view');
+if (remoteViewSmoke) process.env.RSS_REMOTE_VIEW_X11VNC = fileURLToPath(new URL('./fake-x11vnc.js', import.meta.url));
+if (process.argv.includes('--corrupt-revocations')) {
+    await fs.mkdir('database_state', { recursive: true });
+    await fs.writeFile('database_state/.session-revocations.json', '{bad');
+}
+const application = await createApplication({ sessionDataDir: 'database_state' });
 const server = application.app.listen(0, '127.0.0.1');
+server.on('upgrade', application.remoteViewUpgrade);
 await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
 const base = 'http://127.0.0.1:' + server.address().port;
-async function request(endpoint, { method = 'GET', body, authenticated = true } = {}) {
-    const response = await realFetch(base + endpoint, { method, headers: { ...(authenticated ? { Cookie: 'auth=true' } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+let cookie;
+async function request(endpoint, { method = 'GET', body, authenticated = true, headers = {} } = {}) {
+    const response = await realFetch(base + endpoint, {
+        method, headers: { ...(authenticated && cookie ? { Cookie: cookie } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body ? JSON.stringify(body) : undefined
+    });
     const text = await response.text();
     let data; try { data = JSON.parse(text); } catch { data = text; }
     return { status: response.status, data, headers: response.headers };
 }
+if (process.argv.includes('--auth-disabled')) {
+    for (const password of ['', 'fixture-password']) {
+        const login = await request('/api/login', { method: 'POST', body: { password } });
+        assert.equal(login.status, 503);
+        assert.deepEqual(login.data, { code: 'LOGIN_DISABLED' });
+        assert.deepEqual(login.headers.getSetCookie(), []);
+    }
+    assert.deepEqual((await request('/api/session', { headers: { Cookie: 'auth=true' } })).data,
+        { authenticated: false, legacy: false });
+    assert.equal((await request('/api/data', { headers: { Cookie: 'auth=true' } })).status, 401);
+    console.log('AUTH_DISABLED_SMOKE_OK');
+    process.exit(0);
+}
+if (process.argv.includes('--legacy-enabled')) {
+    assert.deepEqual((await request('/api/session', { headers: { Cookie: 'auth=true' } })).data,
+        { authenticated: true, legacy: true });
+    assert.equal((await request('/api/login', { method: 'POST', body: { password: 'fixture-password' } })).status, 200);
+    const entries = await fs.readdir('database_state');
+    assert.ok(entries.some(name => /^\.session-revocations\.corrupt-\d+\.json$/.test(name)));
+    console.log('LEGACY_ENABLED_SMOKE_OK');
+    process.exit(0);
+}
 try {
     assert.equal((await request('/health')).data.status, 'ok');
+    assert.equal((await request('/api/data', { authenticated: false })).status, 401);
+    assert.equal((await request('/api/data', { headers: { Cookie: 'auth=true' } })).status, 401);
+    const login = await request('/api/login', { method: 'POST', body: { password: 'fixture-password' } });
+    assert.equal(login.status, 200);
+    cookie = login.headers.getSetCookie().map(value => value.split(';')[0]).join('; ');
     const oversized = await request('/api/board-cache/folder', {method:'POST',body:{article:{link:articleUrl,content:'x'.repeat(110000)},folder:'cache'}});
     assert.equal(oversized.status,413);
     assert.match(oversized.headers.get('content-type'),/application\/json/);
@@ -52,8 +93,6 @@ try {
     assert.equal(preservedFolder.data.userPreferences.voz_last_read_post_fixture.postId, '10');
     await request('/api/board-cache/folder',{method:'POST',body:{article,folder:null}});
 
-    assert.equal((await request('/api/data', { authenticated: false })).status, 401);
-    assert.equal((await request('/api/login', { method: 'POST', body: { password: 'fixture-password' }, authenticated: false })).status, 200);
     assert.equal((await request('/api/login', { method: 'POST', body: { password: 'wrong' }, authenticated: false })).status, 401);
     assert.equal((await request('/api/data')).data.articles.length, 1);
     const saved = await request('/api/data?filterType=saved');
@@ -128,15 +167,52 @@ try {
         await application.pdf.whenIdle();
         const status = await request('/api/article-pdf/' + started.data.id);
         assert.equal(status.data.status, 'ready', status.data.error);
-        const file = await realFetch(base + status.data.downloadUrl, { headers: { Cookie: 'auth=true' } });
+        const file = await realFetch(base + status.data.downloadUrl, { headers: { Cookie: cookie } });
         assert.equal(file.status, 200);
         assert.match(file.headers.get('content-disposition'), /attachment/);
         assert.equal(Buffer.from(await file.arrayBuffer()).subarray(0, 5).toString(), '%PDF-');
         assert.equal((await request('/api/article-pdf', { method: 'POST', body: { url: articleUrl } })).data.status, 'ready');
         console.log('PDF_HTTP_SMOKE_OK');
     }
+    if (remoteViewSmoke) {
+        application.progress.updateArticleFetchProgress('smoke-verification', 'verification', 'Waiting', { requiresHumanVerification: true });
+        const issue = () => request('/api/remote-view/ticket', {
+            method: 'POST', headers: { Origin: base }, body: { requestId: 'smoke-verification' }
+        });
+        const ticket = await issue();
+        assert.equal(ticket.status, 200);
+        const connect = ({ wsPath, ticket }) => new WebSocket(`${base.replace('http:', 'ws:')}${wsPath}?ticket=${ticket}`, ['binary'], {
+            origin: base, headers: { Cookie: cookie }
+        });
+        const ws = connect(ticket.data);
+        const [banner] = await once(ws, 'message');
+        assert.equal(banner.toString(), 'RFB 003.008\n');
+        const closed = once(ws, 'close');
+        const unused = await issue();
+        assert.equal(unused.status, 200);
+
+        const events = await realFetch(`${base}/api/events`, { headers: { Cookie: cookie } });
+        assert.equal(events.status, 200);
+        const eventReader = events.body.getReader();
+        let ready = '';
+        while (!ready.includes('event: ready')) {
+            const { done, value } = await eventReader.read();
+            assert.equal(done, false);
+            ready += Buffer.from(value).toString();
+        }
+        assert.equal((await request('/api/logout', { method: 'POST', headers: { Origin: base } })).status, 200);
+        await closed;
+        assert.equal((await eventReader.read()).done, true);
+        const [rejected] = await once(connect(unused.data), 'error');
+        assert.match(rejected.message, /Unexpected server response: 401/);
+        assert.deepEqual((await request('/api/session')).data, { authenticated: false, legacy: false });
+        const state = JSON.parse(await fs.readFile('database_state/.session-revocations.json', 'utf8'));
+        assert.equal(Object.keys(state.revoked).length, 1);
+        console.log('REMOTE_VIEW_SMOKE_OK: login, ticket, WebSocket, RFB banner, logout, revoked reconnect rejected');
+    }
     console.log('HTTP_SMOKE_OK: auth, feed/Smart data, saved raw Smart articles, reader, shared cache, filters, worker RSS sync, progress, shared pause state, persistence');
 } finally {
+    await application.closeRemoteViews('Test complete', { force: true });
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
 }

@@ -52,23 +52,33 @@ export function createArticleReaders({
         for (let index = 0; index < readerCandidates.length; index++) {
             const candidateWaitSeconds = index === 0 ? waitSeconds : 5;
             let commandResult;
+            let waitingForVerification = false;
+            const endVerification = () => {
+                if (!waitingForVerification) return;
+                waitingForVerification = false;
+                updateArticleFetchProgress(requestId, 'fetching', 'Continuing to load the article in Chrome…', { method: 'opencli' });
+            };
             try {
                 commandResult = await runOpenCliReader({
                     url: readerCandidates[index], stdout: true, 'download-images': false,
                     wait: candidateWaitSeconds, diagnose: captureDiagnostics
                 }, () => {
                     if (laneContext.lane !== 'p0' || !isActiveArticleSession(articleReaderSessions.get(requestId), url)) return false;
+                    if (waitingForVerification) return true;
+                    waitingForVerification = true;
                     notifyReaderVerification(url, laneContext);
                     updateArticleFetchProgress(requestId, 'verification',
                         'Please complete the CAPTCHA in the OpenCLI Chrome window. Keep this article open; reading will resume automatically after verification.',
-                        { method: 'opencli', requiresHumanVerification: true });
+                        { method: 'opencli', requiresHumanVerification: true, verificationUrl: readerCandidates[index] });
                     return true;
-                });
+                }, { onVerificationEnd: endVerification, requestId });
             } catch (error) {
                 if (laneContext.lane !== 'p0') throw error;
                 if (!/Publisher verification blocked this fetch/i.test(error.message)) throw error;
                 remainedOnVerificationPage = true;
                 continue;
+            } finally {
+                endVerification();
             }
             stdout = commandResult.stdout;
             stderr = commandResult.stderr;
