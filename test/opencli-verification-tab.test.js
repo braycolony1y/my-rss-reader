@@ -196,3 +196,70 @@ test('the clearance probe bounds DOM text collection and its UTF-8 result', asyn
     assert.ok(snapshot.size >= 80);
     assert.doesNotMatch(snapshot.contentHtml, /unused/);
 });
+
+test('probe results are conservative: unknown status, challenge frames and challenge titles are not clear', async () => {
+    const fresh = fakePage(usable);
+    const debug = [];
+    const tab = await openVerificationTab(target, {
+        acquireExisting: [], createPage: () => fresh.page,
+        logger: { debug: message => debug.push(message), warn() {} }
+    });
+    for (const snapshot of [
+        null,
+        { ...usable, status: 0 },
+        { ...usable, challengeFrame: true },
+        { ...usable, title: 'Just a moment...' },
+        { ...usable, title: 'Attention Required! | Cloudflare' },
+        { ...usable, title: 'Verify you are human' },
+        { ...usable, title: 'Checking your browser before accessing' }
+    ]) {
+        fresh.snapshot(snapshot);
+        assert.equal(await tab.check(), false, JSON.stringify(snapshot));
+    }
+    assert.equal(tab.challengeObserved, true);
+    fresh.snapshot(usable);
+    assert.equal(await tab.check(), true);
+    // One log line per state change, not per poll.
+    const before = debug.length;
+    assert.equal(await tab.check(), true);
+    assert.equal(await tab.check(), true);
+    assert.equal(debug.length, before);
+    assert.match(debug.at(-1), /usable status=200/);
+});
+
+test('the raise marker is set through the tab and restored, and the probe ignores it', async () => {
+    const scripts = [];
+    const page = createOpenCliVerificationPage({ session: 'test' }, async (_routing, action, details) => {
+        if (action === 'exec') { scripts.push(details.code); return { data: true }; }
+        return details.op === 'new' ? { page: 'new-target' } : {};
+    });
+    const tab = await openVerificationTab(target, { acquireExisting: [], createPage: () => page });
+    let marker;
+    const raised = await tab.raise({
+        raise: async ({ setMarker, clearMarker }) => {
+            marker = 'rss-verify-0a1b2c3d';
+            await setMarker(marker);
+            await clearMarker(marker);
+            return true;
+        }
+    });
+    assert.equal(raised, true);
+    assert.equal(scripts.length, 2);
+    assert.match(scripts[0], /\[rss-verify-0a1b2c3d\] /);
+    assert.match(scripts[1], /slice/);
+    assert.equal(await tab.raise(null), false);
+    await tab.close();
+    assert.equal(await tab.raise({ raise: () => assert.fail('closed tab') }), false);
+});
+
+test('the probe script strips the raise marker from the reported title', () => {
+    const dom = new JSDOM('<title>[rss-verify-0a1b2c3d] Just a moment...</title><body><h1>x</h1></body>', { runScripts: 'outside-only' });
+    const calls = [];
+    const page = createOpenCliVerificationPage({}, async (_routing, _action, details) => { calls.push(details.code); return { data: {} }; });
+    return page.inspect('t').then(() => {
+        dom.window.performance.getEntriesByType = () => [{ responseStatus: 200 }];
+        dom.window.TextEncoder ??= TextEncoder;
+        const snapshot = dom.window.eval(calls[0]);
+        assert.equal(snapshot.title, 'Just a moment...');
+    });
+});

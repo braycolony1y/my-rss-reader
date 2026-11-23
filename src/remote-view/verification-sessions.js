@@ -19,7 +19,12 @@ function registrableDomain(host) {
 
 export function createRemoteVerificationSessions({
     openTab, progress, cooldown, records = publisherVerificationRecords,
-    pollMs = 3000, graceMs = 2000, connectMs = 30_000, prepareMs = 20_000, logger = console
+    pollMs = 3000, graceMs = 2000, connectMs = 30_000, prepareMs = 20_000, logger = console,
+    // Clearance needs this many consecutive good probes, and evidence that the
+    // tab really was challenged (or that the session stayed open this long).
+    clearProbes = 2, minOpenMs = 20_000, now = Date.now,
+    // Optional host integrations (null in tests that do not inject fakes).
+    x11 = null, screensaver = null
 }) {
     let current;
     const cleared = new Map();
@@ -30,12 +35,25 @@ export function createRemoteVerificationSessions({
         return timer;
     }
 
-    function check(session) {
+    function check(session, { confirm = false } = {}) {
         if (session.verificationCleared || !session.tab) return Promise.resolve();
         if (session.checking) return session.checking;
         session.checking = (async () => {
             const record = records.get(session.origin);
-            if (!await session.tab.check() || records.get(session.origin) !== record) return;
+            // A closing session confirms with back-to-back probes; polling
+            // gets its second probe from the next poll.
+            for (;;) {
+                if (!await session.tab.check()) {
+                    session.goodProbes = 0;
+                    return;
+                }
+                session.goodProbes = (session.goodProbes || 0) + 1;
+                if (session.goodProbes >= clearProbes || !confirm) break;
+            }
+            if (records.get(session.origin) !== record) return;
+            if (session.goodProbes < clearProbes) return;
+            const sawChallenge = Boolean(session.tab.challengeObserved);
+            if (!sawChallenge && now() - (session.openedAt ?? now()) < minOpenMs) return;
             const state = await cooldown.inspect(session.url);
             if (records.get(session.origin) !== record) return;
             const incident = cooldownIncident(state);
@@ -55,11 +73,12 @@ export function createRemoteVerificationSessions({
     function end(session, { finalCheck = true, reason = 'Remote verification closed' } = {}) {
         if (session.ending) return session.ending;
         clearTimeout(session.timer);
+        screensaver?.stop();
         session.ending = Promise.resolve().then(async () => {
             session.closeConnection?.(reason);
             await session.prepared;
             await session.checking;
-            if (finalCheck) await check(session);
+            if (finalCheck) await check(session, { confirm: true });
             await session.tab?.close();
             if (session.verificationCleared) {
                 cleared.set(session.id, session.sessionId);
@@ -75,6 +94,17 @@ export function createRemoteVerificationSessions({
             if (current === session) current = null;
         });
         return session.ending;
+    }
+
+    // Re-run on every (re)connect: another window may have been raised since.
+    async function raise(session) {
+        try {
+            if (!x11 || !session.tab?.raise || session.ending) return;
+            await screensaver?.poke();
+            await session.tab.raise(x11);
+        } catch (error) {
+            logger.warn('[REMOTE VIEW] Could not raise the verification window:', error.message);
+        }
     }
 
     async function poll(session) {
@@ -152,6 +182,9 @@ export function createRemoteVerificationSessions({
             session.closeConnection = bridge.attach(ws, ticket, () => {
                 if (session.connection === connection) void end(session);
             });
+            session.openedAt ??= now();
+            screensaver?.start();
+            void raise(session);
             if (!session.checking) session.timer = later(() => poll(session), pollMs);
         },
         status(id, sessionId) {

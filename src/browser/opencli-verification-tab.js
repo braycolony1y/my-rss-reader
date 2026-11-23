@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isPublisherHttpChallenge, isVerificationPage, verificationTarget } from '../articles/publisher-verification.js';
+import { markerTitleScripts } from './x11-window.js';
 
 const COMMAND_MS = 8000;
+const CHALLENGE_TITLE = /just a moment|attention required|verify you are human|checking your browser/i;
 const WORKSPACE_NAME = /^rss-verification-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 async function browserCall(action, run, logger, signal) {
@@ -51,18 +53,20 @@ const NOTICE_PROBE = `(() => {
     const frame = body?.querySelector('iframe[src*="captcha-delivery.com"], iframe[src*="challenges.cloudflare.com"]');
     return {
         url: location.href,
-        title: sample(document.querySelector('title'), 200),
+        // The raise-window helper briefly prefixes the title with a marker.
+        title: sample(document.querySelector('title'), 220).replace(/^\\[rss-verify-[0-9a-f]{8}\\]\\s*/, ''),
         readyState: document.readyState,
         status: performance.getEntriesByType('navigation')[0]?.responseStatus || 0,
         size: text.trim().length,
         contentHtml: heading + '\\n' + text,
         challengeMarker: !!body?.querySelector('[id^="cf-chl-"], [class^="cf-chl-"], form[action*="__cf_chl"]'),
+        challengeFrame: !!document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="captcha-delivery.com"], .cf-turnstile, [name="cf-turnstile-response"], script[src*="challenges.cloudflare.com/turnstile"]'),
         diagnostics: { frames: frame ? [{ src: frame.src.match(/captcha-delivery\\.com|challenges\\.cloudflare\\.com/)?.[0] }] : [] }
     };
 })()`;
 
 function isChallenge(snapshot) {
-    return snapshot.challengeMarker || isPublisherHttpChallenge(snapshot.status)
+    return snapshot.challengeMarker || snapshot.challengeFrame || CHALLENGE_TITLE.test(snapshot.title || '') || isPublisherHttpChallenge(snapshot.status)
         || isVerificationPage(snapshot);
 }
 
@@ -96,7 +100,8 @@ export function createOpenCliVerificationPage(options, send = sendVerificationCo
         async newTab(url) { return (await tabs('new', { url })).page; },
         async selectTab(page) { await tabs('select', { page }); },
         async closeWorkspace() { await send(options, 'close-window', {}); },
-        async inspect(page) { return (await send(options, 'exec', { page, code: NOTICE_PROBE })).data; }
+        async inspect(page) { return (await send(options, 'exec', { page, code: NOTICE_PROBE })).data; },
+        async evaluate(page, code) { return (await send(options, 'exec', { page, code })).data; }
     };
 }
 
@@ -158,16 +163,46 @@ export async function openVerificationTab({ origin, url }, {
 
     function makeTab(page, target, release, owned, challengeObserved = false) {
         let closed = false;
+        let lastState = '';
         return {
             get challengeObserved() { return challengeObserved; },
+            // True only when this probe shows a usable, non-challenge page of
+            // the target origin. Anything undetermined (error, timeout, wrong
+            // origin, unknown HTTP status) is "not cleared".
             async check() {
                 if (closed) return false;
                 const snapshot = await browserCall('inspect verification tab', () => page.inspect(target), logger);
-                if (!snapshot || verificationTarget(snapshot.url)?.origin !== origin) return false;
-                const challenged = isChallenge(snapshot);
-                challengeObserved ||= challenged;
-                return !challenged && ['interactive', 'complete'].includes(snapshot.readyState) && snapshot.size >= 80
-                    && (!snapshot.status || (snapshot.status >= 200 && snapshot.status < 400));
+                let state;
+                let usable = false;
+                if (!snapshot || typeof snapshot !== 'object') {
+                    state = 'unknown (no probe result)';
+                } else if (verificationTarget(snapshot.url)?.origin !== origin) {
+                    state = `other-page ${verificationTarget(snapshot.url)?.origin || 'no-origin'}`;
+                } else if (isChallenge(snapshot)) {
+                    challengeObserved = true;
+                    state = `challenge status=${snapshot.status || 0} title=${JSON.stringify(String(snapshot.title || '').slice(0, 60))}`;
+                } else if (!['interactive', 'complete'].includes(snapshot.readyState) || !(snapshot.size >= 80)) {
+                    state = `loading readyState=${snapshot.readyState} size=${snapshot.size}`;
+                } else if (!(snapshot.status >= 200 && snapshot.status < 400)) {
+                    state = `unknown-status status=${snapshot.status || 0}`;
+                } else {
+                    usable = true;
+                    state = `usable status=${snapshot.status}`;
+                }
+                if (state !== lastState) {
+                    lastState = state;
+                    logger.debug?.(`[REMOTE VIEW] Verification probe for ${origin}: ${state}`);
+                }
+                return usable;
+            },
+            // Puts the tab's window on top of the X desktop (see x11-window.js).
+            async raise(x11) {
+                if (closed || !x11) return false;
+                const run = (action, code) => browserCall(action, async () => { await page.evaluate(target, code); return true; }, logger);
+                return x11.raise({
+                    setMarker: marker => run('mark verification tab', markerTitleScripts(marker).set),
+                    clearMarker: marker => run('unmark verification tab', markerTitleScripts(marker).clear)
+                });
             },
             async close() {
                 if (closed) return;

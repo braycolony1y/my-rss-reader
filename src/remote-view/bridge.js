@@ -18,7 +18,7 @@ export function createX11VncBridge({
     limits = {},
     now = Date.now
 } = {}) {
-    const idleMs = limits.idleMs ?? remoteViewDuration(env.RSS_REMOTE_VIEW_IDLE_MS, 180000);
+    const idleMs = limits.idleMs ?? remoteViewDuration(env.RSS_REMOTE_VIEW_IDLE_MS, 300000);
     const maxMs = limits.maxMs ?? remoteViewDuration(env.RSS_REMOTE_VIEW_MAX_MS, 600000);
     const children = new Set();
     let current;

@@ -56,9 +56,16 @@ desktop.
 | `RSS_AUTH_LEGACY_COOKIE` | `off`. The explicit value `allow` accepts the forgeable `auth=true` cookie on ordinary reader routes when an admin password is configured, and logs a startup warning. Remote verification and session revocation always require a signed session. |
 | `RSS_ALLOWED_ORIGINS` | Comma-separated additional origins allowed to request and redeem tickets or sign out. Same-origin requests are allowed by default. |
 | `RSS_REMOTE_VIEW_TICKET_MS` | `30000`. Lifetime of a single-use ticket. |
-| `RSS_REMOTE_VIEW_IDLE_MS` | `180000`. Disconnect after this long without keyboard, pointer movement or button changes, or clipboard activity. |
+| `RSS_REMOTE_VIEW_IDLE_MS` | `300000` (5 minutes). Disconnect after this long without keyboard, pointer movement or button changes, or clipboard activity. |
 | `RSS_REMOTE_VIEW_MAX_MS` | `600000`. Maximum lifetime of a remote view. |
 | `RSS_REMOTE_VIEW_X11VNC` | `x11vnc` on PATH. The process uses `DISPLAY` (default `:0`) and `XAUTHORITY` (default `~/.Xauthority` when present). |
+
+While a remote view is open, the reader raises the verification tab's Chromium
+window with `xdotool` (optional; skipped when not installed) and runs
+`xscreensaver-command -deactivate` every 30 seconds so a screensaver cannot
+blank the view. Verification is only declared cleared after two consecutive
+probes show a non-challenge page of the publisher, and only if a challenge was
+seen in that tab or the view has been open for at least 20 seconds.
 
 Sign in again after upgrading from the previous cookie format. Signed sessions
 have a rolling 30-day expiration and an absolute limit of 90 days from sign-in.

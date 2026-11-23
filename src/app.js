@@ -9,7 +9,9 @@ import { createRemoteViewTickets } from './remote-view/tickets.js';
 import { createX11VncBridge } from './remote-view/bridge.js';
 import { createRemoteViewUpgrade } from './remote-view/upgrade.js';
 import { registerRemoteViewRoutes } from './routes/remote-view-routes.js';
+import { createScreensaverKeepalive } from './remote-view/screensaver.js';
 import { createRemoteVerificationSessions } from './remote-view/verification-sessions.js';
+import { createX11Window } from './browser/x11-window.js';
 import { createPdfService } from './exports/pdf-service.js';
 import { registerPdfRoutes } from './routes/pdf-routes.js';
 import { isVozThreadUrl } from './voz-thread-state.js';
@@ -108,7 +110,8 @@ export async function createApplication({ isMainModule = false, databaseStore, s
                 ? openVerificationTab(target, requestId, signal)
                 : openOpenCliVerificationTab(target, requestId, signal, workspaces);
         },
-        progress, cooldown: articleSourceCooldown
+        progress, cooldown: articleSourceCooldown,
+        x11: createX11Window(), screensaver: createScreensaverKeepalive()
     });
     const remoteViewUpgrade = createRemoteViewUpgrade({
         auth, tickets, bridge, enabled, allowedOrigins,

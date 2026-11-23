@@ -344,7 +344,7 @@ test('cooldown inspection follows a usable-page check, and a valid cookie clears
         openTab: () => ({
             check: async () => { checks.push('check'); return usable; },
             close: async () => {},
-            challengeObserved: false
+            challengeObserved: true
         })
     });
     const { verificationId: blocked } = await (await f.issue()).json();
@@ -353,8 +353,8 @@ test('cooldown inspection follows a usable-page check, and a valid cookie clears
     usable = true;
     const { verificationId: ready } = await (await f.issue()).json();
     assert.deepEqual(await (await f.close(ready)).json(), { verificationCleared: true });
-    assert.deepEqual(checks, ['check', 'check', 'inspect', 'reset']);
-    assert.match(f.logged.at(-1), /challengeObserved=false, cleared=true/);
+    assert.deepEqual(checks, ['check', 'check', 'check', 'inspect', 'reset']);
+    assert.match(f.logged.at(-1), /challengeObserved=true, cleared=true/);
 });
 
 test('remote routes reject legacy ticket and asset requests, gate Origin, and limit assets to noVNC modules', async t => {
