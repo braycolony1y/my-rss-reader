@@ -16,8 +16,7 @@ export function createX11VncBridge({
     command = env.RSS_REMOTE_VIEW_X11VNC || 'x11vnc',
     spawnImpl = spawn,
     limits = {},
-    now = Date.now,
-    onArticleProgress
+    now = Date.now
 } = {}) {
     const idleMs = limits.idleMs ?? remoteViewDuration(env.RSS_REMOTE_VIEW_IDLE_MS, 180000);
     const maxMs = limits.maxMs ?? remoteViewDuration(env.RSS_REMOTE_VIEW_MAX_MS, 600000);
@@ -50,7 +49,6 @@ export function createX11VncBridge({
         if (current === session) current = undefined;
         clearTimeout(session.idleTimer);
         clearTimeout(session.maxTimer);
-        session.unsubscribe?.();
         session.abort.abort();
         if (session.child && children.has(session)) {
             session.child.kill('SIGTERM');
@@ -65,6 +63,7 @@ export function createX11VncBridge({
             forceClose.unref();
             session.ws.once('close', () => clearTimeout(forceClose));
         }
+        session.onClose?.();
     }
 
     async function start(session) {
@@ -134,9 +133,9 @@ export function createX11VncBridge({
         ws.resume();
     }
 
-    function attach(ws, { requestId, viewOnly }) {
+    function attach(ws, { viewOnly }, onClose) {
         if (current) close(current, 'Remote view replaced by a new connection');
-        const session = { ws, requestId, viewOnly, startedAt: now(), abort: new AbortController() };
+        const session = { ws, viewOnly, onClose, startedAt: now(), abort: new AbortController() };
         current = session;
         ws.pause();
         ws.on('error', () => close(session, 'Remote connection interrupted', 1011));
@@ -149,16 +148,12 @@ export function createX11VncBridge({
         session.resetIdle();
         session.maxTimer = setTimeout(() => close(session, 'Remote view time limit'), maxMs);
         session.maxTimer.unref();
-        session.unsubscribe = onArticleProgress?.((id, progress) => {
-            if (id === requestId && (progress.done || !progress.requiresHumanVerification)) {
-                close(session, 'Article verification ended');
-            }
-        });
         void start(session).catch(error => {
             if (session.closed) return;
             logStderr(String(error));
             close(session, 'Remote display unavailable', 1011);
         });
+        return reason => close(session, reason);
     }
 
     return {

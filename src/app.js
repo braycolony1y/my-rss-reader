@@ -1,13 +1,15 @@
 import * as summaryEngine from '../summary-engine.js';
 import { registerFilterLogRoutes } from './smart/prefilter/log-routes.js';
-import { sourceCooldown } from './articles/source-cooldown.js';
-import { acquireOpenCliBrowserOriginLease, releaseOpenCliBrowserOriginLease, revealOpenCliReaderVerification, startVozWarmTab } from './opencli-reader.js';
+import { articleSourceCooldown, sourceCooldown } from './articles/source-cooldown.js';
+import { acquireOpenCliBrowserOriginLease, releaseOpenCliBrowserOriginLease, openOpenCliVerificationTab, startVozWarmTab } from './opencli-reader.js';
+import { createOpenCliVerificationWorkspaces } from './browser/opencli-verification-tab.js';
 import { authMiddleware } from './middleware/auth.js';
-import { loadSessionAuth } from './auth/session.js';
+import { DEFAULT_SESSION_DATA_DIR, loadSessionAuth } from './auth/session.js';
 import { createRemoteViewTickets } from './remote-view/tickets.js';
 import { createX11VncBridge } from './remote-view/bridge.js';
 import { createRemoteViewUpgrade } from './remote-view/upgrade.js';
-import { isRemoteVerificationPending, registerRemoteViewRoutes } from './routes/remote-view-routes.js';
+import { registerRemoteViewRoutes } from './routes/remote-view-routes.js';
+import { createRemoteVerificationSessions } from './remote-view/verification-sessions.js';
 import { createPdfService } from './exports/pdf-service.js';
 import { registerPdfRoutes } from './routes/pdf-routes.js';
 import { isVozThreadUrl } from './voz-thread-state.js';
@@ -63,7 +65,7 @@ import { isSmartRefreshActive } from './smart/refresh/coordination.js';
 
 // Construct one owner per subsystem. Deferred callbacks below connect the
 // Smart engine and feed ingestion without module cycles or duplicate state.
-export async function createApplication({ isMainModule = false, databaseStore, sessionDataDir } = {}) {
+export async function createApplication({ isMainModule = false, databaseStore, sessionDataDir = DEFAULT_SESSION_DATA_DIR, openVerificationTab } = {}) {
     const config = loadConfiguration();
 
     const lifecycle = installProcessHandlers();
@@ -95,15 +97,25 @@ export async function createApplication({ isMainModule = false, databaseStore, s
     const enabled = process.env.RSS_REMOTE_VIEW !== '0';
     const allowedOrigins = process.env.RSS_ALLOWED_ORIGINS;
     const tickets = createRemoteViewTickets();
-    const bridge = createX11VncBridge({ onArticleProgress: progress.onArticleProgress });
+    const bridge = createX11VncBridge();
+    const workspaces = createOpenCliVerificationWorkspaces(sessionDataDir);
+    const workspaceCleanup = isMainModule ? workspaces.cleanup() : null;
+    const verification = createRemoteVerificationSessions({
+        async openTab(target, requestId, signal) {
+            await workspaceCleanup;
+            if (signal.aborted) return null;
+            return openVerificationTab
+                ? openVerificationTab(target, requestId, signal)
+                : openOpenCliVerificationTab(target, requestId, signal, workspaces);
+        },
+        progress, cooldown: articleSourceCooldown
+    });
     const remoteViewUpgrade = createRemoteViewUpgrade({
         auth, tickets, bridge, enabled, allowedOrigins,
-        trustProxy: http.app.get('trust proxy fn'),
-        isPending: requestId => isRemoteVerificationPending(progress.articleFetchProgress.get(requestId))
+        trustProxy: http.app.get('trust proxy fn'), verification
     });
     registerRemoteViewRoutes({
-        app: http.app, progress, tickets, bridge, enabled, allowedOrigins,
-        revealVerification: revealOpenCliReaderVerification
+        app: http.app, progress, tickets, bridge, enabled, allowedOrigins, verification
     });
 
     const cache = createArticleCache({
@@ -551,7 +563,9 @@ export async function createApplication({ isMainModule = false, databaseStore, s
         port: config.PORT,
         listenHost: config.LISTEN_HOST,
         remoteViewUpgrade,
-        closeRemoteViews: bridge.closeAll,
+        async closeRemoteViews(reason, options) {
+            await Promise.all([verification.closeAll(reason), bridge.closeAll(reason, options)]);
+        },
         startBackgroundServices: async () => {
             startVozWarmTab();
             await boardCache.initialize();

@@ -1,5 +1,5 @@
 import { runArticleFetchTask, getCurrentArticleFetchLaneContext } from './fetch-lanes.js';
-import { readPublisherResponse, assertNoPublisherVerification } from './publisher-verification.js';
+import { readPublisherResponse, assertNoPublisherVerification, isPublisherVerification, publisherVerificationRecords } from './publisher-verification.js';
 import { notifyReaderVerification } from './verification-notice.js';
 import sourceRegistry from '../sources/index.js';
 import { normalizeArticleSourceUrl, deletedSourceKind, deletedSourceTitle } from '../article-source-state.js';
@@ -66,7 +66,7 @@ export function createArticleReaders({
                     if (laneContext.lane !== 'p0' || !isActiveArticleSession(articleReaderSessions.get(requestId), url)) return false;
                     if (waitingForVerification) return true;
                     waitingForVerification = true;
-                    notifyReaderVerification(url, laneContext);
+                    notifyReaderVerification(url, laneContext, readerCandidates[index]);
                     updateArticleFetchProgress(requestId, 'verification',
                         'Please complete the CAPTCHA in the OpenCLI Chrome window. Keep this article open; reading will resume automatically after verification.',
                         { method: 'opencli', requiresHumanVerification: true, verificationUrl: readerCandidates[index] });
@@ -86,6 +86,7 @@ export function createArticleReaders({
             if (!remainedOnVerificationPage && stdout.trim()) break;
         }
         if (remainedOnVerificationPage || !stdout.trim()) {
+            if (remainedOnVerificationPage) publisherVerificationRecords.record(url, 'opencli-reader');
             throw new Error('OpenCLI remained on the publisher device-verification page after waiting');
         }
         const parsed = parseOpenCliMarkdown(stdout, url, { diagnostics: stderr });
@@ -236,6 +237,9 @@ export function createArticleReaders({
             return (response.status === 404 || response.status === 410)
                 ? `<!-- RSS_SOURCE_HTTP_STATUS:${response.status} -->${body}`
                 : body;
+        } catch (error) {
+            if (strategy === 'cloudflare' && isPublisherVerification(error)) publisherVerificationRecords.record(url, 'cloudflare');
+            throw error;
         } finally {
             clearTimeout(timeout);
         }

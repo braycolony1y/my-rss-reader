@@ -8,7 +8,6 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
-import { createArticleProgress } from '../src/articles/progress.js';
 import { createX11VncBridge } from '../src/remote-view/bridge.js';
 import { openInetdSocket } from '../src/remote-view/inetd.js';
 import { createRfbActivityTracker } from '../src/remote-view/rfb-activity.js';
@@ -18,12 +17,11 @@ const command = fileURLToPath(new URL('./helpers/fake-x11vnc.js', import.meta.ur
 async function fixture(t, limits = {}, ignoreTerm = false) {
     const directory = await mkdtemp(path.join(tmpdir(), 'rss-bridge-'));
     const log = path.join(directory, 'argv.jsonl');
-    const progress = createArticleProgress();
     const exits = [];
+    const closedSessions = [];
     const bridge = createX11VncBridge({
         command, limits,
         env: { ...process.env, DISPLAY: ':0', XAUTHORITY: '/test/.Xauthority', ADMIN_PASSWORD: 'test secret' },
-        onArticleProgress: progress.onArticleProgress,
         spawnImpl: (file, args, options) => {
             assert.deepEqual(Object.keys(options.env).sort(), ['DISPLAY', 'HOME', 'LANG', 'PATH', 'XAUTHORITY']);
             const child = spawn(file, args, { ...options, env: {
@@ -34,9 +32,10 @@ async function fixture(t, limits = {}, ignoreTerm = false) {
         }
     });
     const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-    server.on('connection', (ws, req) => bridge.attach(ws, {
-        requestId: 'request', viewOnly: req.url === '/view-only'
-    }));
+    let disconnect;
+    server.on('connection', (ws, req) => {
+        disconnect = bridge.attach(ws, { viewOnly: req.url === '/view-only' }, () => closedSessions.push(req.url));
+    });
     t.after(async () => {
         bridge.closeAll('Test complete', { force: true });
         for (const ws of server.clients) ws.terminate();
@@ -57,7 +56,7 @@ async function fixture(t, limits = {}, ignoreTerm = false) {
         return ws;
     }
 
-    return { open, progress, bridge, exits, async readLog() {
+    return { open, bridge, exits, closedSessions, disconnect: reason => disconnect(reason), async readLog() {
         return (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     } };
 }
@@ -79,8 +78,8 @@ test('bridge passes safe argv and view-only, transports binary data, and stops t
     assert.deepEqual(bridge.status(), { active: false });
 });
 
-test('new connections replace the old child, and progress end closes the active connection', { timeout: 6000 }, async t => {
-    const { open, readLog, exits, progress } = await fixture(t);
+test('new connections replace the old child and report both session closures', { timeout: 6000 }, async t => {
+    const { open, readLog, exits, disconnect, closedSessions } = await fixture(t);
     const original = await open();
     const replaced = once(original, 'close');
     const replacement = await open(true);
@@ -89,11 +88,11 @@ test('new connections replace the old child, and progress end closes the active 
     const log = await readLog();
     assert.notEqual(log[0].pid, log[1].pid);
     assert.equal(log[0].args.includes('-viewonly'), false);
-    progress.updateArticleFetchProgress('another', 'complete', 'Finished');
     const closed = once(replacement, 'close');
-    progress.finishArticleFetchProgress('request', 'Finished');
-    assert.match((await closed)[1].toString(), /verification ended/);
+    disconnect('Publisher verification cleared');
+    assert.match((await closed)[1].toString(), /verification cleared/);
     await exits[1];
+    assert.deepEqual(closedSessions, ['/', '/view-only']);
 });
 
 test('shutdown force-kills a child that ignores termination while closing the remote view', { timeout: 6000 }, async t => {
@@ -108,12 +107,14 @@ test('shutdown force-kills a child that ignores termination while closing the re
     assert.deepEqual(bridge.status(), { active: false });
 });
 
-test('a nonterminal progress update closes the connection when verification clears', { timeout: 6000 }, async t => {
-    const { open, progress } = await fixture(t);
+test('closing a connection reports to its verification owner only once', { timeout: 6000 }, async t => {
+    const { open, disconnect, closedSessions } = await fixture(t);
     const ws = await open();
     const closed = once(ws, 'close');
-    progress.updateArticleFetchProgress('request', 'extracting', 'Reading the article');
-    assert.match((await closed)[1].toString(), /verification ended/);
+    disconnect('Publisher verification cleared');
+    disconnect('Duplicate close');
+    assert.match((await closed)[1].toString(), /verification cleared/);
+    assert.deepEqual(closedSessions, ['/']);
 });
 
 test('idle timeout applies when the client sends no bytes', { timeout: 10000 }, async t => {

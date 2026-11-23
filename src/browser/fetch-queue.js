@@ -5,7 +5,9 @@ export function createBrowserFetchQueue({ canFetchConcurrently = () => false } =
     const jobs = new Map();
     const running = new Set();
     let sequence = 0;
+    let reserved = false;
     function pump() {
+        if (reserved) return;
         const concurrent = canFetchConcurrently();
         const limit = concurrent ? 2 : 1;
         pending.sort((a, b) => a.priority - b.priority || a.sequence - b.sequence);
@@ -23,6 +25,17 @@ export function createBrowserFetchQueue({ canFetchConcurrently = () => false } =
         }
     }
     return {
+        tryReserve() {
+            if (reserved || running.size) return null;
+            reserved = true;
+            let released = false;
+            return () => {
+                if (released) return;
+                released = true;
+                reserved = false;
+                pump();
+            };
+        },
         run(key, run, priority = 4) {
             const existing = jobs.get(key);
             if (existing) {

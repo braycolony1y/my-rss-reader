@@ -19,11 +19,11 @@ export function createRemoteViewTickets({
     }
 
     return {
-        issue({ sessionId, requestId, viewOnly }) {
+        issue({ sessionId, requestId, viewOnly, origin, url, verificationId }) {
             sweep();
             const ticket = randomBytes(32).toString('base64url');
             const expiresAt = now() + ttlMs;
-            pending.set(ticket, { sessionId, requestId, viewOnly, expiresAt });
+            pending.set(ticket, { sessionId, requestId, viewOnly, origin, url, verificationId, expiresAt });
             return { ticket, expiresAt };
         },
         consume(ticket, sessionId) {

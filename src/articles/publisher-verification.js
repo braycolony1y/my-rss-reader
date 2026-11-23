@@ -1,4 +1,44 @@
 import { readResponseText } from '../fetch-response.js';
+
+export const VERIFICATION_RECORD_MS = 30 * 60_000;
+
+export function verificationTarget(value) {
+    if (typeof value !== 'string') return null;
+    try {
+        const url = new URL(value);
+        if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) {
+            url.hash = '';
+            return { origin: url.origin, url: url.href };
+        }
+    } catch {}
+    return null;
+}
+
+export function createPublisherVerificationRecords({ now = Date.now } = {}) {
+    const records = new Map();
+    return {
+        record(url, source, detectedAt = now()) {
+            const target = verificationTarget(url);
+            if (!target) return null;
+            const record = { ...target, detectedAt, source };
+            records.delete(target.origin);
+            records.set(target.origin, record);
+            if (records.size > 1024) records.delete(records.keys().next().value);
+            return record;
+        },
+        get: origin => records.get(origin),
+        recent(origin) {
+            const record = records.get(origin);
+            return record && now() - record.detectedAt < VERIFICATION_RECORD_MS ? record : null;
+        },
+        clear(origin, expected) {
+            if (records.get(origin) === expected) records.delete(origin);
+        }
+    };
+}
+
+export const publisherVerificationRecords = createPublisherVerificationRecords();
+
 // Shared by HTTP readers and the browser reader child process.
 export function isPublisherVerification(value) {
     if (value?.code === 'PUBLISHER_VERIFICATION') return true;

@@ -99,7 +99,7 @@ test('verification Retry explicitly bypasses the server cache', () => {
     assert.equal(options.bypassCache, true);
 });
 
-test('progress closes the remote view, then retries a failed reader once after a remote session', () => {
+test('clearance progress closes the view and defers its one retry until the active reader finishes', () => {
     const context = { window: {} };
     vm.runInNewContext(readFileSync(new URL('../public/js/article/verification-notice.js', import.meta.url), 'utf8'), context);
     const notices = context.window.ReaderPublisherVerification;
@@ -112,25 +112,27 @@ test('progress closes the remote view, then retries a failed reader once after a
         openArticleOverlay: (article, options) => { attempts.push({ article, options }); }
     };
     let disconnects = 0;
-    const active = { requestId: 'active', used: true, rfb: { disconnect() { disconnects++; } } };
+    const active = { requestId: 'active', rfb: { disconnect() { disconnects++; } } };
     notices.remoteRequests.set(component, active);
     notices.applyProgress(component, { requiresHumanVerification: false }, 'another');
     assert.equal(component.remoteVerificationOpen, true);
     notices.applyProgress(component, { stage: 'fetching' }, 'active');
+    assert.equal(component.remoteVerificationOpen, true);
+    notices.applyProgress(component, { stage: 'fetching', verificationCleared: true }, 'active');
     assert.equal(component.remoteVerificationOpen, false);
     assert.equal(disconnects, 1);
     assert.equal(attempts.length, 0);
     notices.applyProgress(component, { done: true, failed: true }, 'active');
     assert.equal(attempts.length, 0);
     component.isLoadingOverlay = false;
-    notices.finishRemote(component, 'active', true);
+    notices.finishRemote(component, 'active');
     notices.applyProgress(component, { done: true, failed: true }, 'active');
     assert.equal(attempts.length, 1);
     assert.equal(attempts[0].options.bypassCache, true);
     assert.equal(attempts[0].options.remoteVerificationRetried, true);
     assert.equal(component.articleContentCache.has(url), false);
-    notices.remoteRequests.set(component, { requestId: 'active', used: true });
-    notices.finishRemote(component, 'active', true);
+    notices.applyProgress(component, { verificationCleared: true }, 'active');
+    notices.finishRemote(component, 'active');
     assert.equal(attempts.length, 1);
 });
 

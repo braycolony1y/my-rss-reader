@@ -1,15 +1,15 @@
-                <div x-show="overlayProgress.publisherVerification && (isLoadingOverlay || overlayError || overlayTryingMethod || overlayMethodError)"
+                <div x-show="remoteVerificationOpen || (overlayProgress.publisherVerification && (isLoadingOverlay || overlayError || overlayTryingMethod || overlayMethodError))"
                     data-publisher-verification class="publisher-verification-notice">
                     <div role="alert">
                         <strong>Security verification required</strong>
-                        <p>If the reader’s Chrome window is waiting, reading resumes after you complete verification. You can also open the original article.</p>
+                        <p>This site is asking for a security check. Tap “Solve it here” to complete it in the reader’s browser, or open the original article.</p>
                     </div>
                     <div class="publisher-verification-actions">
                         <a :href="overlayProgress.publisherVerification?.url || '#'" target="_blank" rel="noopener noreferrer">Open original article ↗</a>
                         <button type="button" x-show="!isLoadingOverlay && !overlayTryingMethod" @click="ReaderPublisherVerification.retry($data)">Retry article</button>
-                        <button type="button" x-show="ReaderPublisherVerification.isPending($data) && remoteVerificationAvailable && !authLegacy && !remoteVerificationOpen"
+                        <button type="button" x-show="overlayProgress.publisherVerification?.remoteEligible && remoteVerificationAvailable && !authLegacy && !remoteVerificationOpen"
                             @click="ReaderPublisherVerification.openRemote($data)">Solve it here</button>
-                        <button type="button" x-show="ReaderPublisherVerification.isPending($data) && remoteVerificationAvailable && authLegacy"
+                        <button type="button" x-show="overlayProgress.publisherVerification?.remoteEligible && remoteVerificationAvailable && authLegacy"
                             @click="logout()">Sign in again to use remote verification</button>
                     </div>
                     <section x-show="remoteVerificationOpen" x-cloak class="remote-verification" aria-label="Remote browser">
@@ -27,7 +27,7 @@
                         <div class="remote-verification-viewport">
                             <div class="remote-verification-screen" x-ref="remoteVerificationScreen"></div>
                             <p role="status" x-show="remoteVerificationState !== 'connected'"
-                                x-text="remoteVerificationState === 'connecting' ? 'Connecting to Chrome…' : 'Remote view disconnected.'"></p>
+                                x-text="remoteVerificationState === 'connecting' ? 'Connecting to Chrome…' : (remoteVerificationError || 'Remote view disconnected.')"></p>
                         </div>
                     </section>
                 </div>

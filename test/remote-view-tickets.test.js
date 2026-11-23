@@ -4,7 +4,10 @@ import { createRemoteViewTickets } from '../src/remote-view/tickets.js';
 
 test('a ticket is random, scoped to its issuing session and redeemable once', () => {
     const tickets = createRemoteViewTickets({ now: () => 10, ttlMs: 20 });
-    const session = { sessionId: 'one', requestId: 'article', viewOnly: true };
+    const session = {
+        sessionId: 'one', requestId: 'article', viewOnly: true, verificationId: 'verification',
+        origin: 'https://publisher.test', url: 'https://publisher.test/article'
+    };
     const issued = tickets.issue(session);
     assert.match(issued.ticket, /^[A-Za-z0-9_-]{43}$/);
     assert.equal(issued.expiresAt, 30);

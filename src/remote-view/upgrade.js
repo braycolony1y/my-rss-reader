@@ -22,7 +22,7 @@ export function createRemoteViewOriginCheck({ allowedOrigins = [], trustProxy } 
 }
 
 export function createRemoteViewUpgrade({
-    auth, tickets, bridge, allowedOrigins, trustProxy, enabled, isPending = () => true
+    auth, tickets, bridge, allowedOrigins, trustProxy, enabled, verification
 }) {
     const allowed = createRemoteViewOriginCheck({ allowedOrigins, trustProxy });
     const wss = new WebSocketServer({
@@ -47,12 +47,13 @@ export function createRemoteViewUpgrade({
         const session = auth.verify(req);
         if (!session) return reject(socket, '401 Unauthorized');
         const ticket = tickets.consume(new URLSearchParams(query).get('ticket'), session.sessionId);
-        if (!ticket || !isPending(ticket.requestId)) return reject(socket, '403 Forbidden');
+        const verificationSession = ticket && verification.canAttach(ticket);
+        if (!verificationSession) return reject(socket, '403 Forbidden');
 
         // ws validates the RFC 6455 handshake before starting the child.
         wss.handleUpgrade(req, socket, head, ws => {
             ws.once('close', auth.onRevocation(session, () => ws.terminate()));
-            bridge.attach(ws, ticket);
+            verification.attach(ws, ticket, bridge, verificationSession);
         });
     };
 }

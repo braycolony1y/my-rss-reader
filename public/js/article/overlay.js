@@ -32,6 +32,7 @@ const ReaderArticleOverlay = {
                 remoteVerificationAvailable: null,
                 remoteVerificationOpen: false,
                 remoteVerificationState: '',
+                remoteVerificationError: '',
                 remoteVerificationViewOnly: false,
                 remoteVerificationFit: true,
                 remoteVerificationRetried: false,
@@ -365,7 +366,7 @@ const ReaderArticleOverlay = {
                             if (this.overlayProgressInterval) clearInterval(this.overlayProgressInterval);
                             this.overlayProgressInterval = null;
                             this.overlayTryingMethod = false;
-                            ReaderPublisherVerification.finishRemote(this, requestId, Boolean(this.overlayMethodError));
+                            ReaderPublisherVerification.finishRemote(this, requestId);
                         }
                     }
                 },
@@ -697,7 +698,10 @@ const ReaderArticleOverlay = {
                                 this.applyOverlayArticleData(data, article);
                             }
                         } else {
-                            this.overlayError = 'Failed to load article content.';
+                            const data = await res.json().catch(() => null);
+                            if (this.overlayRequestId !== requestId || !this.articleOverlayOpen) return;
+                            ReaderPublisherVerification.apply(this, data);
+                            this.overlayError = data?.error || 'Failed to load article content.';
                         }
                     } catch (e) {
                         if (this.overlayRequestId === requestId) this.overlayError = 'Network error: ' + e.message;
@@ -706,7 +710,7 @@ const ReaderArticleOverlay = {
                             if (this.overlayProgressInterval) clearInterval(this.overlayProgressInterval);
                             this.overlayProgressInterval = null;
                             this.isLoadingOverlay = false;
-                            ReaderPublisherVerification.finishRemote(this, requestId, Boolean(this.overlayError));
+                            ReaderPublisherVerification.finishRemote(this, requestId);
                         }
                     }
                 },

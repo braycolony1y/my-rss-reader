@@ -7,6 +7,7 @@ import { createApplication } from '../../src/app.js';
 
 const feedUrl = 'https://refactor.example/feed.xml';
 const articleUrl = 'https://refactor.example/article-one';
+const verificationUrl = 'https://verify-fixture.test/article';
 const feed = { url: feedUrl, title: 'Fixture feed', category: 'World', fetchMethods: ['direct'] };
 const article = { link: articleUrl, title: 'Fixture article', feedUrl, feedTitle: 'Fixture feed', feedCategory: 'World', pubDate: new Date().toISOString(), content: 'Fixture excerpt' };
 const snapshot = Object.fromEntries(Object.entries({
@@ -21,6 +22,9 @@ const realFetch = globalThis.fetch;
 let publisherRequests = 0;
 globalThis.fetch = async (url, options) => {
     const target = String(url);
+    if (target.startsWith('https://rss-proxy.k1d.workers.dev/') && new URL(target).searchParams.get('url')?.startsWith(verificationUrl)) {
+        return new Response('<title>Just a moment...</title><form id="cf-chl-fixture"></form>', { status: 403 });
+    }
     if (target === feedUrl) return new Response(`<?xml version="1.0"?><rss version="2.0"><channel><title>Fixture feed</title><item><title>Fixture article refreshed</title><link>${articleUrl}</link><description>Fixture feed excerpt</description><pubDate>${new Date().toUTCString()}</pubDate></item></channel></rss>`);
     if (target.startsWith('https://refactor.example/')) {
         publisherRequests++;
@@ -34,7 +38,13 @@ if (process.argv.includes('--corrupt-revocations')) {
     await fs.mkdir('database_state', { recursive: true });
     await fs.writeFile('database_state/.session-revocations.json', '{bad');
 }
-const application = await createApplication({ sessionDataDir: 'database_state' });
+const application = await createApplication({
+    sessionDataDir: 'database_state',
+    openVerificationTab: async ({ url }) => {
+        assert.equal(url, verificationUrl);
+        return { check: async () => false, close: async () => {} };
+    }
+});
 const server = application.app.listen(0, '127.0.0.1');
 server.on('upgrade', application.remoteViewUpgrade);
 await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
@@ -175,9 +185,17 @@ try {
         console.log('PDF_HTTP_SMOKE_OK');
     }
     if (remoteViewSmoke) {
-        application.progress.updateArticleFetchProgress('smoke-verification', 'verification', 'Waiting', { requiresHumanVerification: true });
+        const articleQuery = new URLSearchParams({ url: verificationUrl, strategy: 'cloudflare', requestId: 'smoke-verification', interactive: '1' });
+        const failed = await request('/api/article-content?' + articleQuery);
+        assert.match(failed.data.error, /verification/);
+        assert.equal(failed.data.publisherVerification.origin, 'https://verify-fixture.test');
+        assert.equal(failed.data.publisherVerification.remoteEligible, true);
+        const blocked = (await request('/api/article-content-progress?id=smoke-verification')).data;
+        assert.equal(blocked.done, true);
+        assert.equal(blocked.failed, true);
+        assert.equal(blocked.requiresHumanVerification, undefined);
         const issue = () => request('/api/remote-view/ticket', {
-            method: 'POST', headers: { Origin: base }, body: { requestId: 'smoke-verification' }
+            method: 'POST', headers: { Origin: base }, body: { requestId: 'smoke-verification', url: verificationUrl }
         });
         const ticket = await issue();
         assert.equal(ticket.status, 200);

@@ -1,10 +1,11 @@
 import { getCurrentArticleFetchLaneContext } from './fetch-lanes.js';
 import { sourceCooldown } from './source-cooldown.js';
-import { publisherVerificationError } from './publisher-verification.js';
+import { publisherVerificationError, publisherVerificationRecords, verificationTarget } from './publisher-verification.js';
 import {deferPublisherVerification} from './publisher-fallbacks.js';
 
-export function notifyReaderVerification(url, context = getCurrentArticleFetchLaneContext()) {
-    context.onVerification?.({ url });
+export function notifyReaderVerification(url, context = getCurrentArticleFetchLaneContext(), verificationUrl = url) {
+    publisherVerificationRecords.record(verificationUrl, 'opencli-reader');
+    context.onVerification?.({ url: verificationUrl, remoteEligible: true });
     if (deferPublisherVerification(url, publisherVerificationError())) return;
     // Human waiting is already in progress; record before that wait finishes.
     const recorded = sourceCooldown.record(url, publisherVerificationError());
@@ -18,9 +19,14 @@ export function createVerificationNoticeMiddleware(updateProgress) {
         const json = res.json.bind(res);
         context.onVerification = details => {
             if (context.lane !== 'p0') return;
+            const target = verificationTarget(details.url);
+            const record = publisherVerificationRecords.recent(target?.origin);
             const notice = {
                 ...details,
-                message: 'This source requires security verification. Complete it in the reader’s Chrome window, or open the original article. Then retry if reading does not resume.'
+                ...(target && { origin: target.origin }),
+                remoteEligible: Boolean(target && (record || details.remoteEligible
+                    || (context.remoteVerificationSupported && details.retryAt > Date.now()))),
+                message: 'This site is asking for a security check. Tap “Solve it here” to complete it in the reader’s browser, or open the original article.'
             };
             res.publisherVerificationNotice = notice;
             updateProgress(context.requestId, 'verification', notice.message, { publisherVerification: notice });
@@ -36,6 +42,6 @@ export function withVerificationNotice(res, payload) {
 }
 
 export function retainVerificationNotice(previous, extra) {
-    return previous?.publisherVerification && !extra.publisherVerification
+    return previous?.publisherVerification && !Object.hasOwn(extra, 'publisherVerification')
         ? { publisherVerification: previous.publisherVerification } : {};
 }

@@ -77,6 +77,8 @@ test('simultaneous foreground subscribers both receive the manual verification n
     const follower = start('follower');
     finish();
     for (const payload of await Promise.all([primary, follower])) assert.equal(payload.publisherVerification.url, FT);
+    assert.equal(progress.articleFetchProgress.get('follower').publisherVerification.url, FT);
+    assert.equal(progress.articleFetchProgress.get('follower').articleUrl, FT);
 });
 
 test('each publisher escalates independently; foreground and cached work remain possible', async () => {

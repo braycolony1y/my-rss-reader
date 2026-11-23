@@ -5,6 +5,113 @@ import { readFileSync } from 'node:fs';
 import { createReaderAssetRenderer, READER_ASSET_PATHS } from '../src/ui/reader-assets.js';
 import { composeReaderPartials } from '../src/ui/reader-partials.js';
 
+test('a failed article exposes remote verification and retries once when session status confirms clearance', async () => {
+    const url = 'https://voz.vn/t/fixture.1';
+    const retries = [];
+    const requests = [];
+    let poll;
+    let cleared = false;
+    const browser = vm.createContext({
+        window: {}, URLSearchParams, AbortController,
+        setInterval(run, ms) { assert.equal(ms, 2000); poll = run; return 1; },
+        clearInterval() {}, setTimeout() { return 2; }, clearTimeout() {},
+        fetch: async (endpoint, options) => {
+            requests.push([endpoint, options]);
+            const data = endpoint.includes('/ticket')
+                ? { ticket: 'ticket', wsPath: '/api/remote-view/ws', verificationId: 'view' }
+                : { enabled: true, available: true, verificationCleared: cleared };
+            return { ok: true, json: async () => data };
+        }
+    });
+    const script = readFileSync(new URL('../public/js/article/verification-notice.js', import.meta.url), 'utf8');
+    vm.runInContext(script, browser);
+    const notices = browser.window.ReaderPublisherVerification;
+    const component = {
+        articleOverlayOpen: true, isLoadingOverlay: false, overlayTryingMethod: false,
+        overlayRequestId: 'failed-article', overlayProgress: { done: true }, overlayError: 'HTTP 403',
+        remoteVerificationOpen: false, remoteVerificationAvailable: null, authLegacy: false,
+        overlayArticle: { link: url, isCached: true }, articleContentCache: new Map([[url, {}]]),
+        articleReaderUrl: article => article.link,
+        openArticleOverlay: (article, options) => retries.push({ article, options })
+    };
+    const notice = { url, origin: 'https://voz.vn', remoteEligible: true };
+    notices.apply(component, { publisherVerification: notice });
+    await new Promise(resolve => setImmediate(resolve));
+
+    const template = readFileSync(new URL('../public/components/article/verification-notice.html', import.meta.url), 'utf8');
+    const wrapper = template.match(/<div x-show="([^"]+)"/)[1];
+    const solve = template.match(/x-show="([^"]+)"\s+@click="ReaderPublisherVerification.openRemote\(\$data\)">Solve it here/)[1];
+    const evaluate = expression => Boolean(vm.runInNewContext(expression, { ...component }));
+    assert.equal(evaluate(wrapper), true);
+    assert.equal(evaluate(solve), true);
+    assert.equal(component.overlayProgress.requiresHumanVerification, undefined);
+    notices.finishRemote(component, 'failed-article');
+    assert.equal(retries.length, 0);
+
+    await notices.openRemote(component);
+    const ticket = requests.find(([endpoint]) => endpoint === '/api/remote-view/ticket');
+    assert.equal(JSON.parse(ticket[1].body).url, url);
+    assert.equal(component.remoteVerificationOpen, true);
+    assert.equal(evaluate(solve), false);
+    await poll();
+    assert.equal(retries.length, 0);
+    cleared = true;
+    await poll();
+    assert.equal(requests.at(-1)[0], '/api/remote-view/status?verificationId=view');
+    assert.equal(component.remoteVerificationOpen, false);
+    assert.equal(component.overlayProgress.publisherVerification, null);
+    assert.equal(component.articleContentCache.has(url), false);
+    assert.equal(retries[0].article.isCached, false);
+    assert.equal(retries[0].options.bypassCache, true);
+    notices.applyProgress(component, { verificationCleared: true }, 'failed-article');
+    await poll();
+    assert.equal(retries.length, 1);
+});
+
+for (const stopBy of ['inactive status', 'close', 'three-minute cap']) {
+    test(`remote verification stops status polling after ${stopBy}`, async () => {
+        let tick;
+        let expire;
+        let pollCalls = 0;
+        let intervalClears = 0;
+        let timeoutClears = 0;
+        let finishPoll;
+        let pollSignal;
+        const browser = vm.createContext({
+            window: {}, URLSearchParams, AbortController,
+            setInterval(run, delay) { assert.equal(delay, 2000); tick = run; return 1; },
+            clearInterval(id) { assert.equal(id, 1); intervalClears++; },
+            setTimeout(run, delay) { assert.equal(delay, 180_000); expire = run; return 2; },
+            clearTimeout(id) { assert.equal(id, 2); timeoutClears++; },
+            async fetch(endpoint, { signal }) {
+                if (endpoint.endsWith('/close')) return { ok: true, json: async () => ({ verificationCleared: false }) };
+                pollCalls++;
+                pollSignal = signal;
+                if (stopBy !== 'inactive status') await new Promise(resolve => { finishPoll = resolve; });
+                return { ok: true, json: async () => ({ session: { active: false } }) };
+            }
+        });
+        vm.runInContext(readFileSync(new URL('../public/js/article/verification-notice.js', import.meta.url), 'utf8'), browser);
+        const notices = browser.window.ReaderPublisherVerification;
+        const component = { overlayProgressInterval: 1, remoteVerificationOpen: true };
+        const connection = new AbortController();
+        const request = { connection, verificationId: 'active-session' };
+        notices.remoteRequests.set(component, request);
+        notices.pollRemoteStatus(component, request, connection);
+        const result = tick();
+        if (stopBy === 'close') notices.closeRemote(component);
+        if (stopBy === 'three-minute cap') expire();
+        finishPoll?.();
+        await result;
+        await tick();
+        assert.equal(pollCalls, 1);
+        assert.equal(pollSignal.aborted, true);
+        assert.equal(intervalClears, 1);
+        assert.equal(timeoutClears, 1);
+        assert.equal(request.stopStatusPoll, null);
+    });
+}
+
 test('feature composition preserves lazy getters, proxy this, and per-instance state', () => {
     const context = vm.createContext({});
     vm.runInContext(readFileSync(new URL('../public/js/app/component.js', import.meta.url), 'utf8'), context);

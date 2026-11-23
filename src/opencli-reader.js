@@ -7,9 +7,14 @@ import { summarizeBrowserResources } from './browser/resource-state.js';
 export const getOpenCliResourceState = () => summarizeBrowserResources(openCliBrowserFetchStates, openCliBrowserFetchQueues, openCliReaderPools);
 import { getCurrentArticleFetchLaneContext, withArticleFetchLane } from './articles/fetch-lanes.js';
 import { fork } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { createOpenCliVerificationPage, openVerificationTab } from './browser/opencli-verification-tab.js';
 
-import { isVerificationPage, readWithHumanVerification, isPublisherHttpChallenge as isOpenCliBrowserFetchChallenge } from './articles/publisher-verification.js';
+import {
+    isVerificationPage, readWithHumanVerification, isPublisherHttpChallenge as isOpenCliBrowserFetchChallenge,
+    isPublisherVerification, publisherVerificationRecords
+} from './articles/publisher-verification.js';
 export { isVerificationPage, readWithHumanVerification };
 
 export function isActiveArticleSession(session, url, now = Date.now()) {
@@ -264,10 +269,12 @@ async function waitForOpenCliBrowserUsablePage(page, timeoutMs = 20000) {
         await openCliBrowserFetchSleep(500);
     }
 
-    throw new Error(
+    const error = new Error(
         'OpenCLI browser navigation did not become usable'
         + (last?.title ? `: ${last.title}` : '')
     );
+    if (last?.challenge) error.code = 'PUBLISHER_VERIFICATION';
+    throw error;
 }
 
 async function refreshOpenCliBrowserFetchSession(state, url) {
@@ -692,11 +699,9 @@ async function attemptOpenCliDirectFetch(state, url) {
         error = caught;
     }
 
-    return {
-        result,
-        error,
-        details: describeOpenCliFetchAttempt(result, error)
-    };
+    const details = describeOpenCliFetchAttempt(result, error);
+    if (details.challenge || isPublisherVerification(error)) publisherVerificationRecords.record(url, 'opencli-profile');
+    return { result, error, details };
 }
 
 async function attemptOpenCliBrowserFetch(state, url) {
@@ -709,11 +714,9 @@ async function attemptOpenCliBrowserFetch(state, url) {
         error = caught;
     }
 
-    return {
-        result,
-        error,
-        details: describeOpenCliFetchAttempt(result, error)
-    };
+    const details = describeOpenCliFetchAttempt(result, error);
+    if (details.challenge || isPublisherVerification(error)) publisherVerificationRecords.record(url, 'opencli-fetch');
+    return { result, error, details };
 }
 
 async function ensureOpenCliSharedBrowserReady(state, url, {
@@ -742,6 +745,10 @@ async function ensureOpenCliSharedBrowserReady(state, url, {
         try {
             await refreshOpenCliBrowserFetchSession(state, url);
         } catch (firstError) {
+            if (isPublisherVerification(firstError)) {
+                publisherVerificationRecords.record(url, 'opencli-navigation');
+                throw firstError;
+            }
             // OPENCLI_SHARED_PAGE_RECOVERY_V6
             //
             // Browser Bridge may have removed the physical target while this
@@ -764,6 +771,10 @@ async function ensureOpenCliSharedBrowserReady(state, url, {
             try {
                 await refreshOpenCliBrowserFetchSession(state, url);
             } catch (retryError) {
+                if (isPublisherVerification(retryError)) {
+                    publisherVerificationRecords.record(url, 'opencli-navigation');
+                    throw retryError;
+                }
                 // Leave the next request with a fresh wrapper instead of the
                 // just-failed target so one bad Chromium target cannot poison
                 // every later VOZ open.
@@ -818,6 +829,7 @@ async function runOpenCliBrowserOnly(state, url, {
             );
         }
 
+        if (isPublisherVerification(browserAttempt.error)) throw browserAttempt.error;
         return finishOpenCliBrowserFetchResult(browserAttempt.result);
     }
 
@@ -1122,6 +1134,7 @@ async function touchOpenCliPinnedBrowserPage(origin) {
     // Heartbeats are keep-alive only. They must never create, navigate,
     // rebind, or replace a browser page. Real fetch work owns creation.
     if (
+        openCliBrowserFetchQueues.get(origin)?.verificationReserved ||
         !state?.browserReady ||
         !state?.browserLeaseOpen ||
         !state.page?.getActivePage?.()
@@ -1469,7 +1482,7 @@ const OPENCLI_READER_MAX_POOLS = Math.max(1, Number(process.env.RSS_OPENCLI_READ
 function closeIdleOpenCliReaderPools(keep) {
     for (const pool of [...openCliReaderPools.values()]) {
         if (openCliReaderPools.size <= keep) return;
-        if (pool.jobs.size || pool.closing) continue;
+        if (pool.jobs.size || pool.closing || pool.verificationLease) continue;
         clearOpenCliReaderPoolIdleTimer(pool);
         pool.closing = true;
         openCliReaderPools.delete(pool.origin);
@@ -1516,11 +1529,11 @@ function rejectOpenCliReaderPoolJobs(pool, error) {
 function scheduleOpenCliReaderPoolIdleClose(pool) {
     clearOpenCliReaderPoolIdleTimer(pool);
 
-    if (pool.jobs.size !== 0 || pool.closing) return;
+    if (pool.jobs.size !== 0 || pool.closing || pool.verificationLease) return;
 
     pool.idleTimer = setTimeout(() => {
         pool.idleTimer = null;
-        if (pool.jobs.size !== 0 || pool.closing) return;
+        if (pool.jobs.size !== 0 || pool.closing || pool.verificationLease) return;
 
         pool.closing = true;
         if (openCliReaderPools.get(pool.origin) === pool) {
@@ -1641,6 +1654,9 @@ function createOpenCliReaderPool(origin) {
             clearOpenCliReaderJobTimer(job);
             pool.jobs.delete(jobId);
 
+            if (!message.ok && isPublisherVerification({ message: message.error, code: message.code })) {
+                publisherVerificationRecords.record(job.url, 'opencli-reader');
+            }
             if (message.ok) {
                 job.resolve({
                     stdout: String(message.stdout || ''),
@@ -1648,10 +1664,10 @@ function createOpenCliReaderPool(origin) {
                 });
             } else {
                 job.reject(
-                    new Error(
+                    Object.assign(new Error(
                         String(message.error || message.stderr || '').trim()
                         || 'OpenCLI reader failed.'
-                    )
+                    ), { code: message.code })
                 );
             }
 
@@ -1695,17 +1711,79 @@ function createOpenCliReaderPool(origin) {
     return pool;
 }
 
-export function revealOpenCliReaderVerification(url, requestId) {
-    let pool;
-    try {
-        pool = openCliReaderPools.get(getOpenCliReaderOrigin({ url }));
-    } catch {
-        return;
+async function acquireReaderVerificationTab(origin, requestId, signal) {
+    const pool = openCliReaderPools.get(origin);
+    if (signal?.aborted || !pool?.child.connected || pool.closing || pool.verificationLease) return null;
+    const job = [...pool.jobs.values()].find(entry => entry.waitingForVerification && entry.requestId === requestId);
+    const leaseId = randomUUID();
+    pool.verificationLease = leaseId;
+    clearOpenCliReaderPoolIdleTimer(pool);
+    const release = () => {
+        if (pool.verificationLease !== leaseId) return;
+        pool.verificationLease = null;
+        if (pool.child.connected) pool.child.send({ type: 'release-verification-tab', leaseId }, () => {});
+        scheduleOpenCliReaderPoolIdleClose(pool);
+    };
+    const reply = await new Promise(resolve => {
+        function receive(message) {
+            if (message?.type === 'verification-tab' && message.leaseId === leaseId) finish(message);
+        }
+        function finish(message) {
+            clearTimeout(timer);
+            pool.child.off('message', receive);
+            signal?.removeEventListener('abort', abort);
+            resolve(message);
+        }
+        const abort = () => finish(null);
+        const timer = setTimeout(() => finish(null), 5000);
+        signal?.addEventListener('abort', abort, { once: true });
+        pool.child.on('message', receive);
+        pool.child.send({ type: 'reserve-verification-tab', leaseId, jobId: job?.jobId }, error => {
+            if (error) finish(null);
+        });
+    });
+    if (!reply?.target) {
+        release();
+        return null;
     }
-    if (!pool?.child.connected) return;
-    const job = [...pool.jobs.values()].find(entry => entry.waitingForVerification && entry.url === url
-        && (requestId === undefined || entry.requestId === requestId));
-    if (job) pool.child.send({ type: 'reveal-verification', jobId: job.jobId }, () => {});
+    return { target: reply.target, page: createOpenCliVerificationPage(reply.options), release };
+}
+
+function acquireSharedVerificationTab(origin) {
+    const state = openCliBrowserFetchStates.get(origin);
+    const target = state?.page.getActivePage();
+    if (!target) return null;
+    const tracker = getOpenCliBrowserFetchTracker(origin);
+    const unlock = tracker.closePromise ? null : tracker.queue.tryReserve();
+    if (!unlock) return null;
+    cancelOpenCliBrowserIdleClose(tracker);
+    tracker.pending++;
+    tracker.verificationReserved = true;
+    return {
+        target,
+        page: createOpenCliVerificationPage(state.page._sessionOpts()),
+        release() {
+            tracker.verificationReserved = false;
+            tracker.pending--;
+            unlock();
+            scheduleOpenCliBrowserIdleClose(origin, tracker);
+        }
+    };
+}
+
+export function openOpenCliVerificationTab(target, requestId, signal, workspaces) {
+    const { origin } = target;
+    return openVerificationTab(target, {
+        acquireExisting: [
+            () => acquireReaderVerificationTab(origin, requestId, signal),
+            () => acquireSharedVerificationTab(origin)
+        ],
+        createPage: () => workspaces.createPage({
+            idleTimeout: 60, windowMode: 'background', surface: 'browser',
+            preferredContextId: process.env.OPENCLI_BROWSER_PROFILE || process.env.OPENCLI_PROFILE || undefined
+        }, signal),
+        signal
+    });
 }
 
 export function runOpenCliReader(kwargs, canWait = () => false, { onVerificationEnd, requestId } = {}) {
@@ -1767,7 +1845,7 @@ if (process.argv[2] === '--reader-pool-worker') {
     const queue = [];
     const verificationWaiters = new Map();
     let waitingJobId = null;
-    let revealInFlight;
+    let verificationLease;
 
     const writeChunkToString = chunk =>
         Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '');
@@ -1791,23 +1869,8 @@ if (process.argv[2] === '--reader-pool-worker') {
         reply({ type: 'verification', jobId });
     });
 
-    async function revealActivePage() {
-        const target = activePage?.getActivePage();
-        if (!target || revealInFlight) return;
-        let timer;
-        try {
-            revealInFlight = activePage.selectTab(target);
-            await Promise.race([revealInFlight, new Promise(resolve => { timer = setTimeout(resolve, 5000); })]);
-        } catch {
-            // The reader can continue if its tab was closed or the bridge is unavailable.
-        } finally {
-            clearTimeout(timer);
-            revealInFlight = undefined;
-        }
-    }
-
     const closeReaderTabAndExit = async (code = 0) => {
-        if (activePage) {
+        if (activePage && !verificationLease) {
             try {
                 // Close the exact owned tab, NOT closeWindow()/lease release.
                 // The latter is the path that produced orphan about:blank tabs.
@@ -1882,7 +1945,8 @@ if (process.argv[2] === '--reader-pool-worker') {
                 ok: false,
                 stdout,
                 stderr,
-                error: error?.message || String(error)
+                error: error?.message || String(error),
+                code: error?.code
             });
         } finally {
             process.stdout.write = originalStdoutWrite;
@@ -1937,7 +2001,7 @@ if (process.argv[2] === '--reader-pool-worker') {
             processing = true;
 
             try {
-                while (queue.length > 0) {
+                while (!verificationLease && queue.length > 0) {
                     const job = queue.shift();
                     await runJob(job, command, setDaemonCommandTimeoutSeconds);
                 }
@@ -1956,8 +2020,20 @@ if (process.argv[2] === '--reader-pool-worker') {
                 return;
             }
 
-            if (message?.type === 'reveal-verification') {
-                if (waitingJobId && message.jobId === waitingJobId) void revealActivePage();
+            if (message?.type === 'reserve-verification-tab') {
+                const target = !verificationLease && (!processing || (waitingJobId && message.jobId === waitingJobId))
+                    ? activePage?.getActivePage() : null;
+                if (target) verificationLease = message.leaseId;
+                reply({ type: 'verification-tab', leaseId: message.leaseId, target,
+                    options: target ? activePage._sessionOpts() : undefined });
+                return;
+            }
+
+            if (message?.type === 'release-verification-tab') {
+                if (message.leaseId === verificationLease) {
+                    verificationLease = null;
+                    void pump();
+                }
                 return;
             }
 

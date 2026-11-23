@@ -4,6 +4,7 @@ import {parseStrategyCandidate} from '../articles/strategy-candidate.js';
 import {retargetPublisherFallbacks} from '../articles/publisher-fallbacks.js';
 import { createArticleRequestFlight } from '../articles/request-flight.js';
 import { createVerificationNoticeMiddleware } from '../articles/verification-notice.js';
+import { isPublisherVerification, publisherVerificationRecords, verificationTarget } from '../articles/publisher-verification.js';
 import { beginArticleRequest } from '../articles/request-priority.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { decodeHTMLEntities, normalizeArticleTitle } from '../../feed-parsers.js';
@@ -16,7 +17,7 @@ import sourceRegistry from '../sources/index.js';
 import { isGoogleNewsArticleUrl } from '../articles/search-destination.js';
 import { enhanceArticleResultForSource, assertArticleResultAcceptedBySource } from '../articles/source-results.js';
 import { cleanArticleMarkup, isUsableArticlePage } from '../articles/markup.js';
-import { articleFetchLaneMiddleware, withArticleFetchLane } from '../articles/fetch-lanes.js';
+import { articleFetchLaneMiddleware, getCurrentArticleFetchLaneContext, withArticleFetchLane } from '../articles/fetch-lanes.js';
 
 export function registerArticleRoutes({
     app,
@@ -230,7 +231,7 @@ export function registerArticleRoutes({
         }
     });
 
-    const singleFlight = createArticleRequestFlight({ updateArticleFetchProgress, finishArticleFetchProgress });
+    const singleFlight = createArticleRequestFlight({ articleFetchProgress, updateArticleFetchProgress, finishArticleFetchProgress });
     app.get('/api/article-content', authMiddleware, articleFetchLaneMiddleware, createVerificationNoticeMiddleware(updateArticleFetchProgress), singleFlight(articleFallbackRequest(async (req, res) => {
         const requestedUrl = req.query.url;
         if (!requestedUrl) return res.status(400).json({ error: 'URL required' });
@@ -245,7 +246,7 @@ export function registerArticleRoutes({
             articleReaderSessions.set(requestId, { url, lastSeen: Date.now() });
             res.on('close', () => articleReaderSessions.delete(requestId));
         }
-        updateArticleFetchProgress(requestId, 'starting', 'Identifying source and loading its fetch history…');
+        updateArticleFetchProgress(requestId, 'starting', 'Identifying source and loading its fetch history…', { articleUrl: url });
 
         try {
             const hasMethodRejection = Object.prototype.hasOwnProperty.call(req.query, 'reject')
@@ -418,6 +419,8 @@ export function registerArticleRoutes({
             }
             const policy = await getArticleFetchPolicy(url, requestedFeedUrl);
             const availableStrategies = policy.availableStrategies;
+            const laneContext = getCurrentArticleFetchLaneContext();
+            laneContext.remoteVerificationSupported = availableStrategies.some(method => method === 'opencli' || method === 'opencli-fetch');
             const methodPreferences = await getArticleFetchPreferences(hostname);
 
             let html = '';
@@ -462,6 +465,7 @@ export function registerArticleRoutes({
                 opencli: 'browser reader backup'
             };
             updateArticleFetchProgress(requestId, 'ranking', 'Choosing the best reader method for this source…', {
+                articleUrl: url,
                 methods: strategyOrder.length
             });
 
@@ -581,6 +585,11 @@ export function registerArticleRoutes({
                     htmlStrategy = strategy;
                     break;
                 } catch (error) {
+                    if (laneContext.remoteVerificationSupported && error.code !== 'SOURCE_COOLDOWN' && isPublisherVerification(error)) {
+                        const origin = verificationTarget(url)?.origin;
+                        if (!publisherVerificationRecords.recent(origin)) publisherVerificationRecords.record(url, strategy);
+                        laneContext.onVerification?.({ url, remoteEligible: true });
+                    }
                     await recordArticleFetchOutcome(hostname, strategy, false, error.message);
 
                     const strategyError =
