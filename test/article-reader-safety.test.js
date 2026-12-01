@@ -3,6 +3,7 @@ import { inspectClientContract } from './helpers/frontend-refactor/contract.js';
 import { readReaderClientSource, readReaderHtml } from './helpers/reader-source.js';
 import { readServerSource } from './helpers/server-source.js';
 import { registerArticleRoutes } from '../src/routes/article-routes.js';
+import { createArticleTracer } from '../src/diagnostics/article-trace.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -26,10 +27,10 @@ test('cache clearing stays available except for confirmed deleted-source snapsho
     assert.match(html, /x-show="overlayFetchedFromCache && overlayArticle && !overlayArticle\.sourceDeleted"[\s\S]*@click="clearArticleCache"/);
 });
 
-test('reader-method rejection stays available except for confirmed deleted-source snapshots', () => {
+test('reader-method rejection stays available except for confirmed deleted-source snapshots', async () => {
     const endpointStart = server.indexOf("app.get('/api/article-content'");
     assert.notEqual(endpointStart, -1);
-    const endpointPrefix = server.slice(endpointStart, endpointStart + 3200);
+    const endpointPrefix = server.slice(endpointStart, server.indexOf('const requestedStrategy', endpointStart));
     assert.match(endpointPrefix, /const hasProtectedDeletedSnapshot = await isProtectedDeletedSourceSnapshot\(requestedUrl\)/);
     assert.match(endpointPrefix, /hasMethodRejection && hasProtectedDeletedSnapshot/);
     assert.match(endpointPrefix, /status\(403\)/);
@@ -43,6 +44,36 @@ test('reader-method rejection stays available except for confirmed deleted-sourc
     assert.match(script, /if \(this\.overlayArticle\.sourceDeleted\) \{[\s\S]*protected and cannot reject reader methods/);
     assert.match(html, /x-show="overlayArticle && !overlayArticle\.sourceDeleted"[\s\S]*@click="rejectAndTryNextArticleMethod\(\)"/);
     assert.match(html, /overlayRejectedStrategies\.includes\(strategy\)/);
+
+    let handleArticleContent;
+    const records = [];
+    const tracer = createArticleTracer('/unused', { writer: { write: record => records.push(record) } });
+    const snapshot = { url: 'https://example.test/deleted', sourceDeleted: true,
+        deletionConfirmationVersion: 2, deletionConfirmedBy: ['direct', 'cloudflare'] };
+    registerArticleRoutes({
+        app: { get(route, ...handlers) { if (route === '/api/article-content') handleArticleContent = handlers.at(-1); }, post() {} },
+        progress: { activeForegroundRequests: 0 },
+        articleReaderSessions: new Map(),
+        updateArticleFetchProgress() {},
+        finishArticleFetchProgress() {},
+        isProtectedDeletedSourceSnapshot: async () => true,
+        getLastKnownCachedArticle: async () => snapshot,
+        buildDeletedSourceResponse: async () => snapshot
+    });
+    for (const reject of [undefined, 'direct']) {
+        const trace = tracer.start(snapshot.url, { lane: 'p0' });
+        const response = {
+            statusCode: 200,
+            status(code) { this.statusCode = code; return this; },
+            json(body) { this.body = body; }
+        };
+        await trace.run(() => handleArticleContent({ query: { url: snapshot.url, ...(reject && { reject }) } }, response));
+        trace.finish({ status: response.statusCode });
+        assert.equal(response.statusCode, reject ? 403 : 200);
+        if (reject) assert.match(response.body.error, /protected from reader-method rejection/);
+        else assert.equal(response.body, snapshot);
+        assert.ok(records.at(-1).events.some(event => event.name === 'snapshot.check' && event.outcome === 'ok'));
+    }
 });
 
 test('ordinary articles need two independent deletion signals before a tombstone is created', () => {
@@ -112,6 +143,8 @@ test('canonical publisher URLs cannot be overwritten by their malformed request 
     const malformed = 'https://example.com/story.tpo)?edition=1#section';
     const wrapper = 'https://news.google.com/read/test-article';
     const resolved = [], cacheReads = [], fetched = [], cacheWrites = [];
+    const records = [];
+    const tracer = createArticleTracer('/unused', { writer: { write: record => records.push(record) } });
     let handleArticleContent;
     registerArticleRoutes({
         app: {
@@ -147,7 +180,12 @@ test('canonical publisher URLs cannot be overwritten by their malformed request 
             status(code) { this.statusCode = code; return this; },
             json(body) { this.body = body; }
         };
-        await handleArticleContent({ query: { url, threadPage: '1' } }, response);
+        const trace = tracer.start(url, { lane: 'p0' });
+        await trace.run(() => handleArticleContent({ query: { url, threadPage: '1' } }, response));
+        trace.finish({ status: response.statusCode });
+        const spans = records.at(-1).events.filter(event => ['snapshot.check', 'cache.lookup'].includes(event.name));
+        assert.equal(spans[0].name, 'snapshot.check');
+        assert.ok(spans.slice(1).some(span => span.name === 'cache.lookup'));
         assert.equal(response.statusCode, 200, response.body?.error);
         assert.equal(response.body.error, undefined);
         assert.equal(response.body.url, publisher);

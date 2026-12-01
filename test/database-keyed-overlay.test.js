@@ -42,3 +42,36 @@ test('database mutex releases failed operations and reports queued ownership wit
  assert.equal(queue.state().pendingBytes,20);assert.deepEqual(queue.state().active.keys,['ledger']);release();await rejected;assert.equal(await second,'committed');assert.deepEqual(order,[1,2]);
  assert.equal(queue.state().pendingBytes,0);assert.equal(queue.state().pending,0);assert.equal(queue.state().active,null);
 });
+
+test('database mutex measures waiting, running, and the holder at enqueue', async t => {
+    const { createDatabaseTransactionQueue } = await import('../src/database/transaction-queue.js');
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    t.mock.method(Date, 'now', () => 100_000 + now);
+    const timings = [];
+    const queue = createDatabaseTransactionQueue({ onSettled: timing => timings.push(timing) });
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const holder = queue.run(() => gate, { action: 'cachePut' });
+    await Promise.resolve();
+    assert.equal(queue.state().active.action, 'cachePut');
+
+    now = 10_200;
+    const patch = queue.run(() => { now += 30; }, { action: 'patchEntries' });
+    now += 10;
+    const read = queue.run(() => { now += 20; return 'value'; }, { action: 'get' });
+    now += 10_370;
+    release();
+    await Promise.all([holder, patch]);
+    assert.equal(await read, 'value');
+    assert.deepEqual(timings, [
+        { action: 'cachePut', enqueuedAt: 100_000, waitMs: 0, runMs: 20_580, depthAtEnqueue: 0,
+            holderAction: undefined, holderElapsedMs: undefined },
+        { action: 'patchEntries', enqueuedAt: 110_200, waitMs: 10_380, runMs: 30, depthAtEnqueue: 1,
+            holderAction: 'cachePut', holderElapsedMs: 10_200 },
+        { action: 'get', enqueuedAt: 110_210, waitMs: 10_400, runMs: 20, depthAtEnqueue: 2,
+            holderAction: 'cachePut', holderElapsedMs: 10_210 }
+    ]);
+    assert.equal(queue.state().active, null);
+    assert.equal(queue.state().pending, 0);
+});

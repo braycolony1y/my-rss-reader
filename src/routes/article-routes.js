@@ -255,10 +255,13 @@ export function registerArticleRoutes({
         try {
             const hasMethodRejection = Object.prototype.hasOwnProperty.call(req.query, 'reject')
                 || Object.prototype.hasOwnProperty.call(req.query, 'exclude');
-            const hasProtectedDeletedSnapshot = await isProtectedDeletedSourceSnapshot(requestedUrl);
-            const protectedDeletedSnapshot = hasProtectedDeletedSnapshot
-                ? await getLastKnownCachedArticle(requestedUrl)
-                : null;
+            const { hasProtectedDeletedSnapshot, protectedDeletedSnapshot } = await observeArticleWork('snapshot.check', {}, async () => {
+                const hasProtectedDeletedSnapshot = await isProtectedDeletedSourceSnapshot(requestedUrl);
+                const protectedDeletedSnapshot = hasProtectedDeletedSnapshot
+                    ? await getLastKnownCachedArticle(requestedUrl)
+                    : null;
+                return { hasProtectedDeletedSnapshot, protectedDeletedSnapshot };
+            });
             const shouldRevalidateUnconfirmedArticle = Boolean(
                 hasProtectedDeletedSnapshot
                 && !isVozThreadUrl(requestedUrl)

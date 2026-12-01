@@ -82,7 +82,8 @@ function safeDetails(details) {
     for (const key of ['lane', 'source', 'strategy', 'queue', 'origin', 'outcome', 'code', 'parentTraceId', 'foregroundTraceId',
         'joinedTraceId', 'status', 'challenge', 'retryAt', 'ahead', 'active', 'backgroundAhead',
         'priority', 'bytes', 'winner', 'totalMs', 'userInitiated', 'droppedEvents', 'disposition', 'reason',
-        'firstContentMs', 'renderMs', 'downloadMs', 'clientTotalMs']) {
+        'firstContentMs', 'renderMs', 'downloadMs', 'clientTotalMs',
+        'action', 'waitMs', 'runMs', 'depthAtEnqueue', 'holderAction', 'holderElapsedMs']) {
         const value = details[key];
         if (typeof value === 'boolean' || Number.isFinite(value)) cleaned[key] = value;
         else if (typeof value === 'string') cleaned[key] = redactTraceText(value);

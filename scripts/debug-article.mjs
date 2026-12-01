@@ -20,6 +20,7 @@ const JOURNAL_MAX_BYTES = 2 * 1024 * 1024;
 const JOURNAL_CONTEXT_MS = 30_000;
 const JOURNAL_NOISE = /^(?:\[CACHE TICK\]|\[OPENCLI LEASE\]\s+Pinned\/heartbeat\b)/i;
 const JOURNAL_HOST_CONTEXT = /\[(?:FETCH LANE|OPENCLI FETCH|SOURCE COOLDOWN)\]|\b(?:cooldown|paused|verification|challenge|403|429)\b/i;
+const JOURNAL_DB_QUEUE = /^\[DB QUEUE SLOW\] /;
 
 function duration(ms) {
     return ms >= 1000 ? `${Number((ms / 1000).toFixed(2))}s` : `${Math.round(ms)}ms`;
@@ -78,14 +79,29 @@ export async function readArticleTraces(directory, url, cutoff) {
         clientOnly: matchingClients.filter(client => !ids.has(client.id)).sort((a, b) => b.startedAt - a.startedAt) };
 }
 
+function dbQueueHolder(event) {
+    const elapsed = Number.isFinite(event.holderElapsedMs) ? ` (already running ${duration(event.holderElapsedMs)} at enqueue)` : '';
+    return event.holderAction ? ` behind ${event.holderAction}${elapsed}` : '';
+}
+
+function timedEvent(event) {
+    if (event.name !== 'db.queue') return event;
+    // The trace records completion. Place the wait on the timeline before the job ran.
+    const atMs = Math.max(0, event.atMs - event.waitMs - event.runMs);
+    return { ...event, atMs, durationMs: event.waitMs };
+}
+
 function eventText(event) {
+    if (event.name === 'db.queue') {
+        return `SQLite queue · ${event.action}${dbQueueHolder(event)} · ${event.depthAtEnqueue} ahead at enqueue · ran ${duration(event.runMs)}`;
+    }
     const name = {
         'queue.wait': `${event.queue} queue`, 'browser.queue.join': 'joined shared browser fetch',
         'request.join': 'joined existing article request', 'transport.join': 'joined active HTTP fetch',
         'browser.readiness': 'shared tab readiness', 'browser.verification': 'browser verification wait',
         'browser.profile-http': 'OpenCLI profile HTTP', 'browser.page-fetch': 'OpenCLI browser page',
         'browser.exact-reader': 'OpenCLI exact-page reader', 'cache.lookup': 'cache lookup',
-        'cache.archive': 'Board Cache lookup', 'cache.write': 'cache write',
+        'cache.archive': 'Board Cache lookup', 'cache.write': 'cache write', 'snapshot.check': 'deleted-source snapshot check',
         'strategy.rejected': 'strategy rejected'
     }[event.name] || event.name;
     return [name, event.strategy, event.lane, event.origin && new URL(event.origin, 'http://invalid').host,
@@ -97,10 +113,13 @@ function eventText(event) {
 
 export function articleTimeline(trace) {
     const points = [];
-    for (const event of trace.events) {
+    for (const recorded of trace.events) {
+        const event = timedEvent(recorded);
         if (event.durationMs == null) points.push({ at: event.atMs, text: eventText(event) });
         else {
-            points.push({ at: event.atMs, text: `start ${eventText({ ...event, outcome: undefined, error: undefined, status: undefined })}`, change: 1 });
+            const start = event.name === 'db.queue' ? `SQLite queue · ${event.action}`
+                : eventText({ ...event, outcome: undefined, error: undefined, status: undefined });
+            points.push({ at: event.atMs, text: `start ${start}`, change: 1 });
             points.push({ at: event.atMs + event.durationMs, text: `${event.disposition === 'incomplete' ? 'interrupted' : 'end'} ${eventText(event)} (${duration(event.durationMs)})`, change: -1 });
         }
     }
@@ -127,13 +146,20 @@ export function articleVerdict(trace) {
         event.name !== 'strategy' && event.atMs >= longest.atMs &&
         event.atMs + event.durationMs <= longest.atMs + longest.durationMs &&
         event.durationMs >= longest.durationMs * 0.5);
-    const dominant = nested || longest;
+    const dbWaitEvent = events.filter(event => event.name === 'db.queue').sort((a, b) => b.waitMs - a.waitMs)[0];
+    const dbWait = dbWaitEvent && timedEvent(dbWaitEvent);
+    // An enclosing span includes the queue wait. Allow for millisecond rounding at its boundaries.
+    const dbDominates = dbWait?.durationMs >= GAP_MS && ranked.every(event => event.durationMs <= dbWait.durationMs ||
+        (event.durationMs <= dbWait.durationMs * 2 && event.atMs <= dbWait.atMs + 2 &&
+            event.atMs + event.durationMs >= dbWait.atMs + dbWait.durationMs - 2));
+    const dominant = dbDominates ? dbWait : nested || longest;
     const gap = Math.max(0, ...articleTimeline(trace).map(point => point.gap || 0));
     const extraClient = (client?.renderMs ?? 0) - response.totalMs;
     if (extraClient > Math.max(1000, dominant?.durationMs ?? 0, gap)) {
         return `The browser reached a render frame ${duration(extraClient)} after the measured server time ended. Transit and client work are included.`;
     }
     if (gap > Math.max(500, dominant?.durationMs ?? 0)) return `${duration(gap)} elapsed outside recorded spans.`;
+    if (dbDominates) return `Waited ${duration(dbWait.durationMs)} in the SQLite queue${dbQueueHolder(dbWait)}.`;
     const challenge = ranked.find(event => event.name === 'browser.verification' && event.challenge)
         || ranked.find(event => /^browser\./.test(event.name) && event.name !== 'browser.profile-http' && event.challenge)
         || events.find(event => event.name === 'browser.verification' && event.challenge);
@@ -218,6 +244,7 @@ function journalEntry(text, patterns, verbose) {
     const [, timestamp, message] = parsed;
     const at = Date.parse(timestamp);
     if (!Number.isFinite(at)) return null;
+    if (JOURNAL_DB_QUEUE.test(message)) return { at, timestamp, message, text: redactTraceText(text), scope: 'database context' };
     const noise = JOURNAL_NOISE.test(message);
     if (noise && !verbose) return null;
 
@@ -273,7 +300,7 @@ function summarizeJournal(stdout, patterns, { verbose, limit }) {
     const anchors = candidates.filter(entry => entry.direct);
     let anchor = 0;
     const entries = candidates.filter(entry => {
-        if (entry.scope !== 'host context') return true;
+        if (entry.scope !== 'host context' && entry.scope !== 'database context') return true;
         while (anchors[anchor]?.at < entry.at - JOURNAL_CONTEXT_MS) anchor++;
         return anchors[anchor]?.at <= entry.at + JOURNAL_CONTEXT_MS;
     });
@@ -291,8 +318,8 @@ function summarizeJournal(stdout, patterns, { verbose, limit }) {
         newestFailure = { ...entry.failure, timestamp: entry.timestamp, url: entry.url };
     }
 
-    // Prefer direct evidence, then nearby host activity, then verbose telemetry.
-    const rank = entry => entry.direct ? 2 : entry.scope === 'host context' ? 1 : 0;
+    // Prefer direct evidence, then nearby activity, then verbose telemetry.
+    const rank = entry => entry.direct ? 2 : entry.scope.endsWith(' context') ? 1 : 0;
     const selected = new Set([...groups].reverse().sort((a, b) => rank(b) - rank(a)).slice(0, limit));
     const lines = groups.filter(entry => selected.has(entry)).map(({ scope, url, text, count }) => ({
         exact: scope === 'article', scope, ...(url && { url }), text, count
@@ -306,7 +333,7 @@ function summarizeJournal(stdout, patterns, { verbose, limit }) {
 async function readJournal(url, cutoff, options) {
     const patterns = journalMatchPatterns(url);
     const hostContext = patterns.threadId && !options.verbose ? `(?=.*(?:${JOURNAL_HOST_CONTEXT.source}))` : '';
-    const selectors = [`${hostContext}.*${patterns.host.source}`];
+    const selectors = [`${hostContext}.*${patterns.host.source}`, JOURNAL_DB_QUEUE.source];
     if (patterns.threadId) selectors.push(`.*${patterns.threadId.source}`);
     // Filter before journalctl applies its entry limit, and read newest first so
     // a timeout or byte limit still leaves the latest complete messages.

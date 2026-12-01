@@ -12,6 +12,7 @@ import { exportLegacyDatabase } from '../src/database/sqlite/export.js';
 import { openSqlite } from '../src/database/sqlite/connection.js';
 import { createCacheFilesystem, writeCacheJson } from '../src/database/cache-filesystem.js';
 import { rollbackToJson } from '../src/database/sqlite/rollback.js';
+import { createArticleTracer, createTraceWriter, observeArticleWork } from '../src/diagnostics/article-trace.js';
 
 async function fixture(t,snapshot={feeds:'[]',articles:'[]'}){
     const root=await fs.mkdtemp('/tmp/rss-sqlite-test-');
@@ -56,6 +57,57 @@ test('atomic updates serialize across connections and roll back all keys on erro
     assert.equal(await right.get('counter',{type:'json'}),24);
     await assert.rejects(left.updateMany(['counter'],()=>{throw Error('callback failed');}),/callback failed/);
     assert.equal(await left.get('counter',{type:'json'}),24);
+});
+
+test('SQLite records a contended read in the waiting article trace and limits warnings', async t => {
+    const { root, open } = await fixture(t);
+    let clock = 0;
+    t.mock.method(performance, 'now', () => clock);
+    const warn = t.mock.method(console, 'warn', () => {});
+    const db = open();
+    await db.get('feeds');
+    const filename = path.join(root, 'diagnostics', 'article-traces.jsonl');
+    const writer = createTraceWriter(filename);
+    const tracer = createArticleTracer(root, { writer, log() {} });
+    const holder = tracer.start('https://example.test/holder', { lane: 'p0' });
+    const reader = tracer.start('https://example.test/reader', { lane: 'p0' });
+    const cachePath = 'article_cache/private-key.json';
+
+    await reader.run(() => db.cacheInfo(cachePath));
+    let read;
+    await holder.run(() => db.updateMany(['feeds'], () => {
+        clock += 10_200;
+        read = reader.run(() => observeArticleWork('snapshot.check', {}, () => db.cacheInfo(cachePath)));
+        clock += 10_400;
+        return {};
+    }));
+    assert.equal(await read, null);
+    reader.finish({ outcome: 'ok' });
+    holder.finish({ outcome: 'ok' });
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), [
+        ['[DB QUEUE SLOW] action=updateMany waitMs=0 runMs=20600 depth=0 holder=- holderElapsedMs=-']
+    ]);
+
+    clock += 10_000;
+    const outsideTrace = db.cacheInfo(cachePath);
+    clock += 1000;
+    assert.equal(await outsideTrace, null);
+    assert.deepEqual(warn.mock.calls[1].arguments, [
+        '[DB QUEUE SLOW] action=cacheInfo waitMs=1000 runMs=0 depth=0 holder=- holderElapsedMs=-'
+    ]);
+
+    await writer.flush();
+    const jsonl = await fs.readFile(filename, 'utf8');
+    assert.doesNotMatch(jsonl, /private-key/);
+    const [readerRecord, holderRecord] = jsonl.trim().split('\n').map(JSON.parse);
+    assert.equal(readerRecord.id, reader.id);
+    assert.deepEqual(readerRecord.events.filter(event => event.name === 'db.queue'), [{
+        name: 'db.queue', atMs: 20_600, action: 'cacheInfo', waitMs: 10_400, runMs: 0,
+        depthAtEnqueue: 1, holderAction: 'updateMany', holderElapsedMs: 10_200
+    }]);
+    assert.equal(readerRecord.events.find(event => event.name === 'snapshot.check').durationMs, 10_400);
+    assert.equal(holderRecord.id, holder.id);
+    assert.equal(holderRecord.events.some(event => event.name === 'db.queue'), false);
 });
 
 test('rank fingerprints are cheap, revision pinned and detect changes before materialization',async t=>{

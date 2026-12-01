@@ -2,10 +2,27 @@ import { Worker } from 'node:worker_threads';
 import { createDatabaseTransactionQueue } from '../transaction-queue.js';
 import { createRevisionCache } from './revision-cache.js';
 import { runStorageMaintenance } from './background-maintenance.js';
+import { traceEvent } from '../../diagnostics/article-trace.js';
+
+const TRACE_WAIT_MS = 50;
+const SLOW_QUEUE_MS = 1000;
+const SLOW_LOG_INTERVAL_MS = 10_000;
 
 export function createSqliteClient(options) {
     const cache=createRevisionCache({maxBytes:(Number(process.env.RSS_SQLITE_CACHE_MB)||48)*1024*1024});
-    const queue=createDatabaseTransactionQueue();
+    let nextSlowLogAt = -Infinity;
+    const queue = createDatabaseTransactionQueue({ onSettled(timing) {
+        const { action, waitMs, runMs, depthAtEnqueue, holderAction, holderElapsedMs } = timing;
+        if (waitMs >= TRACE_WAIT_MS) traceEvent('db.queue', {
+            action, waitMs: Math.round(waitMs), runMs: Math.round(runMs), depthAtEnqueue, holderAction,
+            holderElapsedMs: holderElapsedMs === undefined ? undefined : Math.round(holderElapsedMs)
+        });
+        if (waitMs < SLOW_QUEUE_MS && runMs < SLOW_QUEUE_MS) return;
+        const now = performance.now();
+        if (now < nextSlowLogAt) return;
+        nextSlowLogAt = now + SLOW_LOG_INTERVAL_MS;
+        console.warn(`[DB QUEUE SLOW] action=${action} waitMs=${Math.round(waitMs)} runMs=${Math.round(runMs)} depth=${depthAtEnqueue} holder=${holderAction || '-'} holderElapsedMs=${holderElapsedMs === undefined ? '-' : Math.round(holderElapsedMs)}`);
+    } });
     let worker,ready,sequence=0,failure,closed=false,closeAcknowledged=false,onFatal;
     const pending=new Map();
     let upgrade,closing=false;
@@ -41,13 +58,14 @@ export function createSqliteClient(options) {
         if(failure)throw failure;if(closed)throw Error('SQLite storage closed');await start();if(failure)throw failure;
         return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject,action});worker.ref();worker.postMessage({id,action,args});});
     }
+    const runRequest = (action, args) => queue.run(() => request(action, args), { action });
     const rawValue=result=>result?.value ?? null;
     function decoded(result){const value=rawValue(result);return typeof value==='string' && result?.info?.encoding!=='native'?JSON.parse(value):value;}
     async function read(key,opts={}) {
         return queue.run(async()=>{
             const info=await request('info',{key});if(!info)return null;
             if(opts.fingerprint)return Object.freeze({digest:info.digest,
-                readAsync:async()=>rawValue(await queue.run(()=>request('get',{key,revision:info.revision}))),
+                readAsync:async()=>rawValue(await runRequest('get',{key,revision:info.revision})),
                 read(){throw Error('SQLite fingerprint materialization must be awaited');}});
             if(opts.type==='json'){
                 const cached=cache.get(key,info.revision);
@@ -59,7 +77,7 @@ export function createSqliteClient(options) {
             const value=decoded(result);
             if(opts.shared)cache.set(key,result.info.revision,value,(typeof raw==='string'?Buffer.byteLength(raw):JSON.stringify(raw).length)*2);
             return value;
-        });
+        }, { action: 'get' });
     }
     async function readMany(keys,{shared=false}={}) {
         return queue.run(async()=>{
@@ -78,9 +96,9 @@ export function createSqliteClient(options) {
                 }
                 return [key,shared?value:structuredClone(value)];
             }));
-        });
+        }, { action: 'getMany' });
     }
-    async function mutate(keys,updater,writeOptions={},readCurrent=true) {
+    async function mutate(action,keys,updater,writeOptions={},readCurrent=true) {
         return queue.run(async()=>{
             const transaction=await request('begin',{keys:readCurrent?keys:[],projections:writeOptions.readProjections});
             try{
@@ -94,7 +112,7 @@ export function createSqliteClient(options) {
                 statistics={...statistics,...await request('stats')};
                 return result;
             }catch(error){await request('rollback',{token:transaction.token}).catch(()=>{});throw error;}
-        },{keys});
+        },{keys,action});
     }
     // Maintenance writes through a second connection (WAL: one writer, many
     // readers). While it runs, new writes wait here, before entering the FIFO
@@ -110,25 +128,29 @@ export function createSqliteClient(options) {
         let release;writeGate=new Promise(resolve=>{release=resolve;});
         try{
             // Barrier: every write already queued (and its transaction) finishes.
-            await queue.run(()=>undefined);
+            await queue.run(()=>undefined, { action: 'maintenanceBarrier' });
             return await operation();
         }finally{writeGate=null;release();}
     }
     const api={
         get:read,
         getMany:readMany,
-        put:gated((key,value,opts={})=>mutate([key],()=>({[key]:value}),opts,false)),
-        putMany:gated((changes,opts={})=>mutate(Object.keys(changes),()=>changes,opts,false)),
-        updateMany:gated(mutate),
-        findArticles:(key,query={})=>queue.run(()=>request('findArticles',{key,options:query})),
-        getEntries:(key,ids)=>queue.run(()=>request('getEntries',{key,ids})),
-        patchEntries:gated((key,values,remove=[])=>queue.run(async()=>{const result=await request('patchEntries',{key,values,remove});if(result.changed)cache.invalidate(key);return result;})),
+        put:gated((key,value,opts={})=>mutate('put',[key],()=>({[key]:value}),opts,false)),
+        putMany:gated((changes,opts={})=>mutate('putMany',Object.keys(changes),()=>changes,opts,false)),
+        updateMany:gated((...args)=>mutate('updateMany',...args)),
+        findArticles:(key,query={})=>runRequest('findArticles',{key,options:query}),
+        getEntries:(key,ids)=>runRequest('getEntries',{key,ids}),
+        patchEntries:gated((key,values,remove=[])=>queue.run(async()=>{
+            const result=await request('patchEntries',{key,values,remove});
+            if(result.changed)cache.invalidate(key);
+            return result;
+        }, { action: 'patchEntries' })),
         repairGoogleNewsUrls:gated(destinations=>queue.run(async()=>{
             const result=await request('repairGoogleNewsUrls',{destinations});
             for(const key of result.changed)cache.invalidate(key);
             return result;
-        })),
-        keys:()=>queue.run(()=>request('keys')),
+        }, { action: 'repairGoogleNewsUrls' })),
+        keys:()=>runRequest('keys'),
         async backup(opts={}){await start();return maintenanceRequest('backup',opts);},
         // compact=false stops after the row phase; the VACUUM phase (which
         // holds writes for up to about a minute on a 1 GB file) runs later.
@@ -161,15 +183,15 @@ export function createSqliteClient(options) {
             // integrity: the backup's full integrity_check of the same database.
             return {...result,integrity:'ok',backup};
         },
-        cacheGet:path=>queue.run(()=>request('cacheGet',{path})),
-        cacheInfo:path=>queue.run(()=>request('cacheInfo',{path})),
-        cacheList:prefix=>queue.run(()=>request('cacheList',{prefix})),
-        cachePut:gated((path,json)=>queue.run(()=>request('cachePut',{path,json}))),
-        cacheRemove:gated(path=>queue.run(()=>request('cacheRemove',{path}))),
+        cacheGet:path=>runRequest('cacheGet',{path}),
+        cacheInfo:path=>runRequest('cacheInfo',{path}),
+        cacheList:prefix=>runRequest('cacheList',{prefix}),
+        cachePut:gated((path,json)=>runRequest('cachePut',{path,json})),
+        cacheRemove:gated(path=>runRequest('cacheRemove',{path})),
         async close(){if(closed)return;closing=true;maintenanceAbort.abort(Error('SQLite storage closing'));await Promise.allSettled([...maintenanceTasks]);
             // Writes released by an aborted maintenance enqueue before close.
             while(writeGate)await writeGate;
-            try{if(ready&&!failure)await queue.run(()=>request('close'));}finally{closed=true;cache.clear();if(worker)await worker.terminate();}},
+            try{if(ready&&!failure)await runRequest('close');}finally{closed=true;cache.clear();if(worker)await worker.terminate();}},
     };
     return {api,initialize:start,onFatal:handler=>{onFatal=handler;},releaseParsedCache:()=>cache.clear(),
         resourceState:()=>({...cache.state(),...statistics,persistentValues:{entries:statistics.collections||0,bufferedEntries:0,utf8Bytes:0,unbufferedStringChars:0},transactions:queue.state()})};

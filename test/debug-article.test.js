@@ -79,6 +79,31 @@ test('loads rotated JSONL fixture, correlates timing, highlights gaps, and expla
     assert.match(output, /Verdict — Waited 41s/);
 });
 
+test('reports the SQLite holder when a queue wait dominates the snapshot check', () => {
+    const trace = {
+        id: 'db-stall', url, startedAt: cutoff, userInitiated: true,
+        events: [
+            { name: 'snapshot.check', atMs: 45, durationMs: 10_500 },
+            { name: 'db.queue', atMs: 10_515, action: 'cacheInfo', waitMs: 10_400, runMs: 55,
+                depthAtEnqueue: 2, holderAction: 'cachePut', holderElapsedMs: 10_200 },
+            { name: 'cache.lookup', atMs: 10_555, durationMs: 4 }
+        ],
+        response: { outcome: 'ok', totalMs: 10_570 }
+    };
+    const verdict = 'Waited 10.4s in the SQLite queue behind cachePut (already running 10.2s at enqueue).';
+    assert.equal(articleVerdict(trace), verdict);
+    const output = formatArticleReport({ url, since: '24h', traces: [trace], clientOnly: [] });
+    assert.match(output, /\+\s*45ms\s+start deleted-source snapshot check/);
+    assert.match(output, /\+\s*60ms\s+start SQLite queue · cacheInfo/);
+    assert.match(output, /\+\s*10460ms\s+end SQLite queue · cacheInfo behind cachePut .* · 2 ahead at enqueue · ran 55ms \(10\.4s\)/);
+    assert.ok(output.includes(`Verdict — ${verdict}`));
+    assert.doesNotMatch(output, /outside recorded spans/);
+
+    trace.events.push({ name: 'browser.page-fetch', atMs: 10_560, durationMs: 15_000 });
+    trace.response.totalMs = 25_565;
+    assert.equal(articleVerdict(trace), 'OpenCLI browser page took 15s.');
+});
+
 test('finds VOZ page URLs across both rotations and keeps the stored fetch URLs', async t => {
     const dir = await mkdtemp(path.join(tmpdir(), 'article-cli-pages-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -194,6 +219,20 @@ test('journal fallback displays the newest 40 groups in order by default and rec
     assert.match(journal.lines.at(-1).text, /\[ARTICLE FETCH SUCCEEDED\]/);
     assert.equal(journal.errors[0].count, 1);
     assert.match(journal.verdict, /succeeded after the latest recorded failure/);
+});
+
+test('journal fallback includes slow SQLite jobs near matching article activity', async t => {
+    const { run } = await fakeJournal(t, [
+        journalLine(0, '[DB QUEUE SLOW] action=patchEntries waitMs=2 runMs=2000 depth=0 holder=-'),
+        journalLine(55, '[DB QUEUE SLOW] action=cacheInfo waitMs=10400 runMs=55 depth=2 holder=cachePut'),
+        journalLine(58, `[ARTICLE TRACE] trace-01 ${page2} total=10500ms winner=cache`),
+        journalLine(95, '[DB QUEUE SLOW] action=cacheRemove waitMs=10 runMs=5000 depth=0 holder=-')
+    ]);
+    const { journal } = JSON.parse(await run('--json'));
+    assert.deepEqual(journal.lines.map(line => line.scope), ['database context', 'article']);
+    assert.match(journal.lines[0].text, /action=cacheInfo .*holder=cachePut/);
+    assert.equal(journal.lines[0].exact, false);
+    assert.deepEqual(journal.errors, []);
 });
 
 test('journal fallback preserves recent complete lines when the journal hits the byte cap', async t => {
