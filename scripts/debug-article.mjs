@@ -9,22 +9,36 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { articleTraceMatchKey, normalizeTraceUrl, parseReaderArticleUrl, redactTraceText, vozTraceThreadId } from '../src/diagnostics/article-url.js';
 import { BACKGROUND_TRACE_FILE, STATE_FILE, TRACE_FILE } from '../src/diagnostics/article-trace.js';
 import { sourceFetchPolicyIdentity } from '../src/smart/sources/fetch-identity.js';
+import { getVozThreadPageNumber } from '../src/voz-thread-state.js';
 
 const exec = promisify(execFile);
 const DEFAULT_DIRECTORY = fileURLToPath(new URL('../database_state/diagnostics/', import.meta.url));
 const GAP_MS = 250;
+const JOURNAL_LIMIT = 40;
+const JOURNAL_SCAN_LINES = 2_000;
+const JOURNAL_MAX_BYTES = 2 * 1024 * 1024;
+const JOURNAL_CONTEXT_MS = 30_000;
+const JOURNAL_NOISE = /^(?:\[CACHE TICK\]|\[OPENCLI LEASE\]\s+Pinned\/heartbeat\b)/i;
+const JOURNAL_HOST_CONTEXT = /\[(?:FETCH LANE|OPENCLI FETCH|SOURCE COOLDOWN)\]|\b(?:cooldown|paused|verification|challenge|403|429)\b/i;
 
 function duration(ms) {
     return ms >= 1000 ? `${Number((ms / 1000).toFixed(2))}s` : `${Math.round(ms)}ms`;
 }
 
 export function parseArguments(args, now = Date.now()) {
-    let input, json = false, since = '24h';
+    let input, json = false, since = '24h', verbose = false, limit = JOURNAL_LIMIT;
     for (let index = 0; index < args.length; index++) {
         const arg = args[index];
         if (arg === '--json') json = true;
-        else if (arg === '--since') since = args[++index];
-        else if (arg.startsWith('-') || input) throw new Error('Expected one URL, an optional --since duration, and --json.');
+        else if (arg === '--verbose') verbose = true;
+        else if (arg === '--limit') {
+            const value = args[++index];
+            limit = Number(value);
+            if (!/^\d+$/.test(value || '') || !Number.isSafeInteger(limit) || limit < 1) {
+                throw new Error('Use a positive integer for --limit.');
+            }
+        } else if (arg === '--since') since = args[++index];
+        else if (arg.startsWith('-') || input) throw new Error('Expected one URL and optional --since, --limit, --verbose, and --json flags.');
         else input = arg;
     }
     const url = parseReaderArticleUrl(input);
@@ -33,7 +47,7 @@ export function parseArguments(args, now = Date.now()) {
     const units = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
     const interval = match && Number(match[1]) * units[match[2].toLowerCase()];
     if (!interval || !Number.isSafeInteger(interval) || interval > now) throw new Error('Use a positive --since duration such as 30m, 24h, or 7d.');
-    return { url, json, since, cutoff: now - interval };
+    return { url, json, since, cutoff: now - interval, limit, verbose };
 }
 
 export async function readArticleTraces(directory, url, cutoff) {
@@ -175,31 +189,151 @@ async function readCurrentState(directory, urls) {
     } catch { return null; }
 }
 
-async function readJournal(url, cutoff) {
-    const article = new URL(url);
-    const escapedHost = article.hostname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function journalMatchPatterns(url) {
     const thread = vozTraceThreadId(url);
-    const grep = thread ? `(^|[^0-9])${thread}([^0-9]|$)` : escapedHost;
-    const matchKey = articleTraceMatchKey(url);
-    try {
-        const { stdout } = await exec('journalctl', ['-u', 'rss-reader.service', `--since=@${Math.floor(cutoff / 1000)}`,
-            '--no-pager', '--output=short-iso', '--case-sensitive=no', `--grep=${grep}`, '--lines=80'],
-        { timeout: 8000, maxBuffer: 2 * 1024 * 1024 });
-        const filter = new RegExp(grep, 'i');
-        const lines = stdout.trim().split('\n').filter(line => filter.test(line)).map(line => {
-            const fetched = (line.match(/https?:\/\/[^\s"'<>]+/gi) || [])
-                .map(value => normalizeTraceUrl(value.replace(/[),;]+$/, '')))
-                .find(value => articleTraceMatchKey(value) === matchKey);
-            return { exact: Boolean(fetched), ...(fetched && { url: fetched }), text: redactTraceText(line) };
-        });
-        return { lines };
-    } catch (error) {
-        if (error.code === 1 && !error.stderr?.trim() && (!error.stdout?.trim() || error.stdout.trim() === '-- No entries --')) {
-            return { lines: [] };
-        }
-        const reason = error.code === 'ENOENT' ? 'journalctl is unavailable' : (error.stderr?.trim() || 'journalctl failed or timed out');
-        return { lines: [], error: redactTraceText(reason) };
+    const hostname = (thread ? 'voz.vn' : new URL(url).hostname).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const subdomain = thread ? '(?:[a-z0-9-]+\\.)*' : '';
+    return {
+        matchKey: articleTraceMatchKey(url),
+        host: new RegExp(`(?<![\\w.-])${subdomain}${hostname}(?![\\w.-])`, 'i'),
+        threadId: thread && new RegExp(`(^|[^0-9])${thread}([^0-9]|$)`),
+        threadReference: thread && new RegExp(`\\bthread(?:Id|_id)?["']?(?:\\s*[:=#]\\s*|\\s+)["']?${thread}\\b`, 'i')
+    };
+}
+
+function journalFailure(message, details, fetched) {
+    const strategyError = /\[([\w-]+)\]:\s*(.+)/.exec(message);
+    const taggedError = /^\[[^\]]*\b(?:FAILED|ERROR|STRATEGY REJECTED)\]\s*(.+)/i.exec(message);
+    const error = typeof details?.error === 'string' ? details.error
+        : strategyError?.[2] || taggedError?.[1].replace(/^https?:\/\/\S+:\s*/i, '');
+    if (!error) return undefined;
+    const strategy = typeof details?.strategy === 'string' ? details.strategy : strategyError?.[1];
+    const page = vozTraceThreadId(fetched) && (getVozThreadPageNumber(fetched.replace(/\/threads\//i, '/t/')) || 1);
+    return { error: redactTraceText(error), ...(strategy && { strategy: redactTraceText(strategy) }), ...(page && { page }) };
+}
+
+function journalEntry(text, patterns, verbose) {
+    const parsed = /^(\S+) .+?: (.+)$/.exec(text);
+    if (!parsed) return null;
+    const [, timestamp, message] = parsed;
+    const at = Date.parse(timestamp);
+    if (!Number.isFinite(at)) return null;
+    const noise = JOURNAL_NOISE.test(message);
+    if (noise && !verbose) return null;
+
+    const tag = /^\[([^\]]+)\]\s*(.*)$/.exec(message);
+    const articleFetch = /^ARTICLE FETCH (FAILED|SUCCEEDED)$/i.exec(tag?.[1] || '');
+    let details;
+    if (tag?.[2].startsWith('{')) {
+        try { details = JSON.parse(tag[2]); } catch {}
     }
+    const addresses = typeof details?.url === 'string' ? [details.url] : (message.match(/https?:\/\/[^\s"'<>]+/gi) || [])
+        .map(value => value.replace(/[),;:]+$/, ''));
+    const fetched = addresses.map(value => value === patterns.matchKey ? value : normalizeTraceUrl(value))
+        .find(value => value && articleTraceMatchKey(value) === patterns.matchKey);
+    const direct = Boolean(fetched || (!addresses.length && patterns.threadReference?.test(message)));
+    const host = patterns.host.test(message);
+    const context = !articleFetch && !details?.url && !addresses.some(vozTraceThreadId) && host && JOURNAL_HOST_CONTEXT.test(message);
+    if (noise ? !direct && !host : !direct && !context) return null;
+
+    return {
+        at, timestamp, message, text: redactTraceText(text), direct: direct && !noise,
+        scope: noise ? 'periodic' : fetched ? 'article' : direct ? 'thread id' : 'host context',
+        ...(fetched && { url: fetched }),
+        failure: direct && !noise ? journalFailure(message, details, fetched) : undefined,
+        success: direct && articleFetch?.[1].toUpperCase() === 'SUCCEEDED'
+    };
+}
+
+function journalVerdict(entries, newestFailure, latestArticle) {
+    if (!latestArticle) return 'Journal evidence is insufficient to identify what happened to this article.';
+    const lastOutcome = entries.findLast(entry => entry.failure || entry.success);
+    if (lastOutcome?.success) return newestFailure
+        ? 'A matching article fetch succeeded after the latest recorded failure.'
+        : 'A matching article fetch succeeded.';
+    if (/returned page .* instead of the requested page/i.test(newestFailure?.error || '')) {
+        return 'The latest matching fetch returned a different page than requested.';
+    }
+    const nearby = entries.filter(entry => entry.scope === 'host context' &&
+        Math.abs(entry.at - latestArticle.at) <= JOURNAL_CONTEXT_MS);
+    if ([newestFailure?.error, ...nearby.map(entry => entry.message)].some(message => /\bpaused\b/i.test(message || ''))) {
+        return 'The journal shows a background fetch pause for this publisher.';
+    }
+    if ([newestFailure?.error, ...nearby.map(entry => entry.message)].some(message =>
+        /\b(?:verification|403|429)\b|\bchallenge\b(?!\s*=\s*false)/i.test(message || ''))) {
+        return 'The journal suggests publisher verification or an HTTP 403/429 block.';
+    }
+    const wait = Math.max(0, ...nearby.map(entry => Number(/\[FETCH LANE\].*\bwaitedMs=(\d+)\b/i.exec(entry.message)?.[1]) || 0));
+    if (wait >= GAP_MS) return `A nearby publisher fetch waited ${duration(wait)} in the fetch lane.`;
+    return newestFailure ? 'The journal records a matching fetch failure.' : 'The journal records activity for this article.';
+}
+
+function summarizeJournal(stdout, patterns, { verbose, limit }) {
+    const candidates = stdout.split('\n').reverse().map(line => journalEntry(line, patterns, verbose)).filter(Boolean);
+    const anchors = candidates.filter(entry => entry.direct);
+    let anchor = 0;
+    const entries = candidates.filter(entry => {
+        if (entry.scope !== 'host context') return true;
+        while (anchors[anchor]?.at < entry.at - JOURNAL_CONTEXT_MS) anchor++;
+        return anchors[anchor]?.at <= entry.at + JOURNAL_CONTEXT_MS;
+    });
+
+    const groups = [], errors = new Map();
+    let newestFailure;
+    for (const entry of entries) {
+        const previous = groups.at(-1);
+        if (previous?.message === entry.message) groups[groups.length - 1] = { ...entry, count: previous.count + 1 };
+        else groups.push({ ...entry, count: 1 });
+        if (!entry.failure) continue;
+        const key = JSON.stringify(entry.failure);
+        const count = (errors.get(key)?.count || 0) + 1;
+        errors.set(key, { ...entry.failure, count });
+        newestFailure = { ...entry.failure, timestamp: entry.timestamp, url: entry.url };
+    }
+
+    // Prefer direct evidence, then nearby host activity, then verbose telemetry.
+    const rank = entry => entry.direct ? 2 : entry.scope === 'host context' ? 1 : 0;
+    const selected = new Set([...groups].reverse().sort((a, b) => rank(b) - rank(a)).slice(0, limit));
+    const lines = groups.filter(entry => selected.has(entry)).map(({ scope, url, text, count }) => ({
+        exact: scope === 'article', scope, ...(url && { url }), text, count
+    }));
+    return {
+        lines, errors: [...errors.values()].sort((a, b) => b.count - a.count), newestFailure,
+        verdict: journalVerdict(entries, newestFailure, anchors.at(-1))
+    };
+}
+
+async function readJournal(url, cutoff, options) {
+    const patterns = journalMatchPatterns(url);
+    const hostContext = patterns.threadId && !options.verbose ? `(?=.*(?:${JOURNAL_HOST_CONTEXT.source}))` : '';
+    const selectors = [`${hostContext}.*${patterns.host.source}`];
+    if (patterns.threadId) selectors.push(`.*${patterns.threadId.source}`);
+    // Filter before journalctl applies its entry limit, and read newest first so
+    // a timeout or byte limit still leaves the latest complete messages.
+    const excludeNoise = options.verbose ? '' : `(?!${JOURNAL_NOISE.source})`;
+    const grep = `^${excludeNoise}(?:${selectors.join('|')})`;
+    let stdout, error;
+    try {
+        ({ stdout } = await exec('journalctl', ['-u', 'rss-reader.service', `--since=@${Math.floor(cutoff / 1000)}`,
+            '--no-pager', '--full', '--output=short-iso', '--reverse', '--case-sensitive=no', `--grep=${grep}`, `--lines=${JOURNAL_SCAN_LINES}`],
+        { timeout: 8000, killSignal: 'SIGKILL', maxBuffer: JOURNAL_MAX_BYTES, encoding: 'buffer' }));
+    } catch (failure) {
+        stdout = failure.stdout;
+        const stderr = failure.stderr?.toString().trim();
+        if (failure.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') error = 'Journal scan reached the byte limit.';
+        else if (failure.killed) error = 'Journal scan timed out.';
+        else if (failure.code === 'ENOENT') error = 'journalctl is unavailable.';
+        else if (failure.code !== 1 || stderr || !['', '-- No entries --'].includes(stdout?.toString().trim() || '')) {
+            error = stderr || 'journalctl failed.';
+        }
+        if (stdout && error) stdout = stdout.subarray(0, stdout.lastIndexOf(10) + 1);
+    }
+    return { ...summarizeJournal(stdout?.toString() || '', patterns, options), ...(error && { error: redactTraceText(error) }) };
+}
+
+function journalFailureText({ error, strategy, page }) {
+    const details = [strategy, page && `page-${page}`].filter(Boolean).join(', ');
+    return details ? `${error} (${details})` : error;
 }
 
 export function formatArticleReport({ url, since, traces, clientOnly, current, journal }) {
@@ -224,11 +358,22 @@ export function formatArticleReport({ url, since, traces, clientOnly, current, j
     if (journal) {
         lines.push('', 'No matching server trace. Recent journal evidence');
         for (const line of journal.lines) {
-            const label = line.exact ? 'article' : vozTraceThreadId(url) ? 'thread id' : 'host';
             const address = line.url && !line.text.includes(line.url) ? ` · ${line.url}` : '';
-            lines.push(`  [${label}] ${line.text}${address}`);
+            const repeat = line.count > 1 ? ` ×${line.count}` : '';
+            lines.push(`  [${line.scope}] ${line.text}${address}${repeat}`);
         }
-        if (!journal.lines.length) lines.push(`  ${journal.error || 'No matching journal entries.'}`);
+        if (!journal.lines.length) lines.push('  No matching journal entries.');
+        if (journal.error) lines.push(`  ${journal.error}`);
+        if (journal.errors.length) {
+            lines.push('  Failures in the scanned journal');
+            for (const failure of journal.errors.slice(0, 5)) {
+                lines.push(`    ${failure.count}× ${journalFailureText(failure)}`);
+            }
+            if (journal.errors.length > 5) lines.push(`    … ${journal.errors.length - 5} more error groups`);
+            const failure = journal.newestFailure;
+            lines.push(`  Newest failure — ${failure.timestamp} · ${journalFailureText(failure)}${failure.url ? ` · ${failure.url}` : ''}`);
+        }
+        lines.push(`  Verdict — ${journal.verdict}`);
     }
     if (current) {
         for (const [origin, state] of Object.entries(current)) {
@@ -252,14 +397,14 @@ async function main() {
     const { traces, clientOnly } = await readArticleTraces(directory, url, cutoff);
     const report = { url, since, traces: traces.map(trace => ({ ...trace, verdict: articleVerdict(trace) })), clientOnly,
         current: await readCurrentState(directory, [url, ...traces.flatMap(trace => [trace.url, ...(trace.aliases || [])])]),
-        journal: traces.length ? undefined : await readJournal(url, cutoff) };
+        journal: traces.length ? undefined : await readJournal(url, cutoff, args) };
     console.log(json ? JSON.stringify(report, null, 2) : formatArticleReport(report));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
     main().catch(error => {
         console.error(error.message);
-        console.error("Usage  npm run debug:article -- '<reader-url | article-url>' [--since 24h] [--json]");
+        console.error("Usage  npm run debug:article -- '<reader-url | article-url>' [--since 24h] [--limit 40] [--verbose] [--json]");
         process.exitCode = 1;
     });
 }
