@@ -99,6 +99,15 @@ test('reports the SQLite holder when a queue wait dominates the snapshot check',
     assert.ok(output.includes(`Verdict — ${verdict}`));
     assert.doesNotMatch(output, /outside recorded spans/);
 
+    trace.events.push(
+        { name: 'cache.write', atMs: 10_569, durationMs: 30_000, outcome: 'ok' },
+        { name: 'db.queue', atMs: 40_570, action: 'cachePut', waitMs: 29_999, runMs: 2 }
+    );
+    assert.equal(articleVerdict(trace), verdict);
+    const withDeferredWrite = formatArticleReport({ url, since: '24h', traces: [trace], clientOnly: [] });
+    assert.ok(withDeferredWrite.indexOf('response · ok') < withDeferredWrite.indexOf('end cache write'));
+    trace.events.splice(-2);
+
     trace.events.push({ name: 'browser.page-fetch', atMs: 10_560, durationMs: 15_000 });
     trace.response.totalMs = 25_565;
     assert.equal(articleVerdict(trace), 'OpenCLI browser page took 15s.');

@@ -137,7 +137,8 @@ export function articleTimeline(trace) {
 }
 
 export function articleVerdict(trace) {
-    const { events, response, client } = trace;
+    const { response, client } = trace;
+    const events = trace.events.filter(event => event.atMs + (event.durationMs || 0) <= response.totalMs);
     const paused = events.find(event => event.name === 'cooldown' && event.outcome === 'paused');
     if (paused) return `Cooldown paused background fetching for ${paused.source} until ${new Date(paused.retryAt).toISOString()}.`;
     const ranked = events.filter(event => event.durationMs > 0).sort((a, b) => b.durationMs - a.durationMs);
@@ -153,7 +154,7 @@ export function articleVerdict(trace) {
         (event.durationMs <= dbWait.durationMs * 2 && event.atMs <= dbWait.atMs + 2 &&
             event.atMs + event.durationMs >= dbWait.atMs + dbWait.durationMs - 2));
     const dominant = dbDominates ? dbWait : nested || longest;
-    const gap = Math.max(0, ...articleTimeline(trace).map(point => point.gap || 0));
+    const gap = Math.max(0, ...articleTimeline(trace).filter(point => point.at <= response.totalMs).map(point => point.gap || 0));
     const extraClient = (client?.renderMs ?? 0) - response.totalMs;
     if (extraClient > Math.max(1000, dominant?.durationMs ?? 0, gap)) {
         return `The browser reached a render frame ${duration(extraClient)} after the measured server time ended. Transit and client work are included.`;

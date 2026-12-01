@@ -236,7 +236,7 @@ export function registerArticleRoutes({
     });
 
     const singleFlight = createArticleRequestFlight({ articleFetchProgress, updateArticleFetchProgress, finishArticleFetchProgress });
-    app.get('/api/article-content', authMiddleware, articleFetchLaneMiddleware, articleTraceMiddleware(articleTracer), createVerificationNoticeMiddleware(updateArticleFetchProgress), singleFlight(articleFallbackRequest(async (req, res) => {
+    app.get('/api/article-content', authMiddleware, articleFetchLaneMiddleware, articleTraceMiddleware(articleTracer), createVerificationNoticeMiddleware(updateArticleFetchProgress), singleFlight(articleFallbackRequest(async (req, res, _next, afterResponse) => {
         const requestedUrl = req.query.url;
         if (!requestedUrl) return res.status(400).json({ error: 'URL required' });
         if (isRedditUrl(requestedUrl)) return res.json({ url: requestedUrl, externalUrl: requestedUrl, openExternally: true, content: '' });
@@ -244,6 +244,13 @@ export function registerArticleRoutes({
         let url = normalizeArticleSourceUrl(requestedUrl);
         let prefetchTargets = [];
         try { if (req.query.prefetchTargets) prefetchTargets = JSON.parse(req.query.prefetchTargets); } catch(e) {}
+
+        const prefetchNextVozPage = (result, hostname, feedUrl) => {
+            if (req.query.threadPage !== '1' && req.query.prefetch !== '1' && result.pagination?.nextUrl && (hostname === 'voz.vn' || hostname.endsWith('.voz.vn'))) {
+                void withArticleFetchLane('p1', async () => triggerVozNextPagePrefetch(result.pagination.nextUrl, 1, feedUrl))
+                    .catch(error => console.error('[VOZ PAGINATION PREFETCH ERROR]', error.message));
+            }
+        };
 
         const requestId = String(req.query.requestId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
         if (requestId && req.query.interactive === '1') {
@@ -398,14 +405,11 @@ export function registerArticleRoutes({
                             : 'Article loaded from cache.',
                         { method: 'cache', cached: cachedSourceHasContent }
                     );
-                    let prefetchPromise = null;
-                    if (req.query.threadPage !== '1' && req.query.prefetch !== '1' && directCached.pagination?.nextUrl && (hostname === 'voz.vn' || hostname.endsWith('.voz.vn'))) {
-                        prefetchPromise = withArticleFetchLane('p1', () => triggerVozNextPagePrefetch(directCached.pagination.nextUrl, 1, effectiveFeedUrl));
-                    }
+                    prefetchNextVozPage(directCached, hostname, effectiveFeedUrl);
                     if (!cachedSourceIsDeleted && (hostname === 'voz.vn' || hostname.endsWith('.voz.vn'))) {
                         withArticleFetchLane('p3', () => triggerVozCurrentPageBackgroundUpdate(url, directCached, effectiveFeedUrl));
                     }
-                    const prefetchQueue = (req.query.threadPage === '1' ? [] : await triggerNextFiveArticlesPrefetch(url, false, prefetchTargets, prefetchPromise));
+                    const prefetchQueue = (req.query.threadPage === '1' ? [] : await triggerNextFiveArticlesPrefetch(url, false, prefetchTargets));
                     return res.json({
                         url,
                         prefetchQueue,
@@ -493,6 +497,20 @@ export function registerArticleRoutes({
                 deletionEvidence.add(strategy || 'unknown');
                 return !requiresIndependentDeletionConfirmation(url);
             };
+            const sendFreshArticle = result => {
+                afterResponse(() => {
+                    const write = Promise.resolve().then(() => cacheArticleResult(url, result)).catch(error => {
+                        console.error('[ARTICLE CACHE] Could not save article:', error.message);
+                    });
+                    if (result.fetchStrategy !== 'jina') prefetchNextVozPage(result, hostname, requestedFeedUrl);
+                    if (req.query.threadPage !== '1') {
+                        void Promise.resolve().then(() => triggerNextFiveArticlesPrefetch(url, false, prefetchTargets, { reportCacheStatus: false }))
+                            .catch(error => console.error('[NEXT-5 PREFETCH ERROR]', error.message));
+                    }
+                    return write;
+                });
+                return res.json({ ...result, prefetchQueue: [] });
+            };
 
             for (let strategyIndex = 0; strategyIndex < strategyOrder.length; strategyIndex++) {
                 const strategy = strategyOrder[strategyIndex];
@@ -533,9 +551,7 @@ export function registerArticleRoutes({
                         await recordArticleFetchOutcome(hostname, strategy, true);
                         finishArticleFetchProgress(requestId, 'Article is ready.', { method: strategy });
                         await verificationRecovery.accept(payload);
-                        await cacheArticleResult(url, payload);
-                        payload.prefetchQueue = (req.query.threadPage === '1' ? [] : await triggerNextFiveArticlesPrefetch(url, false, prefetchTargets));
-                        return res.json(payload);
+                        return sendFreshArticle(payload);
                     }
 
                     if (strategy === 'opencli') {
@@ -569,14 +585,8 @@ export function registerArticleRoutes({
                             methodPreferences
                         }, { description: requestedDescription });
                         payload = await expandArticleResultForSource(url, payload, { description: requestedDescription });
-                        let prefetchPromise = null;
-                        if (req.query.threadPage !== '1' && req.query.prefetch !== '1' && payload.pagination?.nextUrl && (hostname === 'voz.vn' || hostname.endsWith('.voz.vn'))) {
-                            prefetchPromise = withArticleFetchLane('p1', () => triggerVozNextPagePrefetch(payload.pagination.nextUrl, 1, requestedFeedUrl));
-                        }
                         await verificationRecovery.accept(payload);
-                        await cacheArticleResult(url, payload);
-                        payload.prefetchQueue = (req.query.threadPage === '1' ? [] : await triggerNextFiveArticlesPrefetch(url, false, prefetchTargets, prefetchPromise));
-                        return res.json(payload);
+                        return sendFreshArticle(payload);
                     }
 
                     const candidateHtml = await fetchArticleHtmlByStrategy(strategy, url);
@@ -799,13 +809,10 @@ export function registerArticleRoutes({
             });
             if (extractionSucceeded) {
                 await verificationRecovery.accept(result);
-                await cacheArticleResult(url, result);
+                return sendFreshArticle(result);
             }
-            let prefetchPromise = null;
-            if (req.query.threadPage !== '1' && req.query.prefetch !== '1' && result.pagination?.nextUrl && (hostname === 'voz.vn' || hostname.endsWith('.voz.vn'))) {
-                prefetchPromise = withArticleFetchLane('p1', () => triggerVozNextPagePrefetch(result.pagination.nextUrl, 1, requestedFeedUrl));
-            }
-            result.prefetchQueue = (req.query.threadPage === '1' ? [] : await triggerNextFiveArticlesPrefetch(url, false, prefetchTargets, prefetchPromise));
+            prefetchNextVozPage(result, hostname, requestedFeedUrl);
+            result.prefetchQueue = (req.query.threadPage === '1' ? [] : await triggerNextFiveArticlesPrefetch(url, false, prefetchTargets));
             res.json(result);
         } catch (e) {
             finishArticleFetchProgress(requestId, 'Article loading failed.', { failed: true });

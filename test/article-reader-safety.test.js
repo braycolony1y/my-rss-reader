@@ -3,7 +3,10 @@ import { inspectClientContract } from './helpers/frontend-refactor/contract.js';
 import { readReaderClientSource, readReaderHtml } from './helpers/reader-source.js';
 import { readServerSource } from './helpers/server-source.js';
 import { registerArticleRoutes } from '../src/routes/article-routes.js';
-import { createArticleTracer } from '../src/diagnostics/article-trace.js';
+import { createArticleCache } from '../src/articles/cache.js';
+import { createArticleTracer, traceEvent } from '../src/diagnostics/article-trace.js';
+import { once } from 'node:events';
+import express from 'express';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -143,8 +146,8 @@ test('canonical publisher URLs cannot be overwritten by their malformed request 
     const malformed = 'https://example.com/story.tpo)?edition=1#section';
     const wrapper = 'https://news.google.com/read/test-article';
     const resolved = [], cacheReads = [], fetched = [], cacheWrites = [];
-    const records = [];
-    const tracer = createArticleTracer('/unused', { writer: { write: record => records.push(record) } });
+    let traceRecord;
+    const tracer = createArticleTracer('/unused', { writer: { write: record => traceRecord.resolve(record) } });
     let handleArticleContent;
     registerArticleRoutes({
         app: {
@@ -174,6 +177,7 @@ test('canonical publisher URLs cannot be overwritten by their malformed request 
     });
 
     for (const url of [malformed, wrapper]) {
+        traceRecord = Promise.withResolvers();
         const firstCacheRead = cacheReads.length;
         const response = {
             statusCode: 200,
@@ -183,7 +187,7 @@ test('canonical publisher URLs cannot be overwritten by their malformed request 
         const trace = tracer.start(url, { lane: 'p0' });
         await trace.run(() => handleArticleContent({ query: { url, threadPage: '1' } }, response));
         trace.finish({ status: response.statusCode });
-        const spans = records.at(-1).events.filter(event => ['snapshot.check', 'cache.lookup'].includes(event.name));
+        const spans = (await traceRecord.promise).events.filter(event => ['snapshot.check', 'cache.lookup'].includes(event.name));
         assert.equal(spans[0].name, 'snapshot.check');
         assert.ok(spans.slice(1).some(span => span.name === 'cache.lookup'));
         assert.equal(response.statusCode, 200, response.body?.error);
@@ -194,6 +198,202 @@ test('canonical publisher URLs cannot be overwritten by their malformed request 
     assert.deepEqual(resolved, [wrapper]);
     assert.deepEqual(fetched, [publisher, publisher]);
     assert.deepEqual(cacheWrites, [publisher, publisher]);
+});
+
+async function startArticleContentTest(t, { strategy = 'jina', fetchViaJina, fetchArticleHtmlByStrategy,
+    parseArticleHtmlContent, write, updateArticleFetchProgress = () => {}, triggerNextFiveArticlesPrefetch = async () => [] }) {
+    const records = [];
+    const published = Promise.withResolvers();
+    const tracer = createArticleTracer('/unused', {
+        writer: { write(record) {
+            records.push(record);
+            if (record.events.some(event => event.name === 'cache.write')) published.resolve(record);
+        } }
+    });
+    const rows = new Map();
+    const cache = createArticleCache({
+        env: { RSS_DATA: {
+            cacheGet: async filename => rows.get(filename),
+            cacheRemove: async filename => rows.delete(filename)
+        } },
+        async _writeJsonAtomic(filename, record) {
+            await write(record);
+            rows.set(filename, { json: JSON.stringify(record) });
+        }
+    });
+    const app = express();
+    app.locals.sessionAuth = { verify: () => true, renew() {}, hasLegacy: () => false };
+    registerArticleRoutes({
+        app, ...cache, cache, articleTracer: tracer,
+        progress: { activeForegroundRequests: 0 },
+        deletedVozThreads: new Set(),
+        articleReaderSessions: new Map(),
+        updateArticleFetchProgress,
+        finishArticleFetchProgress() {},
+        isProtectedDeletedSourceSnapshot: async () => false,
+        getArticleFetchPolicy: async () => ({
+            availableStrategies: [strategy], allAvailableStrategies: [strategy], strategyOrder: [strategy]
+        }),
+        getArticleFetchPreferences: async () => ({}),
+        fetchViaJina,
+        fetchArticleHtmlByStrategy,
+        parseArticleHtmlContent,
+        expandArticleResultForSource: async (_url, result) => result,
+        recordArticleFetchOutcome: async () => {},
+        triggerNextFiveArticlesPrefetch
+    });
+    const server = app.listen(0, '127.0.0.1');
+    t.after(() => {
+        server.closeAllConnections();
+        return new Promise(resolve => server.close(resolve));
+    });
+    await once(server, 'listening');
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    return { cache, records, published: published.promise, open: (url, extra = {}) =>
+        fetch(origin + '/api/article-content?' + new URLSearchParams({ url, ...extra }), {
+            signal: AbortSignal.timeout(2500)
+        })
+    };
+}
+
+test('fresh article and equivalent joiners respond while the traced cache write is pending', { timeout: 6000 }, async t => {
+    const url = 'https://example.test/pending-article';
+    const content = '<p>' + 'Freshly fetched article content. '.repeat(30).trim() + '</p>';
+    const fetching = Promise.withResolvers(), fetchGate = Promise.withResolvers();
+    const joined = Promise.withResolvers(), variantStarted = Promise.withResolvers();
+    const writing = Promise.withResolvers(), writeGate = Promise.withResolvers();
+    const prefetching = Promise.withResolvers(), prefetchGate = Promise.withResolvers();
+    t.after(() => {
+        fetchGate.resolve();
+        writeGate.resolve();
+        prefetchGate.resolve();
+    });
+    let fetches = 0;
+    const { open, cache, records, published } = await startArticleContentTest(t, {
+        strategy: 'direct',
+        async fetchArticleHtmlByStrategy() {
+            fetches++;
+            fetching.resolve();
+            await fetchGate.promise;
+            return `<!doctype html><html><body><article>${content}</article></body></html>`;
+        },
+        parseArticleHtmlContent: async (_html, url, fetchStrategy) => ({ url, title: 'Pending article', content, fetchStrategy }),
+        updateArticleFetchProgress(id, stage, message) {
+            if (id === 'joined' && message.includes('already being loaded')) joined.resolve();
+            if (id === 'variant' && stage === 'starting') variantStarted.resolve();
+        },
+        async write(record) {
+            writing.resolve(record);
+            await writeGate.promise;
+            traceEvent('db.queue', { action: 'cachePut', waitMs: 100, runMs: 1 });
+        },
+        async triggerNextFiveArticlesPrefetch(...args) {
+            if (args[3]?.reportCacheStatus !== false) return [];
+            prefetching.resolve(args);
+            await prefetchGate.promise;
+            return [];
+        }
+    });
+    const nextUrl = 'https://example.test/next';
+    const query = { prefetchTargets: JSON.stringify([nextUrl]) };
+    const first = open(url, { ...query, requestId: 'first' });
+    await fetching.promise;
+    const concurrent = open(url, { ...query, requestId: 'joined' });
+    await joined.promise;
+    fetchGate.resolve();
+
+    const [response, joinedResponse] = await Promise.all([first, concurrent]);
+    const body = await response.json();
+    const traceId = response.headers.get('X-Article-Trace-Id');
+    assert.equal(response.status, 200);
+    assert.equal(body.content, content, body.error);
+    assert.deepEqual(await joinedResponse.json(), body);
+    const record = await writing.promise;
+    assert.equal(record.result.content, content);
+    assert.ok(record.version > 0 && record.cachedAt > 0);
+    assert.equal(body.version, undefined);
+    assert.equal(body.cachedAt, undefined);
+    assert.deepEqual(await prefetching.promise, [url, false, [nextUrl], { reportCacheStatus: false }]);
+    assert.equal(records.some(record => record.id === traceId), false);
+
+    const repeat = await open(url, { ...query, requestId: 'repeat', _t: '2' });
+    assert.deepEqual(await repeat.json(), body);
+    assert.equal(fetches, 1);
+    const variant = open(url, { requestId: 'variant', description: 'Different request options' });
+    await variantStarted.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fetches, 1);
+
+    writeGate.resolve();
+    const trace = await published;
+    const write = trace.events.find(event => event.name === 'cache.write');
+    const queue = trace.events.find(event => event.name === 'db.queue');
+    assert.equal(trace.id, traceId);
+    assert.equal(trace.response.outcome, 'ok');
+    assert.equal(write.outcome, 'ok');
+    assert.equal(write.disposition, undefined);
+    assert.equal(queue.action, 'cachePut');
+    assert.ok(queue.atMs >= trace.response.totalMs);
+    assert.ok(write.atMs + write.durationMs >= queue.atMs);
+    assert.equal((await cache.getCachedArticle(url)).content, content);
+    const variantBody = await (await variant).json();
+    assert.equal(variantBody.cached, true, variantBody.error);
+    assert.equal(fetches, 1);
+});
+
+test('a rejected cache write is logged and traced after the successful article response', { timeout: 6000 }, async t => {
+    const url = 'https://example.test/cache-write-failure';
+    const writeGate = Promise.withResolvers();
+    t.after(() => writeGate.resolve());
+    const logged = t.mock.method(console, 'error', () => {});
+    let failWrite = false;
+    const { open, cache, records, published } = await startArticleContentTest(t, {
+        fetchViaJina: async () => ({ title: 'Article', content: '<p>Article content.</p>' }),
+        async write() {
+            if (!failWrite) return;
+            await writeGate.promise;
+            throw new Error('simulated SQLite write failure');
+        }
+    });
+    const previous = { url, title: 'Previous article', content: '<p>Previously cached content.</p>' };
+    assert.equal(await cache.cacheArticleResult(url, previous), true);
+    failWrite = true;
+    const response = await open(url, { threadPage: '1', bypassCache: '1' });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).content, '<p>Article content.</p>');
+    assert.equal(records.length, 0);
+    writeGate.resolve();
+    const trace = await published;
+    const write = trace.events.find(event => event.name === 'cache.write');
+    assert.equal(trace.response.outcome, 'ok');
+    assert.equal(write.outcome, 'error');
+    assert.equal(write.disposition, undefined);
+    assert.match(write.error, /simulated SQLite write failure/);
+    assert.deepEqual(logged.mock.calls.map(call => call.arguments), [
+        ['[ARTICLE CACHE] Could not save article:', 'simulated SQLite write failure']
+    ]);
+    assert.equal((await cache.getCachedArticle(url)).content, previous.content);
+});
+
+test('a clear submitted after the response waits for the pending save and removes it', { timeout: 6000 }, async t => {
+    const url = 'https://example.test/clear-pending-article';
+    const writing = Promise.withResolvers(), writeGate = Promise.withResolvers();
+    t.after(() => writeGate.resolve());
+    const { open, cache, published } = await startArticleContentTest(t, {
+        fetchViaJina: async () => ({ url, title: 'Article', content: '<p>Fresh content.</p>' }),
+        async write() {
+            writing.resolve();
+            await writeGate.promise;
+        }
+    });
+    const response = await open(url, { threadPage: '1' });
+    assert.equal((await response.json()).content, '<p>Fresh content.</p>');
+    await writing.promise;
+    const clear = cache.deleteCachedArticle(url);
+    writeGate.resolve();
+    await clear;
+    assert.equal((await published).events.find(event => event.name === 'cache.write').outcome, 'ok');
+    assert.equal(await cache.getCachedArticle(url), null);
 });
 
 test('Google News cards fetch and route to the resolved publisher while keeping their stable original identity', () => {

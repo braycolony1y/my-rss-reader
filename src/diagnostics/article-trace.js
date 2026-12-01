@@ -206,8 +206,40 @@ export function createArticleTracer(directory, {
             const baseUrl = unpagedTraceUrl(url);
             if (baseUrl !== url) aliases.add(baseUrl);
             let finished = false, droppedEvents = 0;
+            let deferredWork = 0, finalize;
             let foregroundTraceId;
             const elapsed = () => Math.round(performance.now() - start);
+            function publish(details, responseMs) {
+                finished = true;
+                active.delete(id);
+                const totalMs = elapsed();
+                if (!userInitiated && parent?.userInitiated &&
+                    [url, ...aliases].some(value => parent.matches(articleTraceMatchKey(value)))) {
+                    trace.linkForeground(parent.id);
+                }
+                if (!userInitiated && (details.outcome === 'skipped' ||
+                    !(totalMs >= slowMs || details.outcome === 'error' || details.outcome === 'aborted' ||
+                        details.challenge || events.some(event => event.challenge ||
+                            (event.name === 'cache.write' && event.outcome === 'error')) || foregroundTraceId))) {
+                    events = [];
+                    return;
+                }
+                for (const event of events) {
+                    if (event.disposition === 'in progress') {
+                        event.durationMs = totalMs - event.atMs;
+                        event.disposition = 'incomplete';
+                    }
+                }
+                const response = safeDetails({ ...details, totalMs: responseMs, ...(droppedEvents && { droppedEvents }) });
+                const slowest = events.reduce((a, b) => (b.durationMs || 0) > (a?.durationMs || 0) ? b : a, null);
+                const target = userInitiated ? writer : backgroundWriter;
+                target.write({ type: 'article', id, url, aliases: [...aliases], startedAt,
+                    ...safeDetails({ ...detailsAtStart, userInitiated, foregroundTraceId }), events, response }, () => {
+                    const deferred = totalMs > responseMs ? ` trace=${totalMs}ms` : '';
+                    log(`[ARTICLE TRACE] ${id} ${url} total=${responseMs}ms${deferred} winner=${response.winner || '-'} slowest=${slowest ? `${slowest.name}:${slowest.durationMs}ms` : '-'}`);
+                });
+                events = [];
+            }
             const trace = {
                 id, owner, userInitiated,
                 run: task => storage.run({ trace }, task),
@@ -243,35 +275,20 @@ export function createArticleTracer(directory, {
                         Object.assign(event, safeDetails(end || {}), { durationMs: elapsed() - event.atMs });
                     };
                 },
-                finish(details) {
+                deferFinishUntil(work) {
                     if (finished) return;
-                    finished = true;
-                    active.delete(id);
-                    const totalMs = elapsed();
-                    if (!userInitiated && parent?.userInitiated &&
-                        [url, ...aliases].some(value => parent.matches(articleTraceMatchKey(value)))) {
-                        trace.linkForeground(parent.id);
-                    }
-                    if (!userInitiated && (details.outcome === 'skipped' ||
-                        !(totalMs >= slowMs || details.outcome === 'error' || details.outcome === 'aborted' ||
-                            details.challenge || events.some(event => event.challenge) || foregroundTraceId))) {
-                        events = [];
-                        return;
-                    }
-                    for (const event of events) {
-                        if (event.disposition === 'in progress') {
-                            event.durationMs = totalMs - event.atMs;
-                            event.disposition = 'incomplete';
-                        }
-                    }
-                    const response = safeDetails({ ...details, totalMs, ...(droppedEvents && { droppedEvents }) });
-                    const slowest = events.reduce((a, b) => (b.durationMs || 0) > (a?.durationMs || 0) ? b : a, null);
-                    const target = userInitiated ? writer : backgroundWriter;
-                    target.write({ type: 'article', id, url, aliases: [...aliases], startedAt,
-                        ...safeDetails({ ...detailsAtStart, userInitiated, foregroundTraceId }), events, response }, () => {
-                        log(`[ARTICLE TRACE] ${id} ${url} total=${totalMs}ms winner=${response.winner || '-'} slowest=${slowest ? `${slowest.name}:${slowest.durationMs}ms` : '-'}`);
-                    });
-                    events = [];
+                    deferredWork++;
+                    const settled = () => {
+                        deferredWork--;
+                        if (!deferredWork) finalize?.();
+                    };
+                    work.then(settled, settled);
+                },
+                finish(details) {
+                    if (finalize) return;
+                    const responseMs = elapsed();
+                    finalize = () => publish(details, responseMs);
+                    if (!deferredWork) finalize();
                 }
             };
             const detailsAtStart = details;

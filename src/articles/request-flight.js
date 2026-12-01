@@ -30,17 +30,21 @@ export function createArticleRequestFlight({ articleFetchProgress, updateArticle
             const promise = new Promise(resolve => { complete = resolve; });
             flights.set(key, { promise, traceId: currentArticleTrace()?.id });
             const json = res.json.bind(res);
-            let result;
+            let result, pendingCacheWrite;
             res.json = payload => { result = { status: res.statusCode || 200, payload: withVerificationNotice(res, payload) }; return json(result.payload); };
             try {
-                await handler(req, res, next);
+                await handler(req, res, next, work => { pendingCacheWrite = work; });
                 result ||= { error: new Error('Article request ended without a response') };
             } catch (error) {
                 result = { error };
                 throw error;
             } finally {
-                flights.delete(key);
                 complete({ ...result, articleUrl: articleFetchProgress?.get(requestId)?.articleUrl || req.query.url });
+                // Equivalent requests can keep using the resolved response
+                // until the cache catches up. Existing joiners can leave now.
+                const clear = () => flights.delete(key);
+                if (pendingCacheWrite) pendingCacheWrite.then(clear, clear);
+                else clear();
             }
         };
     };

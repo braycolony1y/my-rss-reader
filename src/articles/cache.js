@@ -1,4 +1,4 @@
-import { currentArticleTrace, startArticleSpan, traceEvent } from '../diagnostics/article-trace.js';
+import { currentArticleTrace, startArticleSpan, traceError, traceEvent } from '../diagnostics/article-trace.js';
 import { createCachedThreadCreationLookup } from './voz-creation-time.js';
 import { createCacheFilesystem } from '../database/cache-filesystem.js';
 import { loadSqliteArticleIndex } from './cache-index.js';
@@ -30,6 +30,7 @@ export function createArticleCache({
 
     let _articleCacheIndex = null;
     const cardImages = new Map();
+    const mutations = new Map();
 
     function articleCacheBasename(url) {
         const canonicalUrl = normalizeArticleSourceUrl(url).replace(/\/unread\/?(?:[?#].*)?$/i, '');
@@ -38,6 +39,17 @@ export function createArticleCache({
 
     function articleCacheFilename(url) {
         return path.join(ARTICLE_CACHE_DIR, articleCacheBasename(url));
+    }
+
+    function mutateCachedArticle(name, mutate) {
+        // Treat the last-known-good check and replacement as one operation
+        // for this cache entry, including an explicit clear during a save.
+        const previous = mutations.get(name) || Promise.resolve();
+        const pending = previous.then(mutate, mutate).finally(() => {
+            if (mutations.get(name) === pending) mutations.delete(name);
+        });
+        mutations.set(name, pending);
+        return pending;
     }
 
     const getCachedThreadCreationTime = createCachedThreadCreationLookup({
@@ -90,6 +102,8 @@ export function createArticleCache({
         const name = articleCacheBasename(url);
         const filename = path.join(ARTICLE_CACHE_DIR, name);
         try {
+            const pending = mutations.get(name);
+            if (pending) await pending;
             const cached = JSON.parse(await fs.readFile(filename, 'utf-8'));
             if (isMismatchedVozThreadPage(url, cached.result)) return null;
             if (cached.result?.sourceDeleted && Date.now() >= deletionTime({ ...cached.result, cachedAt: cached.cachedAt }) + CONTENT_RETENTION_MS && (await getArticleRetention(url, cached.cachedAt)).expiresAt <= Date.now()) return null;
@@ -177,6 +191,8 @@ export function createArticleCache({
 
     async function getLastKnownCachedArticle(url) {
         try {
+            const pending = mutations.get(articleCacheBasename(url));
+            if (pending) await pending;
             const cached = await readLastKnownCachedArticle(url);
             if (!cached) return null;
             const result = cached.result;
@@ -220,7 +236,7 @@ export function createArticleCache({
         };
     }
 
-    async function cacheArticleResult(url, result) {
+    async function writeCachedArticle(url, name, result) {
         result = normalizeCachedArticleForSource(url, result);
         if (!result?.content) return false;
         try {
@@ -233,52 +249,66 @@ export function createArticleCache({
             console.warn(`[ARTICLE CACHE] Refusing to overwrite ${url} with a VOZ error page.`);
             return false;
         }
+        await fs.mkdir(ARTICLE_CACHE_DIR, { recursive: true });
+        const filename = path.join(ARTICLE_CACHE_DIR, name);
         try {
-            await fs.mkdir(ARTICLE_CACHE_DIR, { recursive: true });
-            const name = articleCacheBasename(url);
-            const filename = path.join(ARTICLE_CACHE_DIR, name);
-            try {
-                const existingFile = JSON.parse(await fs.readFile(filename, 'utf-8'));
-                const existing = existingFile?.result;
-                if (result.sourceDeleted) result = { ...result, deletedDetectedAt: existing?.deletedDetectedAt || (existing?.sourceDeleted ? new Date(existingFile.cachedAt).toISOString() : result.deletedDetectedAt) || new Date().toISOString() };
-                if (existing?.sourceDeleted === true && result.sourceDeleted !== true) {
-                    console.warn(`[ARTICLE CACHE] Refusing to overwrite confirmed deleted-source snapshot for ${url}.`);
+            const existingFile = JSON.parse(await fs.readFile(filename, 'utf-8'));
+            const existing = existingFile?.result;
+            if (result.sourceDeleted) result = { ...result, deletedDetectedAt: existing?.deletedDetectedAt || (existing?.sourceDeleted ? new Date(existingFile.cachedAt).toISOString() : result.deletedDetectedAt) || new Date().toISOString() };
+            if (existing?.sourceDeleted === true && result.sourceDeleted !== true) {
+                console.warn(`[ARTICLE CACHE] Refusing to overwrite confirmed deleted-source snapshot for ${url}.`);
+                return false;
+            }
+            if (isVozThreadUrl(url) && !isMismatchedVozThreadPage(url, existing)) {
+                const existingPostCount = (existing?.content?.match(/class=["']voz-post["']/gi) || []).length;
+                const incomingPostCount = (result.content.match(/class=["']voz-post["']/gi) || []).length;
+                if (existingPostCount > 0 && incomingPostCount < existingPostCount) {
+                    console.warn(`[ARTICLE CACHE] Refusing VOZ quality downgrade for ${url}: ${existingPostCount} posts -> ${incomingPostCount} posts.`);
                     return false;
                 }
-                if (isVozThreadUrl(url) && !isMismatchedVozThreadPage(url, existing)) {
-                    const existingPostCount = (existing?.content?.match(/class=["']voz-post["']/gi) || []).length;
-                    const incomingPostCount = (result.content.match(/class=["']voz-post["']/gi) || []).length;
-                    if (existingPostCount > 0 && incomingPostCount < existingPostCount) {
-                        console.warn(`[ARTICLE CACHE] Refusing VOZ quality downgrade for ${url}: ${existingPostCount} posts -> ${incomingPostCount} posts.`);
-                        return false;
-                    }
-                }
-            } catch (error) {
-                // No previous cache (or an unreadable one): the validated
-                // incoming payload may establish the initial entry.
             }
-            if (result.sourceDeleted && !result.deletedDetectedAt) result = { ...result, deletedDetectedAt: new Date().toISOString() };
-            await _writeJsonAtomic(filename, { version: ARTICLE_CACHE_VERSION, cachedAt: Date.now(), url, result });
-            if (_articleCacheIndex !== null) {
-                _articleCacheIndex.set(name, {
-                    version: ARTICLE_CACHE_VERSION,
-                    cachedAt: Date.now(),
-                    url,
-                    sourceDeleted: result.sourceDeleted === true,
-                    deletedDetectedAt: result.deletedDetectedAt || null
-                });
-            }
-            return true;
         } catch (error) {
-            console.error('[ARTICLE CACHE] Could not save article:', error.message);
-            return false;
+            // No previous cache (or an unreadable one): the validated
+            // incoming payload may establish the initial entry.
         }
+        if (result.sourceDeleted && !result.deletedDetectedAt) result = { ...result, deletedDetectedAt: new Date().toISOString() };
+        await _writeJsonAtomic(filename, { version: ARTICLE_CACHE_VERSION, cachedAt: Date.now(), url, result });
+        if (_articleCacheIndex !== null) {
+            _articleCacheIndex.set(name, {
+                version: ARTICLE_CACHE_VERSION,
+                cachedAt: Date.now(),
+                url,
+                sourceDeleted: result.sourceDeleted === true,
+                deletedDetectedAt: result.deletedDetectedAt || null
+            });
+        }
+        return true;
     }
 
-    async function deleteCachedArticle(url) {
+    function cacheArticleResult(url, result) {
+        const trace = currentArticleTrace();
+        const complete = startArticleSpan('cache.write', { strategy: result?.fetchStrategy });
         const name = articleCacheBasename(url);
-        await fs.unlink(path.join(ARTICLE_CACHE_DIR, name)).catch(() => {});
-        if (_articleCacheIndex !== null) _articleCacheIndex.delete(name);
+        return mutateCachedArticle(name, async () => {
+            try {
+                const saved = await writeCachedArticle(url, name, result);
+                if (saved && trace) trace.lastCacheWriter = result?.fetchStrategy;
+                complete?.({ outcome: saved ? 'ok' : 'skipped' });
+                return saved;
+            } catch (error) {
+                complete?.(traceError(error));
+                console.error('[ARTICLE CACHE] Could not save article:', error.message);
+                return false;
+            }
+        });
+    }
+
+    function deleteCachedArticle(url) {
+        const name = articleCacheBasename(url);
+        return mutateCachedArticle(name, async () => {
+            await fs.unlink(path.join(ARTICLE_CACHE_DIR, name)).catch(() => {});
+            if (_articleCacheIndex !== null) _articleCacheIndex.delete(name);
+        });
     }
 
     async function getArticleRetention(url, fallbackCachedAt = 0) {
@@ -353,14 +383,7 @@ export function createArticleCache({
         getCachedArticleMetadata,
         getLastKnownCachedArticleImage,
         getLastKnownCachedArticle,
-        async cacheArticleResult(url, result) {
-            const trace = currentArticleTrace();
-            const complete = startArticleSpan('cache.write', { strategy: result?.fetchStrategy });
-            const saved = await cacheArticleResult(url, result);
-            if (saved && trace) trace.lastCacheWriter = result?.fetchStrategy;
-            complete?.({ outcome: saved ? 'ok' : 'skipped' });
-            return saved;
-        },
+        cacheArticleResult,
         getCachedArticle,
         _initArticleCacheIndex,
         get _articleCacheIndex() { return _articleCacheIndex; },

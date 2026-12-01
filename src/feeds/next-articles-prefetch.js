@@ -6,7 +6,7 @@ import { getCurrentArticleFetchLaneContext } from '../articles/fetch-lanes.js';
 export function createNextArticlesPrefetch({ env, getCachedArticleMetadata, getCachedArticle, enqueuePrefetchedSummary, progress, getArticleFetchPolicy, fetchParsedArticleByStrategy, requiresIndependentDeletionConfirmation, buildDeletedSourceResponse, cacheArticleResult, prefetchGoogleNewsCache }) {
     let currentPrefetchRunId = 0;
 
-    async function triggerNextFiveArticlesPrefetch(currentUrl, dryRun = false, prefetchTargets = null, waitPromise = null) {
+    async function triggerNextFiveArticlesPrefetch(currentUrl, dryRun = false, prefetchTargets = null, { reportCacheStatus = true } = {}) {
         if (isRedditUrl(currentUrl) || getCurrentArticleFetchLaneContext().lane !== 'p0') return [];
         const runId = ++currentPrefetchRunId;
         const urlsToPrefetch = new Map();
@@ -38,10 +38,9 @@ export function createNextArticlesPrefetch({ env, getCachedArticleMetadata, getC
             }
         } catch (e) {}
 
-        const list = await Promise.all([...urlsToPrefetch.keys()].map(async u => {
+        const list = reportCacheStatus ? await Promise.all([...urlsToPrefetch.keys()].map(async u => {
             try {
-                // The open article only needs status badges for upcoming cards.
-                // Preparing five full thread bodies here delayed its response.
+                // The debug modal uses this snapshot for its cache badges.
                 if (getCachedArticleMetadata) {
                     const metadata = await getCachedArticleMetadata(u);
                     return { url: u, isCached: metadata?.fresh === true };
@@ -51,7 +50,7 @@ export function createNextArticlesPrefetch({ env, getCachedArticleMetadata, getC
             } catch {
                 return { url: u, isCached: false };
             }
-        }));
+        })) : [];
 
         if (urlsToPrefetch.size === 0 || dryRun) return list;
 
