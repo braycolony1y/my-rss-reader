@@ -1,3 +1,4 @@
+import { observeArticleWork, traceBackgroundArticle, traceEvent } from '../diagnostics/article-trace.js';
 import {prefetchArticleStrategies} from './prefetch-strategies.js';
 import { isRedditUrl } from '../utils/article-utils.js';
 import { getCurrentArticleFetchLaneContext } from '../articles/fetch-lanes.js';
@@ -64,25 +65,31 @@ export function createNextArticlesPrefetch({ env, getCachedArticleMetadata, getC
                         console.log(`[NEXT-5 PREFETCH] Aborting old prefetch queue for ${currentUrl} because a newer article was opened.`);
                         return;
                     }
-                    // Wait for any active foreground article requests to finish so we don't starve opencli/puppeteer
-                    while (progress.activeForegroundRequests > 0) {
-                        if (currentPrefetchRunId !== runId) return;
-                        await new Promise(r => setTimeout(r, 1000));
-                    }
+                    const result = await traceBackgroundArticle(targetUrl, { lane: 'p2', source: 'next-article-prefetch' }, async () => {
+                        const ready = await observeArticleWork('queue.wait', { queue: 'foreground readers', lane: 'p2' }, async () => {
+                            while (progress.activeForegroundRequests > 0) {
+                                if (currentPrefetchRunId !== runId) return false;
+                                await new Promise(r => setTimeout(r, 1000));
+                            }
+                            return true;
+                        });
+                        if (!ready) return { traceOutcome: 'cancelled' };
 
-                    let cached = await getCachedArticle(targetUrl);
-                    if (cached && cached.content) {
-                        enqueuePrefetchedSummary(targetUrl, art, 1);
-                        continue;
-                    }
-                    try {
+                        const cached = await observeArticleWork('cache.lookup', {}, () => getCachedArticle(targetUrl));
+                        if (cached?.content) {
+                            traceEvent('cache', { outcome: 'hit' });
+                            enqueuePrefetchedSummary(targetUrl, art, 1);
+                            return { traceOutcome: 'cache hit', fetchStrategy: 'cache' };
+                        }
                         const policy = await getArticleFetchPolicy(targetUrl, art?.feedUrl || '');
-                        await prefetchArticleStrategies(targetUrl, art, policy, {
+                        return prefetchArticleStrategies(targetUrl, art, policy, {
                             fetchParsedArticleByStrategy, requiresIndependentDeletionConfirmation,
                             buildDeletedSourceResponse, cacheArticleResult, enqueuePrefetchedSummary,
                             lane: 'p2', priority: 1, enhance: true
                         });
-                    } catch(e) {}
+                    }).catch(() => null);
+                    if (result?.traceOutcome === 'cancelled') return;
+                    if (result?.traceOutcome === 'cache hit') continue;
                     await new Promise(r => setTimeout(r, 500));
                 }
             } catch (e) {

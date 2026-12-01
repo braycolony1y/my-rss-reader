@@ -1,3 +1,4 @@
+import { currentArticleTrace, traceBackgroundArticle } from '../diagnostics/article-trace.js';
 import {runPublisherFallbacks} from './publisher-fallbacks.js';
 import {getCurrentArticleFetchLaneContext} from './fetch-lanes.js';
 
@@ -27,7 +28,11 @@ export function articleFallbackRequest(handler) {
 }
 
 export function articleFallbackAcquisition(acquire, options = {}) {
-    return (url, ...args) => runPublisherFallbacks(url, () => acquire(url, ...args), {
-        kind: 'article', join: false, lazyAdmission: true, ...options
-    });
+    return (url, ...args) => {
+        const run = () => runPublisherFallbacks(url, () => acquire(url, ...args), {
+            kind: 'article', join: false, lazyAdmission: true, ...options
+        });
+        return currentArticleTrace() ? run()
+            : traceBackgroundArticle(url, { lane: options.lane || 'p3', source: 'article-acquisition' }, run);
+    };
 }

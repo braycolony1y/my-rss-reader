@@ -1,3 +1,4 @@
+import { observeArticleWork, traceBackgroundArticle, traceEvent, withoutArticleTrace } from '../diagnostics/article-trace.js';
 import {createArchiveReaderFallbacks} from './archive-reader-fallbacks.js';
 import { withArticleFetchLane } from './fetch-lanes.js';
 import { isUnsafeVozThreadPayload, isVozThreadUrl, getVozPaginationMaxPage, getVozThreadPageNumber, alignVozPaginationToRequestedPage } from '../voz-thread-state.js';
@@ -96,7 +97,7 @@ export function createArticleArchives({
             }
             job.status = 'running';
             activeVozCacheBoardCrawls++;
-            withArticleFetchLane('p4', () => runVozCacheBoardCrawlBatch(job)).catch(error => {
+            withoutArticleTrace(() => withArticleFetchLane('p4', () => runVozCacheBoardCrawlBatch(job)).catch(error => {
                 console.warn(`[VOZ CACHE BOARD CRAWL] ${job.baseUrl}: ${error.message}`);
             }).finally(() => {
                 activeVozCacheBoardCrawls--;
@@ -107,7 +108,7 @@ export function createArticleArchives({
                     vozCacheBoardCrawlJobs.delete(job.baseUrl);
                 }
                 setTimeout(pumpVozCacheBoardCrawls, 0);
-            });
+            }));
         }
     }
 
@@ -128,8 +129,11 @@ export function createArticleArchives({
 
             fetchedPages++;
             console.log(`[VOZ CACHE BOARD CRAWL] Caching page ${requestedPage}/${job.maxPage}: ${pageUrl}`);
-            const policy = await getArticleFetchPolicy(pageUrl, job.feedUrl);
-            await readers.crawlPage({job, pageUrl, requestedPage, policy});
+            await traceBackgroundArticle(pageUrl, { lane: 'p4', source: 'voz-archive-crawl' }, async () => {
+                traceEvent('cache', { outcome: 'miss' });
+                const policy = await getArticleFetchPolicy(pageUrl, job.feedUrl);
+                return readers.crawlPage({job, pageUrl, requestedPage, policy});
+            });
             if (job.nextPage <= job.maxPage) {
                 await new Promise(resolve => setTimeout(resolve, VOZ_CACHE_BOARD_CRAWL_PAGE_DELAY_MS));
             }
@@ -142,11 +146,14 @@ export function createArticleArchives({
         return new Promise(resolve => {
             setTimeout(async () => {
                 try {
-                    const cached = await getCachedArticle(nextUrl);
-                    if (cached && cached.content) { resolve(); return; }
-                    console.log(`[VOZ PAGINATION PREFETCH] Background caching next page: ${nextUrl}`);
-                    const policy = await getArticleFetchPolicy(nextUrl, feedUrl);
-                    await readers.prefetchPage({nextUrl, depth, feedUrl, policy});
+                    await traceBackgroundArticle(nextUrl, { lane: 'p1', source: 'voz-page-prefetch' }, async () => {
+                        const cached = await observeArticleWork('cache.lookup', {}, () => getCachedArticle(nextUrl));
+                        traceEvent('cache', { outcome: cached?.content ? 'hit' : 'miss' });
+                        if (cached?.content) return { fetchStrategy: 'cache' };
+                        console.log(`[VOZ PAGINATION PREFETCH] Background caching next page: ${nextUrl}`);
+                        const policy = await getArticleFetchPolicy(nextUrl, feedUrl);
+                        return readers.prefetchPage({nextUrl, depth, feedUrl, policy});
+                    });
                 } catch (e) {
                     console.error(`[VOZ PAGINATION PREFETCH ERROR] ${nextUrl}: ${e.message}`);
                 }
@@ -179,8 +186,11 @@ export function createArticleArchives({
             try {
                 console.log(`[VOZ BACKGROUND UPDATE] Checking for new posts on ${url}`);
                 const effectiveFeedUrl = feedUrl || cachedArticle?.feedUrl || '';
-                const policy = await getArticleFetchPolicy(url, effectiveFeedUrl);
-                await readers.updatePage({url, cachedArticle, effectiveFeedUrl, canonicalUrl, options, policy});
+                await traceBackgroundArticle(url, { lane: 'p3', source: 'voz-cache-refresh' }, async () => {
+                    traceEvent('cache', { outcome: 'refresh' });
+                    const policy = await getArticleFetchPolicy(url, effectiveFeedUrl);
+                    return readers.updatePage({url, cachedArticle, effectiveFeedUrl, canonicalUrl, options, policy});
+                });
             } catch (e) {
                 console.error(`[VOZ BACKGROUND UPDATE ERROR] ${url}: ${e.message}`);
             } finally {

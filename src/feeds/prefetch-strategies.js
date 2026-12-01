@@ -1,3 +1,4 @@
+import { traceEvent } from '../diagnostics/article-trace.js';
 import {runArticleStrategies} from '../articles/strategy-fallbacks.js';
 import {withArticleFetchLane} from '../articles/fetch-lanes.js';
 import {isDeletedArticlePayload} from '../article-source-state.js';
@@ -8,6 +9,7 @@ export async function prefetchArticleStrategies(url, article, policy, {
     buildDeletedSourceResponse, cacheArticleResult, enqueuePrefetchedSummary,
     lane, priority, enhance = false, delayMs = 0
 }) {
+    traceEvent('cache', { outcome: 'miss' });
     const deletionEvidence = new Set();
     const result = await runArticleStrategies(url, policy.strategyOrder, async strategy => {
         const parsed = await withArticleFetchLane(lane, () => fetchParsedArticleByStrategy(

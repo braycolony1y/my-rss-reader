@@ -1,3 +1,4 @@
+import { currentArticleTrace, startArticleSpan, traceEvent } from '../diagnostics/article-trace.js';
 import { createCachedThreadCreationLookup } from './voz-creation-time.js';
 import { createCacheFilesystem } from '../database/cache-filesystem.js';
 import { loadSqliteArticleIndex } from './cache-index.js';
@@ -101,6 +102,9 @@ export function createArticleCache({
             if (isUnsafeVozThreadPayload(url, cached.result) && cached.result?.sourceDeleted !== true) {
                 console.warn(`[ARTICLE CACHE] Ignoring VOZ error payload for ${url}`);
                 return null;
+            }
+            if (isExpired || cached.version !== ARTICLE_CACHE_VERSION) {
+                traceEvent('cache', { outcome: 'stale', reason: isExpired ? 'expired' : 'parser version' });
             }
             if (cached.version !== ARTICLE_CACHE_VERSION) {
                 // Source-specific cleanups can safely upgrade an otherwise good
@@ -349,7 +353,14 @@ export function createArticleCache({
         getCachedArticleMetadata,
         getLastKnownCachedArticleImage,
         getLastKnownCachedArticle,
-        cacheArticleResult,
+        async cacheArticleResult(url, result) {
+            const trace = currentArticleTrace();
+            const complete = startArticleSpan('cache.write', { strategy: result?.fetchStrategy });
+            const saved = await cacheArticleResult(url, result);
+            if (saved && trace) trace.lastCacheWriter = result?.fetchStrategy;
+            complete?.({ outcome: saved ? 'ok' : 'skipped' });
+            return saved;
+        },
         getCachedArticle,
         _initArticleCacheIndex,
         get _articleCacheIndex() { return _articleCacheIndex; },

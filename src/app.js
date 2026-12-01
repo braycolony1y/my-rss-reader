@@ -1,7 +1,10 @@
+import path from 'node:path';
+import { createArticleTracer, setBackgroundArticleTracer } from './diagnostics/article-trace.js';
+import { startArticleStateSnapshot } from './diagnostics/article-state.js';
 import * as summaryEngine from '../summary-engine.js';
 import { registerFilterLogRoutes } from './smart/prefilter/log-routes.js';
 import { articleSourceCooldown, sourceCooldown } from './articles/source-cooldown.js';
-import { acquireOpenCliBrowserOriginLease, releaseOpenCliBrowserOriginLease, openOpenCliVerificationTab, startVozWarmTab } from './opencli-reader.js';
+import { acquireOpenCliBrowserOriginLease, releaseOpenCliBrowserOriginLease, openOpenCliVerificationTab, startVozWarmTab, getArticleBrowserState } from './opencli-reader.js';
 import { createOpenCliVerificationWorkspaces } from './browser/opencli-verification-tab.js';
 import { authMiddleware } from './middleware/auth.js';
 import { DEFAULT_SESSION_DATA_DIR, loadSessionAuth } from './auth/session.js';
@@ -58,7 +61,7 @@ import { startServiceWatchdog } from './observability/memory-budget.js';
 import { getGeminiWebResourceState } from './ai/gemini-web.js';
 import { getPostSanitizerState } from './articles/post-markup-sanitizer.js';
 import { startResourceMonitor } from './observability/resource-monitor.js';
-import { getArticleFetchQueueState, withArticleFetchLane } from './articles/fetch-lanes.js';
+import { getArticleFetchQueueState, getArticleOriginQueues, withArticleFetchLane } from './articles/fetch-lanes.js';
 import { getBrowserFetchBudget } from './browser/work-budget.js';
 import { getOpenCliResourceState } from './opencli-reader.js';
 import { getGlobalAiSchedulerState } from './ai/global-ai-scheduler.js';
@@ -74,6 +77,8 @@ export async function createApplication({ isMainModule = false, databaseStore, s
     if (isMainModule) startServiceWatchdog();
 
     const http = createHttpApp();
+    const diagnosticsDirectory = path.join(sessionDataDir, 'diagnostics');
+    const articleTracer = isMainModule ? createArticleTracer(diagnosticsDirectory) : undefined;
 
     const database = databaseStore || createDatabaseStore();
 
@@ -91,6 +96,7 @@ export async function createApplication({ isMainModule = false, databaseStore, s
     http.app.locals.sessionAuth = auth;
     await sourceCooldown.initialize(database.env.RSS_DATA, { lazy: true });
 
+    if (articleTracer) setBackgroundArticleTracer(articleTracer);
     const logs = captureOperationalLogs();
 
     const worker = createParserWorker();
@@ -227,7 +233,7 @@ export async function createApplication({ isMainModule = false, databaseStore, s
             throw error || new Error('No reader is available');
         })
     });
-    registerBoardCacheRoutes({ app: http.app, boardCache });
+    registerBoardCacheRoutes({ app: http.app, boardCache, articleTracer });
 
     registerEventRoutes({
         app: http.app
@@ -499,6 +505,7 @@ export async function createApplication({ isMainModule = false, databaseStore, s
 
     registerArticleRoutes({
         app: http.app,
+        articleTracer,
         getArticleFetchPolicy: policy.getArticleFetchPolicy,
         fetchArticleHtmlByStrategy: readers.fetchArticleHtmlByStrategy,
         articleReaderSessions: progress.articleReaderSessions,
@@ -571,6 +578,13 @@ export async function createApplication({ isMainModule = false, databaseStore, s
         },
         startBackgroundServices: async () => {
             startVozWarmTab();
+            if (articleTracer) startArticleStateSnapshot(diagnosticsDirectory, async () => ({
+                queues: getArticleOriginQueues(),
+                foreground: getArticleFetchQueueState().foreground,
+                browserBudget: getBrowserFetchBudget(),
+                browser: getArticleBrowserState(),
+                cooldowns: await articleSourceCooldown.snapshot()
+            }));
             await boardCache.initialize();
             startup.startBackgroundServices();
             void boardCache.tick().catch(error => console.warn('[CACHE STARTUP]', error.message));

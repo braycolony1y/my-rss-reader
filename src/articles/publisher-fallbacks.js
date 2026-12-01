@@ -1,3 +1,4 @@
+import { traceEvent } from '../diagnostics/article-trace.js';
 import {publisherCooldown} from './source-cooldown.js';
 import {publisherFetchContext, withPublisherFetchContext} from './publisher-fetch-context.js';
 import {sourceFetchPolicyIdentity} from '../smart/sources/fetch-identity.js';
@@ -64,6 +65,7 @@ export async function runPublisherFallbacks(initialUrl, task, {
                     const state = manual?.hasExisting(sourceFetchPolicyIdentity(url)) ? admission
                         : await cooldown.record(url, verification, admission?.lastBlockedAt || 0);
                     if (state) {
+                        traceEvent('cooldown', { source: state.source, lane, outcome: 'recorded', retryAt: state.until });
                         manual?.observe(state);
                         context.publisherRecovery?.observe(state);
                         if (lane === 'p0') context.onVerification?.({url, source: state.source, retryAt: state.until});

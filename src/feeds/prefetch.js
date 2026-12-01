@@ -1,3 +1,4 @@
+import { observeArticleWork, traceBackgroundArticle, traceEvent } from '../diagnostics/article-trace.js';
 import {prefetchArticleStrategies} from './prefetch-strategies.js';
 import { selectUniversalPrefetchTargets } from './prefetch-targets.js';
 import { createNextArticlesPrefetch } from './next-articles-prefetch.js';
@@ -35,58 +36,62 @@ export function createArticlePrefetch({
         const key = normalizeStateUrl(url);
         if (openCliIngestPrefetchInFlight.has(key)) return openCliIngestPrefetchInFlight.get(key);
 
-        const task = openCliIngestPrefetchTail
-            .catch(() => undefined)
-            .then(async () => {
-                const sourceHandler = sourceRegistry.getHandler(url);
-                const promoteArticleImage = async result => {
-                    const candidate = safeHttpUrl(result?.image);
-                    let currentIsInvalid = !article.image || isInvalidImage(article.image);
-                    try {
-                        if (sourceHandler?.isInvalidFeedImage?.(article.image)) currentIsInvalid = true;
-                    } catch (error) { }
-                    if (!currentIsInvalid) return;
-                    if (candidate && !isInvalidImage(candidate)) {
-                        article.image = candidate;
-                        return;
-                    }
-                    const primaryImageTarget = sourceHandler?.primaryImageTarget?.(result);
-                    if (!safeHttpUrl(primaryImageTarget)) return;
-                    const resolvedImage = await getBestImage(
-                        primaryImageTarget,
-                        (imageUrl, options = {}) => fetch(imageUrl, { headers: BROWSER_HEADERS, ...options })
-                    );
-                    if (resolvedImage && !isInvalidImage(resolvedImage)) article.image = resolvedImage;
-                };
-                const cached = await getCachedArticle(url);
-                if (cached) {
-                    await promoteArticleImage(enhanceArticleResultForSource(url, cached, { cacheMigration: true }));
-                    return true;
+        const tail = openCliIngestPrefetchTail;
+        const task = traceBackgroundArticle(url, { lane: 'p3', source: 'ingest-prefetch' }, async () => {
+            await observeArticleWork('queue.wait', { queue: 'ingest prefetch', lane: 'p3' }, () => tail.catch(() => undefined));
+            const sourceHandler = sourceRegistry.getHandler(url);
+            const promoteArticleImage = async result => {
+                const candidate = safeHttpUrl(result?.image);
+                let currentIsInvalid = !article.image || isInvalidImage(article.image);
+                try {
+                    if (sourceHandler?.isInvalidFeedImage?.(article.image)) currentIsInvalid = true;
+                } catch (error) { }
+                if (!currentIsInvalid) return;
+                if (candidate && !isInvalidImage(candidate)) {
+                    article.image = candidate;
+                    return;
                 }
-                const policy = await getArticleFetchPolicy(url, feedUrl);
-                if (!policy.hasStrictConfiguredMethods || !hasOnlyOpenCliFetchMethod(policy.strategyOrder)) return false;
-
-                const result = await fetchParsedP3(
-                    'opencli-fetch',
-                    url,
-                    policy,
-                    feedUrl,
-                    article?.title || ''
+                const primaryImageTarget = sourceHandler?.primaryImageTarget?.(result);
+                if (!safeHttpUrl(primaryImageTarget)) return;
+                const resolvedImage = await getBestImage(
+                    primaryImageTarget,
+                    (imageUrl, options = {}) => fetch(imageUrl, { headers: BROWSER_HEADERS, ...options })
                 );
-                if (!result?.content) throw new Error('OpenCLI returned no usable article content');
-                await promoteArticleImage(result);
-                const didCache = await cacheArticleResult(url, {
-                    ...result,
-                    url,
-                    feedUrl: feedUrl || result.feedUrl || '',
-                    fetchStrategy: 'opencli-fetch'
-                });
-                if (!didCache) throw new Error('OpenCLI article content could not be cached');
-                console.log(`[OPENCLI INGEST] Cached new article before display: ${url}`);
-                return true;
+                if (resolvedImage && !isInvalidImage(resolvedImage)) article.image = resolvedImage;
+            };
+            const cached = await observeArticleWork('cache.lookup', {}, () => getCachedArticle(url));
+            traceEvent('cache', { outcome: cached ? 'hit' : 'miss' });
+            if (cached) {
+                await promoteArticleImage(enhanceArticleResultForSource(url, cached, { cacheMigration: true }));
+                return { traceOutcome: 'cache hit', fetchStrategy: 'cache' };
+            }
+            const policy = await getArticleFetchPolicy(url, feedUrl);
+            if (!policy.hasStrictConfiguredMethods || !hasOnlyOpenCliFetchMethod(policy.strategyOrder)) {
+                return { traceOutcome: 'skipped' };
+            }
+
+            const result = await fetchParsedP3(
+                'opencli-fetch',
+                url,
+                policy,
+                feedUrl,
+                article?.title || ''
+            );
+            if (!result?.content) throw new Error('OpenCLI returned no usable article content');
+            await promoteArticleImage(result);
+            const didCache = await cacheArticleResult(url, {
+                ...result,
+                url,
+                feedUrl: feedUrl || result.feedUrl || '',
+                fetchStrategy: 'opencli-fetch'
             });
+            if (!didCache) throw new Error('OpenCLI article content could not be cached');
+            console.log(`[OPENCLI INGEST] Cached new article before display: ${url}`);
+            return true;
+        });
 
         const tracked = task
+            .then(result => result === true || result?.traceOutcome === 'cache hit')
             .catch(error => {
                 console.warn(`[OPENCLI INGEST] Could not prefetch ${url}: ${error.message}`);
                 return false;
@@ -160,11 +165,12 @@ export function createArticlePrefetch({
 
                 try {
                     const policy = await getArticleFetchPolicy(url, art.feedUrl || '');
-                    const result = await prefetchArticleStrategies(url, art, policy, {
-                        fetchParsedArticleByStrategy, requiresIndependentDeletionConfirmation,
-                        buildDeletedSourceResponse, cacheArticleResult, enqueuePrefetchedSummary,
-                        lane: 'p4', priority: 2, delayMs: 600
-                    });
+                    const result = await traceBackgroundArticle(url, { lane: 'p4', source: 'auto-cache' }, () =>
+                        prefetchArticleStrategies(url, art, policy, {
+                            fetchParsedArticleByStrategy, requiresIndependentDeletionConfirmation,
+                            buildDeletedSourceResponse, cacheArticleResult, enqueuePrefetchedSummary,
+                            lane: 'p4', priority: 2, delayMs: 600
+                        }));
                     if (result?.content) prefetchedCount++;
                 } catch (e) {}
             }

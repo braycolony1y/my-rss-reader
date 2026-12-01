@@ -457,6 +457,7 @@ const ReaderArticleOverlay = {
                         this.markAsReadExplicit(article);
                         return;
                     }
+                    const startedAt = globalThis.performance?.now();
                     ReaderOverlayLifecycle.cancel(this);
                     this.releaseArticleReaderSession();
                     if (this.articlePdfState === 'preparing') this.cancelArticlePdf({ silent: true });
@@ -471,6 +472,10 @@ const ReaderArticleOverlay = {
                     if (options.updateHistory !== false) this.updateArticleRoute(article);
                     const requestId = 'article-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
                     let targetUrl = this.articleReaderUrl(article);
+                    const timing = ReaderOverlayRequest.timing?.(targetUrl, startedAt);
+                    const renderTiming = outcome => {
+                        try { timing?.render(this, requestId, outcome); } catch {}
+                    };
                     let resumePage = null;
                     const explicitPageNumber = this.vozThreadPageNumberFromUrl(targetUrl);
                     const hasExplicitPage = Number.isSafeInteger(explicitPageNumber) && explicitPageNumber > 0;
@@ -631,10 +636,16 @@ const ReaderArticleOverlay = {
                         const hintedUrl = this.vozThreadPageUrlFrom(targetUrl, resumePage);
                         try {
                             const hinted = await this.fetchThreadPage(hintedUrl, article.feedUrl || '');
-                            if (!this.articleOverlayOpen || this.overlayRequestId !== requestId) return;
+                            if (!this.articleOverlayOpen || this.overlayRequestId !== requestId) {
+                                timing?.error('aborted');
+                                return;
+                            }
                             if (new RegExp('data-absolute-post-id=["\x27]' + resumePostId + '["\x27]').test(hinted.content || '')) targetUrl = hintedUrl;
                         } catch { /* A moved post or failed hint falls back to its permanent redirect. */ }
-                        if (!this.articleOverlayOpen || this.overlayRequestId !== requestId) return;
+                        if (!this.articleOverlayOpen || this.overlayRequestId !== requestId) {
+                            timing?.error('aborted');
+                            return;
+                        }
                     }
 
                     if (this.isMismatchedThreadPage(targetUrl, this.articleContentCache?.get(targetUrl))) {
@@ -650,7 +661,13 @@ const ReaderArticleOverlay = {
                             isCached: this.articleContentCache.has(target.url)
                         }));
                         
-                        this.applyOverlayArticleData(cachedData, article);
+                        try {
+                            this.applyOverlayArticleData(cachedData, article);
+                        } catch (error) {
+                            timing?.error('render-error');
+                            throw error;
+                        }
+                        renderTiming('local-cache');
                         this.isLoadingOverlay = false;
                         return;
                     }
@@ -685,25 +702,46 @@ const ReaderArticleOverlay = {
                             params.set('prefetchTargets', JSON.stringify(prefetchTargets));
                         }
                         const res = await ReaderOverlayRequest.fetch(this, requestId, '/api/article-content?' + params.toString());
-                        if (this.overlayRequestId !== requestId || !this.articleOverlayOpen) return;
+                        timing?.response(res);
+                        if (this.overlayRequestId !== requestId || !this.articleOverlayOpen) {
+                            timing?.error('aborted');
+                            return;
+                        }
                         if (res.ok) {
                             const data = await res.json();
-                            if (this.overlayRequestId !== requestId || !this.articleOverlayOpen) return;
+                            timing?.downloaded();
+                            if (this.overlayRequestId !== requestId || !this.articleOverlayOpen) {
+                                timing?.error('aborted');
+                                return;
+                            }
                             ReaderPublisherVerification.apply(this, data);
                             if (data.error) {
+                                timing?.error('article-error');
                                 this.overlayError = data.error;
                                 this.overlayRemainingAvailable = data.remainingAvailable === true;
                             } else {
                                 this.currentPrefetchQueue = data.prefetchQueue || [];
-                                this.applyOverlayArticleData(data, article);
+                                try {
+                                    this.applyOverlayArticleData(data, article);
+                                } catch (error) {
+                                    timing?.error('render-error');
+                                    throw error;
+                                }
+                                renderTiming(data.openExternally ? 'external' : 'rendered');
                             }
                         } else {
                             const data = await res.json().catch(() => null);
-                            if (this.overlayRequestId !== requestId || !this.articleOverlayOpen) return;
+                            timing?.downloaded();
+                            if (this.overlayRequestId !== requestId || !this.articleOverlayOpen) {
+                                timing?.error('aborted');
+                                return;
+                            }
+                            timing?.error('http-error');
                             ReaderPublisherVerification.apply(this, data);
                             this.overlayError = data?.error || 'Failed to load article content.';
                         }
                     } catch (e) {
+                        timing?.error(e.name === 'AbortError' || this.overlayRequestId !== requestId ? 'aborted' : 'network-error');
                         if (this.overlayRequestId === requestId) this.overlayError = 'Network error: ' + e.message;
                     } finally {
                         if (this.overlayRequestId === requestId) {

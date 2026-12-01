@@ -114,3 +114,17 @@ Runtime requirements: `puppeteer-core` (installed by npm), Chromium (default
 large exports without retaining the entire document in the Node heap.
 
 `smart-state.json` durably stores frequent Smart status, analysis, and editorial updates until the next Smart corpus snapshot. Include it and `database_state/` with `smart-data.json` in backups and restores. Old single-file overlays remain readable. Before rolling back to code without keyed-overlay support, stop the service and run `node ops/maintenance/export-state-overlays.mjs` to materialize legacy overlays.
+
+## Debugging slow articles
+
+From the server checkout, pass the reader URL from the address bar or the original publisher URL. Quote the URL so the shell preserves the hash and query string.
+
+```sh
+npm run debug:article -- 'https://rss.cht.edu.vn/#category/Forum?article=https%3A%2F%2Fvoz.vn%2Ft%2Fexample.1303875' --since 24h
+```
+
+Add `--json` for machine-readable output. Each timeline shows the cache decision, queue and browser waits, reader attempts, extraction, and the final response. Browser reports add the time to DOM content and the first render frame when available. Background acquisitions appear alongside interactive requests for the same URL. An originating or shared request ID appears when one is known.
+
+The server writes foreground traces and browser timings to `database_state/diagnostics/article-traces.jsonl`. Background traces go to `article-traces-background.jsonl` when an acquisition fails, encounters a publisher challenge, shares work with a foreground request, or takes at least five seconds. Set `RSS_ARTICLE_TRACE_BACKGROUND_SLOW_MS` on the server to change that threshold in milliseconds. Each file has one rotated copy and a 10 MiB limit per copy.
+
+The CLI reads both rotations and groups VOZ traces by thread ID while showing the recorded page URLs. It reads the private host state snapshot, refreshed every 15 seconds, and falls back to the `rss-reader.service` journal when there is no matching server trace. Set `RSS_ARTICLE_DIAGNOSTICS_DIR` when running the CLI against a different checkout's diagnostics directory. Host state is available through the filesystem only.

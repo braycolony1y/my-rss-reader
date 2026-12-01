@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createArticleArchives } from '../src/articles/archives.js';
+import { createArticleTracer, currentArticleTrace, traceEvent } from '../src/diagnostics/article-trace.js';
 
 const base = 'https://voz.vn/t/example.275528';
 const content = '<div class="voz-post">Reply</div>';
@@ -38,4 +39,22 @@ test('deletion checks read flags rather than rebuilding two thread pages', async
     });
     assert.equal(await service.isProtectedDeletedSourceSnapshot(`${base}/page-416`), true);
     assert.deepEqual(reads, [`${base}/page-416`, base]);
+});
+
+test('archive crawl cache checks run outside the trace that queued the job', async () => {
+    const records = [];
+    const tracer = createArticleTracer('/unused', { writer: { write: record => records.push(record) } });
+    const trace = tracer.start(base, { lane: 'p0' });
+    const reads = [];
+    const service = createArticleArchives({
+        async getCachedArticle(url) {
+            reads.push({ url, trace: currentArticleTrace() });
+            traceEvent('crawl.cache.lookup');
+            return { content, pagination: { currentPage: 1 } };
+        }
+    });
+    await trace.run(() => service.enqueueVozCacheBoardCrawl(base, { currentPage: 1 }));
+    trace.finish({ outcome: 'ok' });
+    assert.deepEqual(reads, [{ url: base, trace: undefined }]);
+    assert.deepEqual(records[0].events.map(event => event.name), ['request']);
 });

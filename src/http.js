@@ -14,7 +14,8 @@ export function createHttpApp() {
         // Status polling is background traffic; it must not indefinitely
         // postpone the very refresh the browser is waiting for.
         const statusPoll = req.method === 'GET' && /^\/api\/(?:smart-status|sync-status|sync-progress|gemini-key-status|user-states|article-content-progress|summary\/voz\/status)$/.test(req.path);
-        if (!statusPoll) lastHttpActivityAt = Date.now();
+        const timingBeacon = req.method === 'POST' && req.path === '/api/diagnostics/article-timing';
+        if (!statusPoll && !timingBeacon) lastHttpActivityAt = Date.now();
         next();
     });
 

@@ -1,3 +1,5 @@
+import { articleTraceMiddleware, registerArticleTiming } from '../diagnostics/article-http.js';
+import { currentArticleTrace, observeArticleWork, traceEvent, traceError } from '../diagnostics/article-trace.js';
 import { createReaderVerificationRecovery } from '../articles/verification-recovery.js';
 import {articleFallbackRequest} from '../articles/fallback-request.js';
 import {parseStrategyCandidate} from '../articles/strategy-candidate.js';
@@ -54,7 +56,9 @@ export function registerArticleRoutes({
     parseArticleHtmlContent,
     cache,
     progress,
+    articleTracer,
 } = {}) {
+    registerArticleTiming(app, articleTracer);
     app.get('/api/debug-article', authMiddleware, async (req, res) => {
         const url = req.query.url;
         if (!url) return res.status(400).json({ error: 'URL required' });
@@ -232,7 +236,7 @@ export function registerArticleRoutes({
     });
 
     const singleFlight = createArticleRequestFlight({ articleFetchProgress, updateArticleFetchProgress, finishArticleFetchProgress });
-    app.get('/api/article-content', authMiddleware, articleFetchLaneMiddleware, createVerificationNoticeMiddleware(updateArticleFetchProgress), singleFlight(articleFallbackRequest(async (req, res) => {
+    app.get('/api/article-content', authMiddleware, articleFetchLaneMiddleware, articleTraceMiddleware(articleTracer), createVerificationNoticeMiddleware(updateArticleFetchProgress), singleFlight(articleFallbackRequest(async (req, res) => {
         const requestedUrl = req.query.url;
         if (!requestedUrl) return res.status(400).json({ error: 'URL required' });
         if (isRedditUrl(requestedUrl)) return res.json({ url: requestedUrl, externalUrl: requestedUrl, openExternally: true, content: '' });
@@ -275,6 +279,7 @@ export function registerArticleRoutes({
                 return res.status(403).json({ error: 'Deleted-source snapshots are protected from reader-method rejection.' });
             }
             if (hasProtectedDeletedSnapshot && !shouldRevalidateProtectedSnapshot) {
+                traceEvent('cache', { outcome: 'protected snapshot' });
                 finishArticleFetchProgress(requestId, 'Source deleted. Serving the protected snapshot without contacting the publisher.', { method: 'cache' });
                 return res.json(await buildDeletedSourceResponse(requestedUrl));
             }
@@ -303,7 +308,7 @@ export function registerArticleRoutes({
             // value before the replacement has been fetched and validated.
 
             const readArticleCache = async key => {
-                const cached = await getCachedArticle(key);
+                const cached = await observeArticleWork('cache.lookup', {}, () => getCachedArticle(key));
                 return isGoogleNewsArticleUrl(cached?.url) ? null : cached;
             };
             let cachedWrapper;
@@ -317,19 +322,25 @@ export function registerArticleRoutes({
                     feedIcon: req.query.feedIcon,
                     domain: req.query.domain
                 };
-                url = await resolveGoogleNewsUrl(requestedUrl, googleHints, { cacheOnly: true });
+                url = await observeArticleWork('url.resolve', { source: 'Google News cache' },
+                    () => resolveGoogleNewsUrl(requestedUrl, googleHints, { cacheOnly: true }));
                 if (isGoogleNewsArticleUrl(url)) {
                     if (!bypassCache) cachedWrapper = await readArticleCache(url);
-                    if (!cachedWrapper) url = await resolveGoogleNewsUrl(requestedUrl, googleHints, { force: bypassCache });
+                    if (!cachedWrapper) url = await observeArticleWork('url.resolve', { source: 'Google News' },
+                        () => resolveGoogleNewsUrl(requestedUrl, googleHints, { force: bypassCache }));
                 }
             }
 
+            currentArticleTrace()?.alias(url);
             retargetPublisherFallbacks(url);
             const verificationRecovery = await createReaderVerificationRecovery(url);
 
             if (!bypassCache) {
                 const resume = await getCachedVozResumePage(requestedUrl, req.query.resumePage, readArticleCache);
-                if (resume) url = resume.url;
+                if (resume) {
+                    url = resume.url;
+                    currentArticleTrace()?.alias(url);
+                }
                 let directCached = resume?.cached || cachedWrapper || await readArticleCache(url);
                 if (!directCached && googleWrapper && url !== googleWrapper) {
                     cachedWrapper = await readArticleCache(googleWrapper);
@@ -341,21 +352,24 @@ export function registerArticleRoutes({
                     if ((hostname === 'voz.vn' || hostname.endsWith('.voz.vn'))
                         && await shouldRevalidateUnderfilledVozPage(url, directCached)) {
                         console.log(`[VOZ CACHE] Revalidating underfilled page ${url} before serving it.`);
+                        traceEvent('cache', { outcome: 'stale', reason: 'underfilled VOZ page' });
                         directCached = null;
                     }
                     const effectiveFeedUrl = requestedFeedUrl || directCached?.feedUrl || '';
-                    const policy = await getArticleFetchPolicy(url, effectiveFeedUrl);
+                    const policy = await observeArticleWork('strategy.policy', {}, () => getArticleFetchPolicy(url, effectiveFeedUrl));
                     const availableStrategies = policy.availableStrategies;
                     const methodPreferences = await getArticleFetchPreferences(hostname);
                     if (directCached && policy.hasStrictConfiguredMethods && !availableStrategies.includes(directCached.fetchStrategy)) {
                         // Preserve the old file as last-known-good, but do not
                         // serve a cache created through a method the user has now
                         // excluded for this source.
+                        traceEvent('cache', { outcome: 'stale', reason: 'cached method excluded by source policy' });
                         directCached = null;
                     }
                     if (!directCached) {
                         // Continue below and fetch only through the selected policy.
                     } else {
+                    traceEvent('cache', { outcome: 'hit', strategy: directCached.fetchStrategy });
                     if (cachedWrapper || googleWrapper === url) {
                         void resolveGoogleNewsUrl(requestedUrl, googleHints, { backgroundResolve: true }).catch(error => {
                             console.warn('[GOOGLE NEWS] Could not schedule cached article resolution:', error.message);
@@ -408,6 +422,7 @@ export function registerArticleRoutes({
                 }
             }
 
+            traceEvent('cache', { outcome: bypassCache ? 'bypass' : 'miss' });
             if (!googleWrapper) url = normalizeArticleSourceUrl(requestedUrl);
             let hostname = '';
             try { hostname = new URL(url).hostname.toLowerCase(); } catch (e) { }
@@ -417,7 +432,7 @@ export function registerArticleRoutes({
                 // Keep the old entry until a different validated strategy has
                 // produced an atomic replacement.
             }
-            const policy = await getArticleFetchPolicy(url, requestedFeedUrl);
+            const policy = await observeArticleWork('strategy.policy', {}, () => getArticleFetchPolicy(url, requestedFeedUrl));
             const availableStrategies = policy.availableStrategies;
             const laneContext = getCurrentArticleFetchLaneContext();
             laneContext.remoteVerificationSupported = availableStrategies.some(method => method === 'opencli' || method === 'opencli-fetch');
@@ -585,6 +600,7 @@ export function registerArticleRoutes({
                     htmlStrategy = strategy;
                     break;
                 } catch (error) {
+                    traceEvent('strategy.rejected', { strategy, ...traceError(error) });
                     if (laneContext.remoteVerificationSupported && error.code !== 'SOURCE_COOLDOWN' && isPublisherVerification(error)) {
                         const origin = verificationTarget(url)?.origin;
                         if (!publisherVerificationRecords.recent(origin)) publisherVerificationRecords.record(url, strategy);
@@ -653,6 +669,7 @@ export function registerArticleRoutes({
                     }
 
                     if (fallback) {
+                        traceEvent('cache', { outcome: 'stale served', strategy: fallback.fetchStrategy });
                         let payload = enhanceArticleResultForSource(
                             fallbackUrl,
                             {

@@ -1,3 +1,4 @@
+import { currentArticleTrace, observeArticleWork, traceHttpStatus } from '../diagnostics/article-trace.js';
 import { runArticleFetchTask, getCurrentArticleFetchLaneContext } from './fetch-lanes.js';
 import { readPublisherResponse, assertNoPublisherVerification, isPublisherVerification, publisherVerificationRecords } from './publisher-verification.js';
 import { notifyReaderVerification } from './verification-notice.js';
@@ -27,6 +28,7 @@ export function createArticleReaders({
             headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
             signal: AbortSignal.timeout(30000)
         });
+        traceHttpStatus(res.status);
         if (!res.ok && ![404, 403, 410, 429].includes(res.status)) { await discardResponseBody(res);throw new Error(`Vietserver proxy returned HTTP ${res.status}`); }
         const body = await readPublisherResponse(res);
         return (res.status === 404 || res.status === 410)
@@ -53,9 +55,12 @@ export function createArticleReaders({
             const candidateWaitSeconds = index === 0 ? waitSeconds : 5;
             let commandResult;
             let waitingForVerification = false;
+            let verificationSpan;
+            const trace = currentArticleTrace();
             const endVerification = () => {
                 if (!waitingForVerification) return;
                 waitingForVerification = false;
+                verificationSpan?.({ outcome: 'ended' });
                 updateArticleFetchProgress(requestId, 'fetching', 'Continuing to load the article in Chrome…', { method: 'opencli' });
             };
             try {
@@ -66,6 +71,7 @@ export function createArticleReaders({
                     if (laneContext.lane !== 'p0' || !isActiveArticleSession(articleReaderSessions.get(requestId), url)) return false;
                     if (waitingForVerification) return true;
                     waitingForVerification = true;
+                    verificationSpan = trace?.span('browser.verification', { strategy: 'opencli', challenge: true });
                     notifyReaderVerification(url, laneContext, readerCandidates[index]);
                     updateArticleFetchProgress(requestId, 'verification',
                         'Please complete the CAPTCHA in the OpenCLI Chrome window. Keep this article open; reading will resume automatically after verification.',
@@ -89,7 +95,7 @@ export function createArticleReaders({
             if (remainedOnVerificationPage) publisherVerificationRecords.record(url, 'opencli-reader');
             throw new Error('OpenCLI remained on the publisher device-verification page after waiting');
         }
-        const parsed = parseOpenCliMarkdown(stdout, url, { diagnostics: stderr });
+        const parsed = observeArticleWork('extraction', { strategy: 'opencli' }, () => parseOpenCliMarkdown(stdout, url, { diagnostics: stderr }));
         if (parsed.isDeletedSource) return parsed;
         assertArticleResultAcceptedBySource(url, parsed);
         const textLength = parsed.content.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().length;
@@ -120,6 +126,7 @@ export function createArticleReaders({
                 signal: controller.signal,
                 headers: { Accept: 'text/plain' }
             });
+            traceHttpStatus(response.status);
             if (response.status === 404 || response.status === 410) {
                 await discardResponseBody(response);
                 const kind = deletedSourceKind(url);
@@ -141,7 +148,8 @@ export function createArticleReaders({
                 await discardResponseBody(response);
                 throw new Error('Jina Reader returned HTTP ' + response.status);
             }
-            const parsed = parseJinaReaderText(assertNoPublisherVerification(await response.text()), url);
+            const text = assertNoPublisherVerification(await response.text());
+            const parsed = observeArticleWork('extraction', { strategy: 'jina' }, () => parseJinaReaderText(text, url));
             if (parsed.isDeletedSource) return parsed;
             if (isUnsafeVozThreadPayload(url, parsed)) throw new Error('Jina Reader returned a VOZ error page');
             assertArticleResultAcceptedBySource(url, parsed);
@@ -174,6 +182,7 @@ export function createArticleReaders({
 
                 const res = await fetch(currentUrl, options);
 
+                traceHttpStatus(res.status);
                 if (res.status >= 300 && res.status < 400) {
                     const setCookie = res.headers.get('set-cookie');
                     if (setCookie) {
@@ -212,11 +221,13 @@ export function createArticleReaders({
             return await fetchViaOpenCliBrowserFetch(url);
         }
         if (strategy === 'direct') {
-            if (!pendingDirectFetches.has(url)) {
-                const pending = fetchWithCookies(url).finally(() => pendingDirectFetches.delete(url));
-                pendingDirectFetches.set(url, pending);
+            const previous = pendingDirectFetches.get(url);
+            if (previous) {
+                return observeArticleWork('transport.join', { joinedTraceId: previous.traceId }, () => previous.pending);
             }
-            return pendingDirectFetches.get(url);
+            const pending = fetchWithCookies(url).finally(() => pendingDirectFetches.delete(url));
+            pendingDirectFetches.set(url, { pending, traceId: currentArticleTrace()?.id });
+            return pending;
         }
         if (strategy === 'vietserver') return await fetchViaVietserver(url);
 
@@ -229,6 +240,7 @@ export function createArticleReaders({
                 ? CF_PROXY_BASE + encodeURIComponent(url + cbParam)
                 : 'https://api.allorigins.win/raw?url=' + encodeURIComponent(url + cbParam);
             const response = await fetch(fetchUrl, { signal: controller.signal });
+            traceHttpStatus(response.status);
             if (!response.ok && ![404, 403, 410, 429].includes(response.status)) {
                 await discardResponseBody(response);
                 throw new Error('HTTP ' + response.status);
@@ -248,20 +260,22 @@ export function createArticleReaders({
     // ARTICLE_FETCH_PRIORITY_LANES_V1
     // Scheduling is deliberately outside strategy selection: whichever method
     // policy selected is the exact method that runs in the current lane.
-    const scheduleUrlFirst = fn => (url, ...args) => {
+    const scheduleUrlFirst = (fn, strategy) => (url, ...args) => {
         if (isRedditUrl(url)) return Promise.reject(new Error('Reddit articles open on the original website.'));
-        return runArticleFetchTask(url, () => fn(url, ...args));
+        const run = () => runArticleFetchTask(url, () => fn(url, ...args));
+        return currentArticleTrace() ? observeArticleWork('strategy', { strategy }, run) : run();
     };
 
     return {
-        fetchWithCookies: scheduleUrlFirst(fetchWithCookies),
-        fetchViaOpenCli: scheduleUrlFirst(fetchViaOpenCli),
-        fetchViaOpenCliBrowserFetch: scheduleUrlFirst(fetchViaOpenCliBrowserFetch),
-        fetchViaVietserver: scheduleUrlFirst(fetchViaVietserver),
-        fetchViaJina: scheduleUrlFirst(fetchViaJina),
+        fetchWithCookies: scheduleUrlFirst(fetchWithCookies, 'direct'),
+        fetchViaOpenCli: scheduleUrlFirst(fetchViaOpenCli, 'opencli'),
+        fetchViaOpenCliBrowserFetch: scheduleUrlFirst(fetchViaOpenCliBrowserFetch, 'opencli-fetch'),
+        fetchViaVietserver: scheduleUrlFirst(fetchViaVietserver, 'vietserver'),
+        fetchViaJina: scheduleUrlFirst(fetchViaJina, 'jina'),
         fetchArticleHtmlByStrategy: (strategy, url, ...args) => {
             if (isRedditUrl(url)) return Promise.reject(new Error('Reddit articles open on the original website.'));
-            return runArticleFetchTask(url, () => fetchArticleHtmlByStrategy(strategy, url, ...args));
+            return observeArticleWork('strategy', { strategy },
+                () => runArticleFetchTask(url, () => fetchArticleHtmlByStrategy(strategy, url, ...args)));
         }
     };
 }

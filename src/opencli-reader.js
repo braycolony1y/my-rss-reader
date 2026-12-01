@@ -1,3 +1,4 @@
+import { observeArticleWork, startArticleSpan, traceEvent, traceHttpStatus, traceError } from './diagnostics/article-trace.js';
 import { createVozWarmTab } from './browser/voz-warm-tab.js';
 import { createFetchTabIdleScheduler } from './browser/fetch-tab-idle.js';
 import { sourceCooldown } from './articles/source-cooldown.js';
@@ -44,6 +45,16 @@ export function isActiveArticleSession(session, url, now = Date.now()) {
 
 const openCliBrowserFetchStates = new Map();
 const openCliBrowserFetchQueues = new Map();
+
+export function getArticleBrowserState() {
+    return Object.fromEntries([...openCliBrowserFetchQueues].map(([origin, tracker]) => {
+        const state = openCliBrowserFetchStates.get(origin);
+        return [origin, {
+            ready: Boolean(state?.browserReady), refreshing: Boolean(state?.refreshPromise),
+            directDisabled: Boolean(state?.directDisabled), ...tracker.queue?.state()
+        }];
+    }));
+}
 
 // OPENCLI_FETCH_SHARED_ORIGIN_CONTEXT_V3
 // Priority lanes schedule work above this transport. opencli-fetch owns
@@ -239,6 +250,7 @@ async function waitForOpenCliBrowserUsablePage(state, timeoutMs = 20000) {
     const { page, origin } = state;
     const deadline = Date.now() + timeoutMs;
     let last = null;
+    let verification;
 
     while (Date.now() < deadline) {
         try {
@@ -256,12 +268,14 @@ async function waitForOpenCliBrowserUsablePage(state, timeoutMs = 20000) {
                 };
             })()`);
 
+            if (last?.challenge) verification ||= startArticleSpan('browser.verification', { origin, challenge: true });
             if (
                 last
                 && !last.challenge
                 && last.readyState !== 'loading'
                 && Number(last.size || 0) > 1000
             ) {
+                verification?.({ outcome: 'cleared' });
                 await openCliBrowserFetchSleep(750);
                 return last;
             }
@@ -277,6 +291,7 @@ async function waitForOpenCliBrowserUsablePage(state, timeoutMs = 20000) {
         + (last?.title ? `: ${last.title}` : '')
     );
     if (last?.challenge) error.code = 'PUBLISHER_VERIFICATION';
+    verification?.({ outcome: 'unresolved' });
     throw error;
 }
 
@@ -593,6 +608,7 @@ function finishOpenCliBrowserFetchResult(result) {
         throw new Error('OpenCLI browser fetch returned no HTML');
     }
 
+    traceHttpStatus(result.status);
     if (isOpenCliBrowserFetchChallenge(result.status, result.html)) {
         throw new Error(
             `OpenCLI browser fetch remained behind verification (HTTP ${result.status})`
@@ -693,6 +709,7 @@ function logOpenCliDirectDisabledSkip(state) {
 }
 
 async function attemptOpenCliDirectFetch(state, url) {
+    const end = startArticleSpan('browser.profile-http', { origin: state.origin });
     let result = null;
     let error = null;
 
@@ -703,11 +720,15 @@ async function attemptOpenCliDirectFetch(state, url) {
     }
 
     const details = describeOpenCliFetchAttempt(result, error);
+    end?.({ ...traceError(error), outcome: details.usable ? 'ok' : 'error',
+        status: details.status || error?.status, challenge: details.challenge || isPublisherVerification(error),
+        bytes: details.length });
     if (details.challenge || isPublisherVerification(error)) publisherVerificationRecords.record(url, 'opencli-profile');
     return { result, error, details };
 }
 
 async function attemptOpenCliBrowserFetch(state, url) {
+    const end = startArticleSpan('browser.page-fetch', { origin: state.origin });
     let result = null;
     let error = null;
 
@@ -718,6 +739,9 @@ async function attemptOpenCliBrowserFetch(state, url) {
     }
 
     const details = describeOpenCliFetchAttempt(result, error);
+    end?.({ ...traceError(error), outcome: details.usable ? 'ok' : 'error',
+        status: details.status || error?.status, challenge: details.challenge || isPublisherVerification(error),
+        bytes: details.length });
     if (details.challenge || isPublisherVerification(error)) publisherVerificationRecords.record(url, 'opencli-fetch');
     return { result, error, details };
 }
@@ -729,6 +753,7 @@ async function ensureOpenCliSharedBrowserReady(state, url, {
         console.log(
             `[OPENCLI FETCH] Reusing shared browser page for ${state.origin}`
         );
+        traceEvent('browser.ready', { origin: state.origin, outcome: 'reused' });
         return;
     }
 
@@ -738,11 +763,13 @@ async function ensureOpenCliSharedBrowserReady(state, url, {
         console.log(
             `[OPENCLI FETCH] Waiting for in-progress shared browser refresh for ${state.origin}`
         );
-        await state.refreshPromise;
+        await observeArticleWork('browser.readiness', { origin: state.origin, reason: 'joining refresh' },
+            () => state.refreshPromise);
         return;
     }
 
-    const refreshTask = (async () => {
+    const refreshTask = observeArticleWork('browser.readiness', { origin: state.origin,
+        reason: forceRefresh ? 'forced refresh' : 'opening shared page' }, async () => {
         if (state.browserReady && !forceRefresh) return;
 
         try {
@@ -788,7 +815,7 @@ async function ensureOpenCliSharedBrowserReady(state, url, {
                 throw retryError;
             }
         }
-    })();
+    });
 
     state.refreshPromise = refreshTask;
 
@@ -882,7 +909,7 @@ async function runOpenCliBrowserFetchNow(url) {
         );
     }
 
-    const state = await getOpenCliBrowserFetchState(url);
+    const state = await observeArticleWork('browser.state', {}, () => getOpenCliBrowserFetchState(url));
 
     if (state.verifiedRetryUrl && sameOpenCliBrowserFetchUrl(state.verifiedRetryUrl, url)) {
         state.verifiedRetryUrl = null;
@@ -891,6 +918,7 @@ async function runOpenCliBrowserFetchNow(url) {
 
     if (state.directDisabled) {
         logOpenCliDirectDisabledSkip(state);
+        traceEvent('browser.profile-http', { origin: state.origin, outcome: 'disabled' });
         return runOpenCliBrowserOnly(state, url);
     }
 
@@ -1403,9 +1431,11 @@ function runInOpenCliOriginQueue(origin, key, run, priority, options) {
     tracker.pending++;
     return tracker.queue.run(key, async () => {
         // An idle release may already be in progress when new work arrives.
-        await tracker.closePromise;
+        if (tracker.closePromise) {
+            await observeArticleWork('browser.tab-close', { origin }, () => tracker.closePromise);
+        } else await tracker.closePromise;
         return run();
-    }, priority, options).finally(() => {
+    }, priority, { ...options, origin }).finally(() => {
         tracker.pending--;
         scheduleOpenCliBrowserIdleClose(origin, tracker);
     });
@@ -1796,7 +1826,9 @@ export function runOpenCliReader(kwargs, canWait = () => false, options = {}) {
     const context = getCurrentArticleFetchLaneContext();
     const priority = Number(context.lane.slice(1)) || 0;
     return runInOpenCliOriginQueue(origin, Symbol(),
-        () => runOpenCliReaderNow(origin, kwargs, canWait, options), priority, { exclusive: true });
+        () => observeArticleWork('browser.exact-reader', { origin, strategy: 'opencli' },
+            () => runOpenCliReaderNow(origin, kwargs, canWait, options)),
+        priority, { exclusive: true });
 }
 
 async function runOpenCliReaderNow(origin, kwargs, canWait, { onVerificationEnd, requestId }) {

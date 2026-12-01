@@ -45,6 +45,45 @@ test('hls.js loads lazily, once, and only for .m3u8 videos', async () => {
     assert.equal(attached, 2);
 });
 
+test('a render timing exception cannot interrupt cached or fetched article opens', async () => {
+    const url = 'https://voz.vn/t/thread.1303875/page-2';
+    const data = { content: '<p>Article content</p>' };
+    const outcomes = [];
+    const noop = () => {};
+    const Reader = vm.runInNewContext(`${read('public/js/article/overlay.js')};ReaderArticleOverlay`, {
+        URLSearchParams, setInterval, clearInterval,
+        document: { body: { style: {} }, getElementById: () => null },
+        ReaderOverlayLifecycle: { cancel: noop },
+        ReaderPrefetchLifecycle: { cancel: noop },
+        ReaderPublisherVerification: { apply: noop, finishRemote: noop },
+        ReaderOverlayRequest: {
+            timing: () => ({
+                response: noop, downloaded: noop, error: outcome => outcomes.push(outcome),
+                render: (_app, _id, outcome) => {
+                    outcomes.push(outcome);
+                    throw new Error('timing unavailable');
+                }
+            }),
+            fetch: async () => ({ ok: true, json: async () => data })
+        }
+    });
+    for (const cached of [true, false]) {
+        const app = Object.assign(Reader.create(), {
+            isRedditArticle: () => false, isVozArticle: () => true, cacheMember: () => false,
+            articleReaderUrl: () => url, vozThreadPageNumberFromUrl: () => 2, isMismatchedThreadPage: () => false,
+            updateArticleRoute: noop, stopArticleSpeech: noop, setArticleCopyState: noop, hideTooltip: noop,
+            markAsReadExplicit: noop, recordRecentlyRead: noop,
+            articleContentCache: new Map(cached ? [[url, { ...data }]] : []),
+            applyOverlayArticleData(payload) { this.overlayContent = payload.content; }
+        });
+        await app.openArticleOverlay({ link: url });
+        assert.equal(app.overlayContent, data.content);
+        assert.equal(app.overlayError, null);
+        assert.equal(app.isLoadingOverlay, false);
+    }
+    assert.deepEqual(outcomes, ['local-cache', 'rendered']);
+});
+
 test('saveState coalesces bursts while saveStateNow and hidden pages persist immediately', () => {
     const src = read('public/js/app/persistence.js');
     const timers = [];

@@ -5,7 +5,8 @@
   "scripts": {
     "build:css": "npx tailwindcss -i src/input.css -o public/styles.css --minify",
     "watch:css": "npx tailwindcss -i src/input.css -o public/styles.css --watch",
-    "test": "node --test --test-concurrency=4 test/*.test.js && node --check server.js && node --check feed-worker.js"
+    "test": "node --test --test-concurrency=4 test/*.test.js && node --check server.js && node --check feed-worker.js",
+    "debug:article": "node scripts/debug-article.mjs"
   },
   "keywords": [],
   "author": "",

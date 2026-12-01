@@ -1,3 +1,4 @@
+import { traceEvent } from '../diagnostics/article-trace.js';
 import { sourceFetchPolicyIdentity } from '../smart/sources/fetch-identity.js';
 import { assertNoPublisherVerification, isPublisherVerification, publisherVerificationRecords, verificationTarget } from './publisher-verification.js';
 import {createCooldownIncidents} from './cooldown-incidents.js';
@@ -29,6 +30,13 @@ export function createSourceCooldown({ now = Date.now, baseMs = 5 * MINUTE, maxM
     const incidents = createCooldownIncidents({ready: ensureReady, states: () => states, storage: () => db,
         get, now, baseMs, maxMs, quietMs, stateKey});
     const {record, inspect, reset} = incidents;
+    async function snapshot() {
+        await ensureReady();
+        const at = now();
+        return Object.fromEntries(Object.entries(states)
+            .filter(([, state]) => state.until > at)
+            .map(([source, state]) => [source, { until: state.until }]));
+    }
     async function run(url, task, { lane = 'p3', onVerification, publisherRecovery, recordVerification = true, manualPublisherRefresh, remoteVerificationSupported } = {}) {
         const state = await inspect(url);
         const manual = currentManualPublisherRefresh(url, manualPublisherRefresh);
@@ -38,7 +46,11 @@ export function createSourceCooldown({ now = Date.now, baseMs = 5 * MINUTE, maxM
                 publisherVerificationRecords.record(target.url, 'publisher-pause', state.lastBlockedAt);
             }
         }
-        if (lane !== 'p0' && state.remainingMs > 0 && !manual) {
+        const paused = lane !== 'p0' && state.remainingMs > 0 && !manual;
+        traceEvent('cooldown', { source: state.source, lane,
+            outcome: paused ? 'paused' : state.remainingMs > 0 ? 'bypassed' : 'clear',
+            retryAt: state.remainingMs > 0 ? state.until : undefined });
+        if (paused) {
             throw Object.assign(new Error(`Background fetching for ${state.source} is paused until ${new Date(state.until).toISOString()} after publisher verification.`), {
                 code: 'SOURCE_COOLDOWN', source: state.source, retryAt: state.until
             });
@@ -61,7 +73,7 @@ export function createSourceCooldown({ now = Date.now, baseMs = 5 * MINUTE, maxM
             throw error;
         }
     }
-    return { initialize, get, inspect, record, run, reset };
+    return { initialize, get, inspect, record, run, reset, snapshot };
 }
 
 export const articleSourceCooldown = createSourceCooldown({stateKey: PUBLISHER_COOLDOWN_KEYS.article});

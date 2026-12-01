@@ -1,3 +1,4 @@
+import { observeArticleWork } from '../diagnostics/article-trace.js';
 import { safeHttpUrl, isInvalidImage, extractImageFromHtml, escapeHtml } from '../utils/article-utils.js';
 import { decodeHTMLEntities, normalizeArticleTitle } from '../../feed-parsers.js';
 import { discardResponseBody, createTrackedFetch } from '../fetch-response.js';
@@ -558,6 +559,7 @@ export function createArticleParser({
     }
 
     return {
-        parseArticleHtmlContent
+        parseArticleHtmlContent: (...args) => observeArticleWork('extraction', { strategy: args[2] },
+            () => parseArticleHtmlContent(...args))
     };
 }

@@ -1,7 +1,9 @@
+import { articleTraceMiddleware } from '../diagnostics/article-http.js';
+import { observeArticleWork, traceEvent } from '../diagnostics/article-trace.js';
 import { meaningfulVersions } from '../board/thread-model.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { publishAppEvent } from '../events.js';
-export function registerBoardCacheRoutes({ app, boardCache }) {
+export function registerBoardCacheRoutes({ app, boardCache, articleTracer }) {
     app.post('/api/board-cache/view', async (req, res) => {
         try {
             const url = String(req.body?.url || '').trim();
@@ -68,14 +70,15 @@ export function registerBoardCacheRoutes({ app, boardCache }) {
         }
     });
 
-    app.get('/api/article-content', authMiddleware, async (req, res, next) => {
+    app.get('/api/article-content', authMiddleware, articleTraceMiddleware(articleTracer), async (req, res, next) => {
         if (!req.query.url || req.query.bypassBoardCache === '1' || req.query.bypassBoardCache === 'true') return next();
         try {
             // Retained history must not replace live content after leaving Cache.
             if (!await boardCache.managed(req.query.url)) return next();
             res.set('Cache-Control', 'no-store');
-            const payload = await boardCache.articlePage(req.query.url);
+            const payload = await observeArticleWork('cache.archive', {}, () => boardCache.articlePage(req.query.url));
             if (!payload) return next();
+            traceEvent('cache', { outcome: 'archive hit' });
             res.json(payload);
         } catch (e) { next(e); }
     });

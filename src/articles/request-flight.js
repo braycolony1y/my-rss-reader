@@ -1,3 +1,4 @@
+import { currentArticleTrace, observeArticleWork } from '../diagnostics/article-trace.js';
 import { withVerificationNotice } from './verification-notice.js';
 
 // Share complete extraction only for equivalent reader requests. Keep policy,
@@ -13,7 +14,7 @@ export function createArticleRequestFlight({ articleFetchProgress, updateArticle
             const requestId = String(req.query.requestId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
             if (previous) {
                 updateArticleFetchProgress?.(requestId, 'fetching', 'Waiting for the article already being loaded…');
-                const result = await previous;
+                const result = await observeArticleWork('request.join', { joinedTraceId: previous.traceId }, () => previous.promise);
                 finishArticleFetchProgress?.(requestId, result.error || result.payload?.error ? 'Article loading failed.' : 'Article is ready.', {
                     articleUrl: result.articleUrl,
                     failed: Boolean(result.error || result.payload?.error),
@@ -27,7 +28,7 @@ export function createArticleRequestFlight({ articleFetchProgress, updateArticle
             }
             let complete;
             const promise = new Promise(resolve => { complete = resolve; });
-            flights.set(key, promise);
+            flights.set(key, { promise, traceId: currentArticleTrace()?.id });
             const json = res.json.bind(res);
             let result;
             res.json = payload => { result = { status: res.statusCode || 200, payload: withVerificationNotice(res, payload) }; return json(result.payload); };

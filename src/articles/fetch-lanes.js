@@ -1,3 +1,4 @@
+import { bindArticleTrace, startArticleSpan, traceEvent } from '../diagnostics/article-trace.js';
 // ARTICLE_FETCH_PRIORITY_LANES_V1
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { sourceCooldown } from './source-cooldown.js';
@@ -16,6 +17,14 @@ export function getArticleFetchQueueState() {
         queued += queue.high.length + queue.low.length; active += Number(queue.running);
     }
     return { foreground: foreground.state(), other: { active, pending: queued }, origins: originQueues.size };
+}
+
+export function getArticleOriginQueues() {
+    return Object.fromEntries([...originQueues].map(([origin, groups]) => [
+        origin, Object.fromEntries(Object.entries(groups).map(([name, queue]) => [
+            name, { active: Number(queue.running), pending: queue.high.length + queue.low.length }
+        ]))
+    ]));
 }
 
 function normalizeLane(value) {
@@ -115,23 +124,43 @@ export function runArticleFetchTask(url, task) {
 
     if (lane === 'p0') {
         console.log(`[FETCH LANE] START p0 burst ${origin} waitedMs=0`);
-        return foreground.run(() => laneStorage.run(context, execute));
+        const state = foreground.state();
+        const wait = startArticleSpan('queue.wait', { lane, origin, queue: 'foreground', ahead: state.pending, active: state.active });
+        const work = foreground.run(bindArticleTrace(() => {
+            wait?.({ outcome: 'started' });
+            return laneStorage.run(context, execute);
+        }));
+        if (!wait) return work;
+        return work.catch(error => {
+            wait({ outcome: 'rejected', code: error.code });
+            throw error;
+        });
     }
 
     const reading = lane === 'p1' || lane === 'p2';
     const group = reading ? 'reading' : 'background';
-    if(pendingOther>=512 || (!originQueues.has(origin)&&originQueues.size>=256))
-        return Promise.reject(Object.assign(new Error('Background fetch queue is full; retry later'),{code:'WORK_QUEUE_FULL',status:503}));
+    const full = message => {
+        traceEvent('queue.reject', { origin, lane, queue: group, reason: 'queue full' });
+        return Promise.reject(Object.assign(new Error(message), { code: 'WORK_QUEUE_FULL', status: 503 }));
+    };
+    if (pendingOther >= 512 || (!originQueues.has(origin) && originQueues.size >= 256))
+        return full('Background fetch queue is full; retry later');
     const queue = queueFor(origin, group);
-    if(queue.high.length+queue.low.length>=64)return Promise.reject(Object.assign(new Error('Publisher fetch queue is full; retry later'),{code:'WORK_QUEUE_FULL',status:503}));
+    if (queue.high.length + queue.low.length >= 64) return full('Publisher fetch queue is full; retry later');
     const high = lane === 'p1' || lane === 'p3';
+    const ahead = queue.high.length + (high ? 0 : queue.low.length);
+    const wait = startArticleSpan('queue.wait', { lane, origin, queue: group, ahead,
+        active: Number(queue.running), backgroundAhead: ahead });
 
     return new Promise((resolve, reject) => {
         pendingOther++;
         (high ? queue.high : queue.low).push({
             lane,
             context,
-            task: execute,
+            task: bindArticleTrace(() => {
+                wait?.({ outcome: 'started' });
+                return execute();
+            }),
             resolve,
             reject,
             enqueuedAt: Date.now()
