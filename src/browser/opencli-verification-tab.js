@@ -98,9 +98,15 @@ export function createOpenCliVerificationPage(options, send = sendVerificationCo
     // to a different tab, which would give a false clearance result.
     return {
         async newTab(url) { return (await tabs('new', { url })).page; },
+        async listTabs() { return (await tabs('list', {})).data; },
+        async resolveTarget() { return (await send(options, 'exec', { code: 'location.href' })).page; },
+        async navigate(url) { return (await send(options, 'navigate', { url })).page; },
         async selectTab(page) { await tabs('select', { page }); },
         async closeWorkspace() { await send(options, 'close-window', {}); },
-        async inspect(page) { return (await send(options, 'exec', { page, code: NOTICE_PROBE })).data; },
+        async inspect(page) {
+            const result = await send(options, 'exec', { page, code: NOTICE_PROBE });
+            return !result.page || result.page === page ? result.data : null;
+        },
         async evaluate(page, code) { return (await send(options, 'exec', { page, code })).data; }
     };
 }
@@ -139,7 +145,7 @@ export function createOpenCliVerificationWorkspaces(dataDir, {
             const page = createOpenCliVerificationPage({ ...route, session, contextId }, send);
             return { ...page, closeWorkspace: () => close(session, contextId) };
         },
-        async cleanup() {
+        async cleanup(origin) {
             await browserCall('clean up leftover verification workspaces', async () => {
                 const sessions = await readdir(directory).catch(error => {
                     if (error.code === 'ENOENT') return [];
@@ -149,6 +155,11 @@ export function createOpenCliVerificationWorkspaces(dataDir, {
                     browserCall(`close leftover workspace ${session}`, async () => {
                         const contextId = await readFile(path.join(directory, session), 'utf8');
                         if (!contextId) throw new Error('Missing OpenCLI workspace profile');
+                        if (origin) {
+                            const page = createOpenCliVerificationPage({ session, contextId, surface: 'browser' }, send);
+                            const tabs = await page.listTabs();
+                            if (!tabs?.some(tab => verificationTarget(tab.url)?.origin === origin)) return;
+                        }
                         await close(session, contextId);
                     }, logger)));
             }, logger);
@@ -161,11 +172,12 @@ export async function openVerificationTab({ origin, url }, {
 }) {
     const closeWorkspace = page => browserCall('close verification workspace', () => page.closeWorkspace(), logger);
 
-    function makeTab(page, target, release, owned, challengeObserved = false) {
+    function makeTab(page, target, release, owned, challengeObserved = false, confirmClearance) {
         let closed = false;
         let lastState = '';
         return {
             get challengeObserved() { return challengeObserved; },
+            confirmClearance,
             // True only when this probe shows a usable, non-challenge page of
             // the target origin. Anything undetermined (error, timeout, wrong
             // origin, unknown HTTP status) is "not cleared".
@@ -197,7 +209,7 @@ export async function openVerificationTab({ origin, url }, {
             },
             // Puts the tab's window on top of the X desktop (see x11-window.js).
             async raise(x11) {
-                if (closed || !x11) return false;
+                if (closed || !x11 || !await select(page, target, 'show verification tab')) return false;
                 const run = (action, code) => browserCall(action, async () => { await page.evaluate(target, code); return true; }, logger);
                 return x11.raise({
                     setMarker: marker => run('mark verification tab', markerTitleScripts(marker).set),
@@ -227,19 +239,34 @@ export async function openVerificationTab({ origin, url }, {
         if (signal?.aborted) return null;
         const existing = await acquire(signal);
         if (!existing) continue;
-        const { page, target, release } = existing;
-        const snapshot = await browserCall('inspect reusable tab', () => page.inspect(target), logger, signal);
-        const current = verificationTarget(snapshot?.url);
-        if (current?.origin === origin) {
-            const challenged = isChallenge(snapshot);
-            if ((current.url === url || challenged) && await select(page, target, 'show reusable verification tab')) {
-                return makeTab(page, target, release, false, challenged);
+        const { page, target, release, navigate, onClear } = existing;
+        let borrowed = false;
+        try {
+            const snapshot = target && await browserCall('inspect reusable tab', () => page.inspect(target), logger, signal);
+            const current = verificationTarget(snapshot?.url);
+            if (current?.origin === origin) {
+                const challenged = isChallenge(snapshot);
+                if (current.url === url || challenged) {
+                    if (await select(page, target, 'show reusable verification tab')) {
+                        borrowed = true;
+                        return makeTab(page, target, release, false, challenged, () => onClear?.(target));
+                    }
+                    continue;
+                }
             }
+            if (navigate && !signal?.aborted) {
+                const pageId = await browserCall('navigate shared verification tab', () => navigate(url), logger);
+                if (pageId && await select(page, pageId, 'show shared verification tab')) {
+                    borrowed = true;
+                    return makeTab(page, pageId, release, false, false, () => onClear?.(pageId));
+                }
+            }
+        } finally {
+            if (!borrowed) release();
         }
-        release();
     }
 
-    if (signal?.aborted) return null;
+    if (signal?.aborted || !createPage) return null;
     const page = await createPage(signal);
     if (!page) return null;
     // A new-tab command can succeed after the request expires. Give it its

@@ -1,9 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { isActiveArticleSession, isVerificationPage, readWithHumanVerification } from '../src/opencli-reader.js';
 
 const blocked = { title: 'Verifying the device', contentHtml: '<p>The requested content will be available after verification.</p>' };
 const article = { title: 'Report', contentHtml: '<p>A complete report.</p>' };
+
+test('reader worker reports startup errors and exits with status 1', async () => {
+    const worker = fileURLToPath(new URL('../src/opencli-reader.js', import.meta.url));
+    await assert.rejects(promisify(execFile)(process.execPath, [worker, '--reader-pool-worker', 'invalid-origin']), {
+        code: 1,
+        stderr: 'Invalid OpenCLI reader worker origin\n'
+    });
+});
 
 test('only a live session for the exact article may wait for verification', () => {
     const session = { url: 'https://example.com/a', lastSeen: 1000 };

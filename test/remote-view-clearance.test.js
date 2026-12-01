@@ -129,3 +129,26 @@ test('a screensaver or raise failure cannot end the session', async () => {
     assert.equal(session.ending, undefined);
     await f.sessions.closeAll('test');
 });
+
+test('the configured verification lifetime also expires before a viewer attaches', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const envKey = 'RSS_REMOTE_VIEW_VERIFICATION_MAX_MS';
+    const previous = process.env[envKey];
+    process.env[envKey] = '1000';
+    t.after(() => {
+        if (previous === undefined) delete process.env[envKey];
+        else process.env[envKey] = previous;
+    });
+    const f = setup();
+    t.after(() => f.sessions.closeAll('test cleanup'));
+    const id = await f.sessions.prepare(ticket);
+    const session = f.sessions.canAttach({ ...ticket, verificationId: id });
+    assert.ok(session);
+    t.mock.timers.tick(999);
+    assert.equal(f.sessions.status(id, ticket.sessionId).active, true);
+    t.mock.timers.tick(1);
+    assert.ok(session.ending, 'verification should expire before the connect timeout');
+    assert.deepEqual(await session.ending, { verificationCleared: false });
+    assert.equal(f.sessions.status(id, ticket.sessionId).active, false);
+    assert.equal(f.events.filter(event => event === 'close').length, 1);
+});

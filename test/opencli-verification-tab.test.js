@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
+import { withArticleFetchLane } from '../src/articles/fetch-lanes.js';
+import { articleSourceCooldown } from '../src/articles/source-cooldown.js';
 import { createBrowserFetchQueue } from '../src/browser/fetch-queue.js';
 import { createOpenCliVerificationPage, createOpenCliVerificationWorkspaces, openVerificationTab } from '../src/browser/opencli-verification-tab.js';
+import { acquireOpenCliBrowserOriginLease, getOpenCliResourceState, openOpenCliVerificationTab, releaseOpenCliBrowserOriginLease, runOpenCliBrowserFetch, runOpenCliReader } from '../src/opencli-reader.js';
+import { createRemoteVerificationSessions } from '../src/remote-view/verification-sessions.js';
 
 const target = { origin: 'https://voz.vn', url: 'https://voz.vn/t/fixture.1' };
 const usable = { title: 'A thread', url: target.url, size: 300, readyState: 'complete', status: 200, contentHtml: 'Posts' };
@@ -27,10 +34,16 @@ function fakePage(snapshot) {
 test('a challenged origin tab is selected, kept out of the fetch queue, and released without closing', async () => {
     const fake = fakePage(challenged);
     const queue = createBrowserFetchQueue({ canFetchConcurrently: () => true });
-    const tab = await openVerificationTab(target, {
-        acquireExisting: [() => ({ page: fake.page, target: 'reused-target', release: queue.tryReserve() })],
-        createPage: () => assert.fail('reused tab should not allocate another')
-    });
+    const opened = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    const verification = queue.run('verification', async () => {
+        opened.resolve(await openVerificationTab(target, {
+            acquireExisting: [() => ({ page: fake.page, target: 'reused-target', release: released.resolve })],
+            createPage: () => assert.fail('reused tab should not allocate another')
+        }));
+        await released.promise;
+    }, 0, { exclusive: true });
+    const tab = await opened.promise;
     assert.deepEqual(fake.calls, [
         ['exec', 'reused-target', 'reused-target'],
         ['tabs', 'select', 'reused-target']
@@ -44,9 +57,183 @@ test('a challenged origin tab is selected, kept out of the fetch queue, and rele
     assert.equal(await tab.check(), true);
     assert.equal(fetched, false);
     await tab.close();
+    await verification;
     await fetch;
     assert.equal(fetched, true);
     assert.ok(fake.calls.every(([action, op]) => action !== 'tabs' || op === 'select'));
+});
+
+test('Solve it here waits for the busy VOZ tab, clears its cooldown, and retries from that target', async t => {
+    const pageId = 'voz-shared';
+    const calls = [];
+    const directStarted = Promise.withResolvers();
+    const finishDirect = Promise.withResolvers();
+    let snapshot = challenged;
+    let readinessChecks = 0;
+    let navigations = 0;
+    const articleHtml = '<html><body>Verified VOZ thread</body></html>';
+    const storage = new Map();
+    await articleSourceCooldown.initialize({
+        get: key => JSON.parse(storage.get(key) || '{}'),
+        put: (key, value) => storage.set(key, value)
+    });
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+        if (url === target.url) {
+            calls.push({ action: 'direct' });
+            directStarted.resolve();
+            await finishDirect.promise;
+            return new Response('<title>Just a moment...</title>', { status: 403 });
+        }
+        assert.equal(url, 'http://127.0.0.1:19825/command');
+        const command = JSON.parse(init.body);
+        calls.push(command);
+        assert.equal(command.session, 'rss-browser-fetch-voz-vn');
+        assert.equal(command.surface, 'browser');
+        assert.ok(!command.page || command.page === pageId);
+        let data;
+        switch (command.action) {
+            case 'cookies':
+            case 'network-capture-read':
+                data = [];
+                break;
+            case 'tabs':
+                assert.equal(command.op, 'select');
+                break;
+            case 'navigate':
+                assert.equal(command.url, target.origin + '/');
+                navigations++;
+                break;
+            case 'network-capture-start':
+                break;
+            case 'exec':
+                if (command.code.startsWith('location.assign(')) {
+                    assert.ok(command.code.includes(target.origin + '/'));
+                    navigations++;
+                } else if (command.code.includes('href: location.href')) {
+                    data = { href: snapshot.url, readyState: snapshot.readyState };
+                } else if (command.code.includes('createTreeWalker')) {
+                    data = snapshot;
+                    if (snapshot.status === 200) readinessChecks++;
+                } else if (command.code.includes('readyState: document.readyState')) {
+                    data = { ...snapshot, challenge: snapshot.status === 403 };
+                } else if (command.code.includes('fetch(targetUrl,')) {
+                    assert.ok(command.code.includes(target.url));
+                    data = { status: 200, finalUrl: target.url, html: articleHtml };
+                }
+                break;
+            default:
+                assert.fail(`Unexpected browser action ${command.action}`);
+        }
+        return Response.json({ ok: true, page: pageId, data });
+    });
+    const cleaned = [];
+    const workspaces = { cleanup: origin => cleaned.push(origin) };
+    let retry;
+    const sessions = createRemoteVerificationSessions({
+        openTab: (target, requestId, signal) => openOpenCliVerificationTab(target, requestId, signal, workspaces),
+        cooldown: articleSourceCooldown,
+        progress: { clearArticleVerification: () => {
+            assert.equal(readinessChecks, 2);
+            retry = withArticleFetchLane('p0', () => runOpenCliBrowserFetch(target.url));
+        } }
+    });
+    const failed = assert.rejects(withArticleFetchLane('p0', () => runOpenCliBrowserFetch(target.url)),
+        /navigation did not become usable: Just a moment/);
+    await directStarted.promise;
+    const opening = sessions.prepare({ ...target, requestId: 'request', sessionId: 'session' });
+    opening.catch(() => {});
+    await new Promise(resolve => setImmediate(resolve));
+    const waitedForFetch = getOpenCliResourceState().pendingFetches === 2 && !calls.some(call => call.op === 'select');
+    finishDirect.resolve();
+    await failed;
+    assert.equal(waitedForFetch, true);
+    assert.ok((await articleSourceCooldown.inspect(target.url)).remainingMs > 0);
+    const id = await opening;
+    assert.ok(id);
+    assert.deepEqual(calls.filter(call => call.op === 'select').map(call => call.page), [pageId]);
+    const viewer = 'test-viewer';
+    t.after(() => releaseOpenCliBrowserOriginLease(target.url, viewer));
+    assert.equal((await acquireOpenCliBrowserOriginLease(target.url, viewer)).ready, false);
+    snapshot = { ...usable, url: target.origin + '/' };
+    assert.deepEqual(await sessions.close(id, 'session'), { verificationCleared: true });
+    assert.equal(await retry, articleHtml);
+    assert.equal((await acquireOpenCliBrowserOriginLease(target.url, viewer)).ready, true);
+    assert.equal((await articleSourceCooldown.inspect(target.url)).remainingMs, 0);
+    assert.deepEqual(cleaned, [target.origin]);
+    assert.equal(calls.filter(call => call.action === 'direct').length, 1);
+    assert.equal(navigations, 1);
+});
+
+test('verification expiry releases an exact-page read waiting on the same shared tab', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const origin = 'https://publisher.test';
+    const url = origin + '/article';
+    const pageId = 'publisher-shared';
+    const calls = [];
+    let snapshot = { ...usable, url: origin + '/other' };
+    t.mock.method(globalThis, 'fetch', async (request, init) => {
+        assert.equal(request, 'http://127.0.0.1:19825/command');
+        const command = JSON.parse(init.body);
+        assert.equal(command.session, 'rss-browser-fetch-publisher-test');
+        calls.push([command.action, command.op || command.page || command.url || command.code, command.page]);
+        if (command.action === 'exec') return Response.json({ ok: true, page: pageId, data: snapshot });
+        return Response.json({ ok: true, page: pageId });
+    });
+    const ticket = { origin, url, requestId: 'request', sessionId: 'session' };
+    const sessions = createRemoteVerificationSessions({
+        openTab: openOpenCliVerificationTab,
+        maxMs: 1000,
+        progress: { articleFetchProgress: new Map([[ticket.requestId, { requiresHumanVerification: true }]]) }
+    });
+    t.after(() => sessions.closeAll('test cleanup'));
+    const id = await sessions.prepare(ticket);
+    const viewerTicket = { ...ticket, verificationId: id };
+    const session = sessions.canAttach(viewerTicket);
+    assert.ok(session);
+    snapshot = { ...challenged, url };
+    const viewerCloses = [];
+    const bridge = { attach: () => reason => viewerCloses.push(reason) };
+    sessions.attach({}, viewerTicket, bridge, session);
+    const reads = [];
+    const child = Object.assign(new EventEmitter(), {
+        connected: true, stdout: new EventEmitter(), stderr: new EventEmitter(),
+        send(job) {
+            assert.equal(job.type, 'read');
+            reads.push([job.kwargs.url, job.target]);
+            queueMicrotask(() => child.emit('message', {
+                type: 'result', jobId: job.jobId, stdout: 'Article markdown', ok: true, target: pageId
+            }));
+        }
+    });
+    const fork = t.mock.method(childProcess, 'fork', () => child);
+    syncBuiltinESMExports();
+    t.after(() => {
+        child.emit('close', 0);
+        fork.mock.restore();
+        syncBuiltinESMExports();
+    });
+    const article = runOpenCliReader({ url });
+    t.mock.timers.tick(999);
+    sessions.attach({}, viewerTicket, bridge, session);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fork.mock.callCount(), 0);
+    assert.equal(sessions.status(id, ticket.sessionId).active, true);
+    t.mock.timers.tick(1);
+    assert.ok(session.ending, 'verification should expire even after reconnect');
+    assert.deepEqual(await session.ending, { verificationCleared: false });
+    assert.equal(sessions.status(id, ticket.sessionId).active, false);
+    assert.deepEqual(viewerCloses, ['Remote verification time limit']);
+    assert.equal((await article).stdout, 'Article markdown');
+    await runOpenCliReader({ url: origin + '/another-article' });
+    assert.equal(fork.mock.callCount(), 1);
+    assert.deepEqual(reads, [[url, pageId], [origin + '/another-article', pageId]]);
+    assert.deepEqual(calls, [
+        ['exec', 'location.href', undefined],
+        ['exec', pageId, pageId],
+        ['navigate', url, undefined],
+        ['tabs', 'select', pageId],
+        ['exec', pageId, pageId]
+    ]);
 });
 
 test('without a reusable challenge, create and select the exact article and close its workspace', async () => {
@@ -174,6 +361,27 @@ test('startup cleanup closes tracked workspaces on the original profile and reta
         { session: name, contextId: 'original-profile', surface: 'browser' }, 'close-window', {}
     ]));
     assert.deepEqual(await readdir(directory), ['rss-reader-workspace']);
+});
+
+test('clearance cleanup closes only tracked workspaces for the verified origin', async t => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), 'rss-verification-'));
+    t.after(() => rm(dataDir, { force: true, recursive: true }));
+    const closed = [];
+    const workspaces = createOpenCliVerificationWorkspaces(dataDir, {
+        resolveContext: options => options.preferredContextId,
+        send: async ({ contextId }, action, params) => {
+            if (action === 'close-window') closed.push(contextId);
+            if (params.op === 'list') return { data: [{
+                url: contextId === 'old-voz-profile' ? challenged.url : 'https://another.test/article'
+            }] };
+            return {};
+        }
+    });
+    await workspaces.createPage({ preferredContextId: 'old-voz-profile' });
+    await workspaces.createPage({ preferredContextId: 'other-profile' });
+    await workspaces.cleanup(target.origin);
+    assert.deepEqual(closed, ['old-voz-profile']);
+    assert.equal((await readdir(path.join(dataDir, 'remote-verification-workspaces'))).length, 1);
 });
 
 test('the clearance probe bounds DOM text collection and its UTF-8 result', async t => {

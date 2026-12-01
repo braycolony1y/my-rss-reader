@@ -136,6 +136,13 @@ function createOpenCliBrowserPage(Page, session, profile) {
     );
 }
 
+function openCliBrowserSession({ origin, protocol, hostname, port }) {
+    // Keep the existing HTTPS leases where the old hostname slug is unambiguous.
+    return protocol === 'https:' && !port && /^[a-z0-9]+(?:\.[a-z0-9]+)*$/.test(hostname)
+        ? `rss-browser-fetch-${hostname.replaceAll('.', '-')}`
+        : `rss-browser-origin:${origin}`;
+}
+
 async function getOpenCliBrowserFetchState(url) {
     const parsed = new URL(url);
     const origin = parsed.origin;
@@ -158,16 +165,9 @@ async function getOpenCliBrowserFetchState(url) {
         || process.env.OPENCLI_PROFILE
         || undefined;
 
-    const session =
-        'rss-browser-fetch-' +
-        parsed.hostname
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-+|-+$/g, '');
-
     const createPage = () => createOpenCliBrowserPage(
         Page,
-        session,
+        openCliBrowserSession(parsed),
         profile
     );
 
@@ -214,6 +214,7 @@ async function resetOpenCliBrowserFetchPage(state, {
     state.browserReady = false;
     state.browserLeaseOpen = false;
     state.refreshPromise = null;
+    state.verifiedRetryUrl = null;
 
     if (previous) {
         if (closeTab) {
@@ -234,7 +235,8 @@ async function resetOpenCliBrowserFetchPage(state, {
     }
 }
 
-async function waitForOpenCliBrowserUsablePage(page, timeoutMs = 20000) {
+async function waitForOpenCliBrowserUsablePage(state, timeoutMs = 20000) {
+    const { page, origin } = state;
     const deadline = Date.now() + timeoutMs;
     let last = null;
 
@@ -263,6 +265,7 @@ async function waitForOpenCliBrowserUsablePage(page, timeoutMs = 20000) {
                 await openCliBrowserFetchSleep(750);
                 return last;
             }
+            if (last?.challenge && openCliBrowserFetchQueues.get(origin)?.verificationRequested) break;
         } catch {
         }
 
@@ -305,7 +308,7 @@ async function refreshOpenCliBrowserFetchSession(state, url) {
             settleMs: 2000
         });
 
-        await waitForOpenCliBrowserUsablePage(page);
+        await waitForOpenCliBrowserUsablePage(state);
 
         if (captureStarted) {
             try {
@@ -385,7 +388,7 @@ async function openCliBrowserNavigateExactPageOnce(state, url) {
             settleMs: 2000
         });
 
-        const usable = await waitForOpenCliBrowserUsablePage(page);
+        const usable = await waitForOpenCliBrowserUsablePage(state);
 
         const result = await page.evaluate(`(() => {
             const html = document.documentElement?.outerHTML || '';
@@ -881,6 +884,11 @@ async function runOpenCliBrowserFetchNow(url) {
 
     const state = await getOpenCliBrowserFetchState(url);
 
+    if (state.verifiedRetryUrl && sameOpenCliBrowserFetchUrl(state.verifiedRetryUrl, url)) {
+        state.verifiedRetryUrl = null;
+        return runOpenCliBrowserOnly(state, url);
+    }
+
     if (state.directDisabled) {
         logOpenCliDirectDisabledSkip(state);
         return runOpenCliBrowserOnly(state, url);
@@ -901,6 +909,8 @@ async function runOpenCliBrowserFetchNow(url) {
         // Normal Browser Fetch fallback must open the REAL requested page.
         // Reuse one per-origin tab, but navigate it to this exact URL first.
         const browserAttempt = await attemptOpenCliBrowserFetch(state, url);
+        if (isPublisherVerification(browserAttempt.error) &&
+            openCliBrowserFetchQueues.get(state.origin)?.verificationRequested) throw browserAttempt.error;
 
         // The exact-page navigation may have refreshed cookies/session state.
         const freshDirect = await attemptOpenCliDirectFetch(state, url);
@@ -931,9 +941,7 @@ async function runOpenCliBrowserFetchNow(url) {
         });
     }
 
-    await ensureOpenCliSharedBrowserReady(state, url, {
-        forceRefresh: true
-    });
+    await ensureOpenCliSharedBrowserReady(state, url);
 
     console.log(
         `[OPENCLI FETCH] Starting fresh direct retry + shared browser fetch `
@@ -1223,10 +1231,8 @@ function normalizeOpenCliLeaseOrigin(
  * A viewer lease is metadata only. It MUST NOT create, navigate, close,
  * rebind, retain, or otherwise touch a physical OpenCLI/Chromium tab.
  *
- * The shared browser transport is owned exclusively by
- * runOpenCliBrowserFetch(). If/when real VOZ work arrives, that transport
- * creates or reuses the one persistent origin page. Multiple viewers merely
- * share this logical reference count.
+ * Fetching, reading, and verification use the same persistent origin page.
+ * Multiple viewers share that page through this logical reference count.
  *
  * This avoids a subtle Browser Bridge failure mode where concurrent lease
  * preparation can allocate/release placeholder targets and leave visible
@@ -1391,93 +1397,48 @@ export function releaseOpenCliBrowserOriginLease(
 }
 
 
+function runInOpenCliOriginQueue(origin, key, run, priority, options) {
+    const tracker = getOpenCliBrowserFetchTracker(origin);
+    cancelOpenCliBrowserIdleClose(tracker);
+    tracker.pending++;
+    return tracker.queue.run(key, async () => {
+        // An idle release may already be in progress when new work arrives.
+        await tracker.closePromise;
+        return run();
+    }, priority, options).finally(() => {
+        tracker.pending--;
+        scheduleOpenCliBrowserIdleClose(origin, tracker);
+    });
+}
+
 export function runOpenCliBrowserFetch(url) {
     let origin;
-
     try {
-        origin =
-            new URL(url).origin;
+        origin = new URL(url).origin;
+    } catch {
+        return Promise.reject(new Error('Invalid URL for OpenCLI browser fetch'));
     }
-    catch {
-        return Promise.reject(
-            new Error(
-                'Invalid URL for OpenCLI browser fetch'
-            )
-        );
-    }
-
-    const tracker =
-        getOpenCliBrowserFetchTracker(
-            origin
-        );
-
-    // OPENCLI_FETCH_REUSE_PER_ORIGIN_EXACT_URL_V3
-    // Priority queue per origin; duplicate URLs share a request. Jobs reuse the same tab.
-    // For normal sources that tab is navigated to each job's exact URL; VOZ
-    // keeps its origin-context fetch optimization. Other origins run independently.
-    cancelOpenCliBrowserIdleClose(
-        tracker
-    );
-
-    tracker.pending += 1;
-
-    const start = async () => {
-        // If the 60s idle timer fired at the exact moment this request arrived,
-        // wait for that physical release to finish, then reopen/rebind once.
-        if (tracker.closePromise) {
-            await tracker.closePromise;
-        }
-
-        return sourceCooldown.run(url, () => runOpenCliBrowserFetchNow(url), context);
-    };
-
     const context = getCurrentArticleFetchLaneContext();
     const priority = Number(context.lane.slice(1)) || 0;
-    const task = tracker.queue.run(url,
+    const start = () => sourceCooldown.run(url, () => runOpenCliBrowserFetchNow(url), context);
+    return runInOpenCliOriginQueue(origin, url,
         () => withBrowserFetchBudget(() => withArticleFetchLane(context.lane, start, context), priority), priority);
-
-    return task.finally(() => {
-        tracker.pending =
-            Math.max(
-                0,
-                tracker.pending - 1
-            );
-
-        if (tracker.pending !== 0) {
-            return;
-        }
-
-        scheduleOpenCliBrowserIdleClose(
-            origin,
-            tracker
-        );
-    });
 }
 
 
 // ---------------------------------------------------------------------------
 // Normal OpenCLI real-page reader pool
 //
-// This is deliberately separate from `opencli-fetch` above.
-//
-//   normal OpenCLI:
-//     same source -> one real browser tab -> exact URL A -> exact URL B -> ...
-//     source queue is serialized; tab closes after 60 seconds with no work.
-//
-//   opencli-fetch:
-//     keeps its own transport/fallback policy (including VOZ origin-context).
-//
-// A long-lived child worker owns each source tab so stdout produced by
+// A long-lived child worker captures stdout produced by
 // `opencli web read --stdout` can be captured without monkey-patching stdout in
-// the RSS server process. Different sources can still run independently.
+// the RSS server process. Its exact navigations use the fetcher's origin tab
+// and run exclusively in the same queue as fetching and verification.
 // ---------------------------------------------------------------------------
 
 const OPENCLI_READER_IDLE_MS = 60_000;
 const OPENCLI_READER_JOB_TIMEOUT_MS = 60_000;
 const openCliReaderPools = new Map();
-// Each source pool is a Node child plus one browser tab. Idle pools of other
-// sources are released early when a new source needs one, instead of keeping
-// one child per recently used origin for the full idle window.
+// Retire idle workers early when another source needs one.
 const OPENCLI_READER_MAX_POOLS = Math.max(1, Number(process.env.RSS_OPENCLI_READER_POOLS) || 3);
 function closeIdleOpenCliReaderPools(keep) {
     for (const pool of [...openCliReaderPools.values()]) {
@@ -1486,7 +1447,7 @@ function closeIdleOpenCliReaderPools(keep) {
         clearOpenCliReaderPoolIdleTimer(pool);
         pool.closing = true;
         openCliReaderPools.delete(pool.origin);
-        console.log(`[OPENCLI READER] ${pool.origin} idle; closing its tab for another source`);
+        console.log(`[OPENCLI READER] ${pool.origin} idle; stopping its worker for another source`);
         if (pool.child.connected) pool.child.send({ type: 'shutdown' });
         else pool.child.kill('SIGTERM');
         pool.forceKillTimer = setTimeout(() => { if (!pool.exited) pool.child.kill('SIGTERM'); }, 5000);
@@ -1541,7 +1502,7 @@ function scheduleOpenCliReaderPoolIdleClose(pool) {
         }
 
         console.log(
-            `[OPENCLI READER] ${pool.origin} idle for 60s; closing its reusable exact-page tab`
+            `[OPENCLI READER] ${pool.origin} idle for 60s; stopping its exact-page worker`
         );
 
         if (pool.child.connected) {
@@ -1653,6 +1614,7 @@ function createOpenCliReaderPool(origin) {
         if (message?.type === 'result' && job) {
             clearOpenCliReaderJobTimer(job);
             pool.jobs.delete(jobId);
+            job.updateTarget(message.target, message.ok);
 
             if (!message.ok && isPublisherVerification({ message: message.error, code: message.code })) {
                 publisherVerificationRecords.record(job.url, 'opencli-reader');
@@ -1715,12 +1677,20 @@ async function acquireReaderVerificationTab(origin, requestId, signal) {
     const pool = openCliReaderPools.get(origin);
     if (signal?.aborted || !pool?.child.connected || pool.closing || pool.verificationLease) return null;
     const job = [...pool.jobs.values()].find(entry => entry.waitingForVerification && entry.requestId === requestId);
+    if (!job) return null;
+    const tracker = getOpenCliBrowserFetchTracker(origin);
+    tracker.verificationReserved = true;
     const leaseId = randomUUID();
     pool.verificationLease = leaseId;
+    const done = Promise.withResolvers();
+    pool.verificationDone = done.promise;
     clearOpenCliReaderPoolIdleTimer(pool);
     const release = () => {
         if (pool.verificationLease !== leaseId) return;
         pool.verificationLease = null;
+        pool.verificationDone = null;
+        tracker.verificationReserved = false;
+        done.resolve();
         if (pool.child.connected) pool.child.send({ type: 'release-verification-tab', leaseId }, () => {});
         scheduleOpenCliReaderPoolIdleClose(pool);
     };
@@ -1738,7 +1708,7 @@ async function acquireReaderVerificationTab(origin, requestId, signal) {
         const timer = setTimeout(() => finish(null), 5000);
         signal?.addEventListener('abort', abort, { once: true });
         pool.child.on('message', receive);
-        pool.child.send({ type: 'reserve-verification-tab', leaseId, jobId: job?.jobId }, error => {
+        pool.child.send({ type: 'reserve-verification-tab', leaseId, jobId: job.jobId }, error => {
             if (error) finish(null);
         });
     });
@@ -1749,44 +1719,72 @@ async function acquireReaderVerificationTab(origin, requestId, signal) {
     return { target: reply.target, page: createOpenCliVerificationPage(reply.options), release };
 }
 
-function acquireSharedVerificationTab(origin) {
-    const state = openCliBrowserFetchStates.get(origin);
-    const target = state?.page.getActivePage();
-    if (!target) return null;
-    const tracker = getOpenCliBrowserFetchTracker(origin);
-    const unlock = tracker.closePromise ? null : tracker.queue.tryReserve();
-    if (!unlock) return null;
-    cancelOpenCliBrowserIdleClose(tracker);
-    tracker.pending++;
-    tracker.verificationReserved = true;
-    return {
-        target,
-        page: createOpenCliVerificationPage(state.page._sessionOpts()),
-        release() {
-            tracker.verificationReserved = false;
-            tracker.pending--;
-            unlock();
-            scheduleOpenCliBrowserIdleClose(origin, tracker);
-        }
+export async function openOpenCliVerificationTab(target, requestId, signal, workspaces) {
+    const { origin, url } = target;
+    const onClear = pageId => {
+        const state = openCliBrowserFetchStates.get(origin);
+        state.page.setActivePage(pageId);
+        state.browserLeaseOpen = true;
+        state.browserReady = true;
+        state.refreshedAt = Date.now();
+        state.verifiedRetryUrl = url;
+        void workspaces?.cleanup(origin);
     };
+
+    // A foreground exact-page reader can already be waiting for the user on
+    // this same tab. It holds the origin queue until the viewer releases it.
+    const reader = await acquireReaderVerificationTab(origin, requestId, signal);
+    if (reader) {
+        const tab = await openVerificationTab(target, {
+            acquireExisting: [() => ({ ...reader, onClear })], signal
+        });
+        if (tab) return tab;
+    }
+    if (signal?.aborted) return null;
+
+    const tracker = getOpenCliBrowserFetchTracker(origin);
+    const prepared = Promise.withResolvers();
+    const reservation = Symbol();
+    tracker.verificationRequested = reservation;
+    void runInOpenCliOriginQueue(origin, reservation, async () => {
+        if (signal?.aborted) return;
+        const released = Promise.withResolvers();
+        tracker.verificationReserved = true;
+        try {
+            const state = await getOpenCliBrowserFetchState(url);
+            const page = createOpenCliVerificationPage(state.page._sessionOpts());
+            const pageId = await page.resolveTarget();
+            if (signal?.aborted) return;
+            state.page.setActivePage(pageId);
+            state.browserLeaseOpen = Boolean(pageId);
+            state.browserReady = false;
+            const tab = await openVerificationTab(target, {
+                acquireExisting: [() => ({
+                    target: pageId, page, onClear, release: released.resolve,
+                    async navigate(url) {
+                        // The bridge resolves this command through the same owned
+                        // lease and opens its tab only if that lease has none.
+                        const id = await page.navigate(url);
+                        state.page.setActivePage(id);
+                        state.browserLeaseOpen = Boolean(id);
+                        return id;
+                    }
+                })],
+                signal
+            });
+            prepared.resolve(tab);
+            if (tab) await released.promise;
+        } finally {
+            tracker.verificationReserved = false;
+        }
+    }, -1, { exclusive: true }).then(() => prepared.resolve(null), prepared.reject)
+        .finally(() => {
+            if (tracker.verificationRequested === reservation) tracker.verificationRequested = false;
+        });
+    return prepared.promise;
 }
 
-export function openOpenCliVerificationTab(target, requestId, signal, workspaces) {
-    const { origin } = target;
-    return openVerificationTab(target, {
-        acquireExisting: [
-            () => acquireReaderVerificationTab(origin, requestId, signal),
-            () => acquireSharedVerificationTab(origin)
-        ],
-        createPage: () => workspaces.createPage({
-            idleTimeout: 60, windowMode: 'background', surface: 'browser',
-            preferredContextId: process.env.OPENCLI_BROWSER_PROFILE || process.env.OPENCLI_PROFILE || undefined
-        }, signal),
-        signal
-    });
-}
-
-export function runOpenCliReader(kwargs, canWait = () => false, { onVerificationEnd, requestId } = {}) {
+export function runOpenCliReader(kwargs, canWait = () => false, options = {}) {
     let origin;
 
     try {
@@ -1795,6 +1793,17 @@ export function runOpenCliReader(kwargs, canWait = () => false, { onVerification
         return Promise.reject(error);
     }
 
+    const context = getCurrentArticleFetchLaneContext();
+    const priority = Number(context.lane.slice(1)) || 0;
+    return runInOpenCliOriginQueue(origin, Symbol(),
+        () => runOpenCliReaderNow(origin, kwargs, canWait, options), priority, { exclusive: true });
+}
+
+async function runOpenCliReaderNow(origin, kwargs, canWait, { onVerificationEnd, requestId }) {
+    const state = await getOpenCliBrowserFetchState(origin);
+    const target = state.page.getActivePage();
+    const wasReady = state.browserReady;
+    state.browserReady = false;
     let pool = openCliReaderPools.get(origin);
     if (!pool || pool.closing || pool.exited) {
         closeIdleOpenCliReaderPools(OPENCLI_READER_MAX_POOLS - 1);
@@ -1805,35 +1814,38 @@ export function runOpenCliReader(kwargs, canWait = () => false, { onVerification
 
     const jobId = `${process.pid}-${Date.now()}-${++openCliReaderJobSequence}`;
 
-    return new Promise((resolve, reject) => {
-        const job = {
-            jobId,
-            resolve,
-            reject,
-            canWait,
-            onVerificationEnd,
-            requestId,
-            url: kwargs.url,
-            timer: null
-        };
+    try {
+        return await new Promise((resolve, reject) => {
+            const job = {
+                jobId,
+                resolve,
+                reject,
+                canWait,
+                onVerificationEnd,
+                requestId,
+                url: kwargs.url,
+                updateTarget(nextTarget, ok) {
+                    if (!nextTarget) return;
+                    state.page.setActivePage(nextTarget);
+                    state.browserLeaseOpen = true;
+                    state.browserReady = ok && (state.browserReady || (wasReady && target === nextTarget));
+                },
+                timer: null
+            };
 
-        pool.jobs.set(jobId, job);
+            pool.jobs.set(jobId, job);
 
-        if (!pool.child.connected) {
-            pool.jobs.delete(jobId);
-            reject(new Error('OpenCLI reader worker is not connected.'));
-            return;
-        }
+            if (!pool.child.connected) {
+                pool.jobs.delete(jobId);
+                reject(new Error('OpenCLI reader worker is not connected.'));
+                return;
+            }
 
-        // Jobs for this source are serialized inside the worker. That keeps
-        // exactly one source tab and makes every job navigate that SAME tab to
-        // its own exact requested URL.
-        pool.child.send({
-            type: 'read',
-            jobId,
-            kwargs
+            pool.child.send({ type: 'read', jobId, kwargs, target });
         });
-    });
+    } finally {
+        await pool.verificationDone;
+    }
 }
 
 
@@ -1869,22 +1881,15 @@ if (process.argv[2] === '--reader-pool-worker') {
         reply({ type: 'verification', jobId });
     });
 
-    const closeReaderTabAndExit = async (code = 0) => {
-        if (activePage && !verificationLease) {
-            try {
-                // Close the exact owned tab, NOT closeWindow()/lease release.
-                // The latter is the path that produced orphan about:blank tabs.
-                await activePage.closeTab();
-            } catch {
-            }
-        }
-
+    const exitReaderWorker = (code = 0) => {
+        // The fetch queue owns the physical tab, including idle cleanup.
         if (process.connected) process.disconnect();
         process.exit(code);
     };
 
     const runJob = async (job, command, setDaemonCommandTimeoutSeconds) => {
         const { jobId, kwargs } = job;
+        activePage.setActivePage(job.target);
         reply({ type: 'started', jobId });
 
         let stdout = '';
@@ -1935,6 +1940,7 @@ if (process.argv[2] === '--reader-pool-worker') {
                 type: 'result',
                 jobId,
                 ok: true,
+                target: activePage.getActivePage(),
                 stdout,
                 stderr
             });
@@ -1943,6 +1949,7 @@ if (process.argv[2] === '--reader-pool-worker') {
                 type: 'result',
                 jobId,
                 ok: false,
+                target: activePage.getActivePage(),
                 stdout,
                 stderr,
                 error: error?.message || String(error),
@@ -1963,38 +1970,16 @@ if (process.argv[2] === '--reader-pool-worker') {
         }
 
         const [
-            { Page },
+            { page },
             { setDaemonCommandTimeoutSeconds },
             { __test__: { command } }
         ] = await Promise.all([
-            import('./browser/opencli-page.js'),
+            getOpenCliBrowserFetchState(parsedOrigin.href),
             import('../node_modules/@jackwener/opencli/dist/src/browser/daemon-client.js'),
             import('../node_modules/@jackwener/opencli/clis/web/read.js')
         ]);
 
-        const profile =
-            process.env.OPENCLI_BROWSER_PROFILE
-            || process.env.OPENCLI_PROFILE
-            || undefined;
-
-        const sourceKey =
-            `${parsedOrigin.protocol}-${parsedOrigin.host}`
-                .toLowerCase()
-                .replace(/[^a-z0-9]+/g, '-')
-                .replace(/^-+|-+$/g, '');
-
-        // The worker lifetime is the lease. The same Page remembers targetId,
-        // so goto(exactUrl) navigates the existing tab instead of allocating a
-        // new one for each article. Parent closes this worker after 60s idle.
-        activePage = new Page(
-            `rss-opencli-reader-${sourceKey}-${process.pid}`,
-            3600,
-            undefined,
-            'background',
-            'adapter',
-            'persistent',
-            profile
-        );
+        activePage = page;
 
         const pump = async () => {
             if (processing) return;
@@ -2008,7 +1993,7 @@ if (process.argv[2] === '--reader-pool-worker') {
             } finally {
                 processing = false;
                 if (shuttingDown && queue.length === 0) {
-                    await closeReaderTabAndExit(0);
+                    exitReaderWorker();
                 }
             }
         };
@@ -2050,7 +2035,8 @@ if (process.argv[2] === '--reader-pool-worker') {
 
                 queue.push({
                     jobId: String(message.jobId || ''),
-                    kwargs: message.kwargs || {}
+                    kwargs: message.kwargs || {},
+                    target: message.target
                 });
                 void pump();
                 return;
@@ -2059,14 +2045,14 @@ if (process.argv[2] === '--reader-pool-worker') {
             if (message?.type === 'shutdown') {
                 shuttingDown = true;
                 if (!processing && queue.length === 0) {
-                    void closeReaderTabAndExit(0);
+                    exitReaderWorker();
                 }
             }
         });
 
         process.on('SIGTERM', () => {
             shuttingDown = true;
-            void closeReaderTabAndExit(1);
+            exitReaderWorker(1);
         });
 
         reply({ type: 'ready', origin });
@@ -2076,6 +2062,6 @@ if (process.argv[2] === '--reader-pool-worker') {
         await main();
     } catch (error) {
         process.stderr.write((error?.message || String(error)) + '\n');
-        await closeReaderTabAndExit(1);
+        exitReaderWorker(1);
     }
 }

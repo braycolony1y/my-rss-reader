@@ -58,6 +58,7 @@ desktop.
 | `RSS_REMOTE_VIEW_TICKET_MS` | `30000`. Lifetime of a single-use ticket. |
 | `RSS_REMOTE_VIEW_IDLE_MS` | `300000` (5 minutes). Disconnect after this long without keyboard, pointer movement or button changes, or clipboard activity. |
 | `RSS_REMOTE_VIEW_MAX_MS` | `600000`. Maximum lifetime of a remote view. |
+| `RSS_REMOTE_VIEW_VERIFICATION_MAX_MS` | `600000` (10 minutes). Maximum verification session lifetime from tab preparation, including viewer reconnects. |
 | `RSS_REMOTE_VIEW_X11VNC` | `x11vnc` on PATH. The process uses `DISPLAY` (default `:0`) and `XAUTHORITY` (default `~/.Xauthority` when present). |
 
 While a remote view is open, the reader raises the verification tab's Chromium

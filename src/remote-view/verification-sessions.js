@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { cooldownIncident } from '../articles/cooldown-recovery.js';
 import { publisherVerificationRecords, verificationTarget } from '../articles/publisher-verification.js';
+import { remoteViewDuration } from './tickets.js';
 
 const MULTIPART_SUFFIXES = new Set([
     'ac.uk', 'co.uk', 'gov.uk', 'ltd.uk', 'me.uk', 'net.uk', 'org.uk', 'plc.uk', 'sch.uk',
@@ -20,6 +21,7 @@ function registrableDomain(host) {
 export function createRemoteVerificationSessions({
     openTab, progress, cooldown, records = publisherVerificationRecords,
     pollMs = 3000, graceMs = 2000, connectMs = 30_000, prepareMs = 20_000, logger = console,
+    maxMs = remoteViewDuration(process.env.RSS_REMOTE_VIEW_VERIFICATION_MAX_MS, 600_000),
     // Clearance needs this many consecutive good probes, and evidence that the
     // tab really was challenged (or that the session stayed open this long).
     clearProbes = 2, minOpenMs = 20_000, now = Date.now,
@@ -62,6 +64,7 @@ export function createRemoteVerificationSessions({
                 if (!reset && (await cooldown.inspect(session.url)).remainingMs > 0) return;
             } else if (state.remainingMs > 0) return;
             if (records.get(session.origin) !== record) return;
+            session.tab.confirmClearance?.();
             records.clear(session.origin, record);
             session.verificationCleared = true;
             progress.clearArticleVerification(session.requestId);
@@ -73,6 +76,7 @@ export function createRemoteVerificationSessions({
     function end(session, { finalCheck = true, reason = 'Remote verification closed' } = {}) {
         if (session.ending) return session.ending;
         clearTimeout(session.timer);
+        clearTimeout(session.lifetimeTimer);
         screensaver?.stop();
         session.ending = Promise.resolve().then(async () => {
             session.closeConnection?.(reason);
@@ -157,6 +161,8 @@ export function createRemoteVerificationSessions({
                 try {
                     if (!await session.prepared || session.ending) return null;
                     session.timer = later(() => end(session, { finalCheck: false }), connectMs);
+                    // Reconnecting resets the viewer connection but keeps the same tab reservation.
+                    session.lifetimeTimer = later(() => end(session, { reason: 'Remote verification time limit' }), maxMs);
                     return session.id;
                 } finally {
                     if (!session.tab && current === session && !session.ending) current = null;
