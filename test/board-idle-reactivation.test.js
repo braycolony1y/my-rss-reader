@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createBoardCache } from '../src/board/cache-service.js';
 import { canonicalIdentity } from '../src/board/thread-model.js';
+import { addMemoryBoardLedger } from './helpers/memory-board-ledger.js';
 
 const url = 'https://voz.vn/t/reactivation.123/';
 const id = canonicalIdentity(url);
@@ -19,6 +20,7 @@ async function fixture(t) {
     const state = { calls: [], fresh: false, fail: false, incomplete: false, beforeFetch: null };
     const db = { get: async key => structuredClone(values[key]), put: async (key, data) => { values[key] = JSON.parse(data); },
         putMany: async pairs => { for (const [key, data] of Object.entries(pairs)) values[key] = JSON.parse(data); } };
+    addMemoryBoardLedger(db, values);
     const service = createBoardCache({ env: { RSS_DATA: db }, directory, now: () => time,
         writeJson: (file, data) => fs.writeFile(file, JSON.stringify(data)),
         fetchPage: async link => {

@@ -1,24 +1,13 @@
-export function createMembershipReconciler({ locked, get, db, now, identity, isCache, canonicalUrl, retentionMs, protectedIds, updateRetention }) {
+import { withoutPending } from './identity-ledger.js';
+
+export function createMembershipReconciler({ locked, get, db, ledger, now, identity, isCache, canonicalUrl, protectedIds, updateRetention }) {
     async function reconcileMembership() {
         return locked(async () => {
             const prefs = await get('userPreferences', {});
             const board = new Set((await get('boardStates', [])).map(identity));
             const members = await get('cacheMembers', {});
-            const sharedLedger = await db.get(
-                'cacheIdentityLedger',
-                { type: 'json', shared: true }
-            ) || { initialized_at: now(), articles: {}, dismissals: {} };
-
-            let ledger = sharedLedger;
-            let ledgerChanged = false;
-
-            const mutableLedger = () => {
-                if (!ledgerChanged) {
-                    ledger = structuredClone(sharedLedger);
-                    ledgerChanged = true;
-                }
-                return ledger;
-            };
+            const dismissals = Object.create(null);
+            const time = now();
 
             // A stale preference snapshot is not an explicit Cache dismissal.
             // Restore missing mappings for members that are still pinned; explicit
@@ -55,34 +44,33 @@ export function createMembershipReconciler({ locked, get, db, now, identity, isC
             for (const [id, member] of Object.entries(members)) {
                 if (member.in_cache !== false && !present.has(id)) {
                     member.in_cache = false;
-                    member.left_cache_at ||= new Date(now()).toISOString();
+                    member.left_cache_at ||= new Date(time).toISOString();
                     member.active_caching = false;
                     if (member.auto_added) {
-                        mutableLedger().dismissals[id] = {
-                            last_seen_at: now(),
-                            expires_at: now() + retentionMs
-                        };
+                        dismissals[id] = ledger.dismissal(time);
                     }
                 }
             }
             const protectedArchives = await protectedIds();
             for (const [id, member] of Object.entries(members)) updateRetention(member, protectedArchives.has(id));
-            for (const [id, dismissal] of Object.entries(ledger.dismissals || {})) {
-                if (dismissal.expires_at <= now()) {
-                    delete mutableLedger().dismissals[id];
+            const dismissed = Object.keys(dismissals);
+            const affected = [...present, ...dismissed];
+            const known = affected.length ? await ledger.read(affected, ['articles']) : null;
+            const articles = Object.create(null);
+            for (const [id, entry] of Object.entries(known?.articles || {})) {
+                if (entry?.pending) articles[id] = withoutPending(entry);
+            }
+            const expired = await ledger.expired(time);
+            await ledger.write({
+                articles,
+                dismissals,
+                removeDismissals: expired.filter(id => !Object.hasOwn(dismissals, id)),
+                initializedAt: !known && dismissed.length ? time : undefined,
+                writes: {
+                    cacheMembers: JSON.stringify(members),
+                    userPreferences: JSON.stringify(prefs)
                 }
-            }
-
-            const writes = {
-                cacheMembers: JSON.stringify(members),
-                userPreferences: JSON.stringify(prefs)
-            };
-
-            if (ledgerChanged) {
-                writes.cacheIdentityLedger = JSON.stringify(ledger);
-            }
-
-            await db.putMany(writes);
+            });
             return members;
         });
     }

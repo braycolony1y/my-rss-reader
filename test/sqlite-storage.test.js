@@ -7,6 +7,7 @@ import { createSqliteDatabaseStore } from '../src/database/sqlite/store.js';
 import { fileHash } from '../src/database/sqlite/files.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { exportLegacyDatabase } from '../src/database/sqlite/export.js';
 import { openSqlite } from '../src/database/sqlite/connection.js';
@@ -59,6 +60,59 @@ test('atomic updates serialize across connections and roll back all keys on erro
     assert.equal(await left.get('counter',{type:'json'}),24);
 });
 
+test('child-row patches preserve unselected entries, parent revisions and atomic related writes', async t => {
+    const key = 'cacheIdentityLedger';
+    const ids = Array.from({ length: 1002 }, (_, i) => `id-${i}`);
+    const articles = Object.fromEntries(ids.map(id => [id, { auto_added: false }]));
+    const pending = { link: 'https://example.test/pending' };
+    articles[ids[0]].pending = pending;
+    const dismissals = { expired: { expires_at: 2 }, active: { expires_at: 5 } };
+    const { root, open } = await fixture(t, { feeds: '[]', articles: '[]',
+        [key]: JSON.stringify({ initialized_at: 1, articles, dismissals }) });
+    const first = open();
+    await first.get('feeds');
+    await first.close();
+    const sqlite = new DatabaseSync(path.join(root, 'database_state/reader.sqlite'));
+    sqlite.exec('DROP INDEX cache_ledger_pending; DROP INDEX cache_ledger_dismissal_expiry;');
+    sqlite.close();
+
+    const db = open();
+    const selection = { fields: ['initialized_at'], children: ['articles', 'dismissals'] };
+    assert.deepEqual(await db.getChildEntries(key, [...ids, 'expired', 'missing'], selection),
+        { fields: { initialized_at: 1 }, children: { articles, dismissals: { expired: dismissals.expired } } });
+    assert.deepEqual(await db.getCacheLedgerPending(), [pending]);
+    assert.deepEqual(await db.getExpiredCacheDismissals(2), ['expired']);
+    const before = await db.get(key, { fingerprint: true });
+    await db.patchChildEntries(key, {
+        articles: { upsert: { [ids[0]]: { auto_added: true }, new: { auto_added: false, pending } }, remove: ids.slice(1, -1) },
+        dismissals: { upsert: { created: { expires_at: 20 } }, remove: ['expired'] }
+    }, { writes: { boardStates: '["added"]' } });
+    assert.notEqual((await db.get(key, { fingerprint: true })).digest, before.digest);
+    await assert.rejects(before.readAsync(), { code: 'SQLITE_SNAPSHOT_CHANGED' });
+    const kept = { [ids[0]]: { auto_added: true }, [ids.at(-1)]: { auto_added: false }, new: { auto_added: false, pending } };
+    assert.deepEqual(await db.getChildEntries(key, [...ids, 'expired', 'active', 'created', 'new'], selection), {
+        fields: { initialized_at: 1 }, children: { articles: kept, dismissals: { active: dismissals.active, created: { expires_at: 20 } } }
+    });
+
+    await assert.rejects(db.patchChildEntries(key, { articles: { remove: ['new'] } },
+        { fields: { initialized_at: 2 }, writes: { boardStates: '["uncommitted"]', feeds: 'invalid' } }), /valid array/);
+    assert.deepEqual(await db.getCacheLedgerPending(), [pending]);
+    assert.deepEqual(await db.get('boardStates', { type: 'json' }), ['added']);
+    assert.deepEqual(await db.getChildEntries(key, [], { fields: ['initialized_at'] }), { fields: { initialized_at: 1 }, children: {} });
+    const beforeNoop = await db.get(key, { fingerprint: true });
+    await db.patchChildEntries(key, { articles: { upsert: { new: kept.new }, remove: ['missing'] } }, { fields: { initialized_at: 1 } });
+    assert.equal((await db.get(key, { fingerprint: true })).digest, beforeNoop.digest);
+    await db.patchChildEntries(key, {}, { fields: { initialized_at: 3 } });
+    assert.deepEqual(await db.getChildEntries(key, ['new'], selection), {
+        fields: { initialized_at: 3 }, children: { articles: { new: kept.new }, dismissals: {} }
+    });
+    const check = new DatabaseSync(path.join(root, 'database_state/reader.sqlite'), { readOnly: true });
+    try {
+        const result = check.prepare('SELECT item_count FROM collections WHERE name=?').get('$cacheIdentityLedger.articles');
+        assert.equal(result.item_count, 3);
+    } finally { check.close(); }
+});
+
 test('SQLite records a contended read in the waiting article trace and limits warnings', async t => {
     const { root, open } = await fixture(t);
     let clock = 0;
@@ -84,17 +138,16 @@ test('SQLite records a contended read in the waiting article trace and limits wa
     assert.equal(await read, null);
     reader.finish({ outcome: 'ok' });
     holder.finish({ outcome: 'ok' });
-    assert.deepEqual(warn.mock.calls.map(call => call.arguments), [
-        ['[DB QUEUE SLOW] action=updateMany waitMs=0 runMs=20600 depth=0 holder=- holderElapsedMs=-']
-    ]);
+    assert.equal(warn.mock.calls.length, 1);
+    assert.match(warn.mock.calls[0].arguments[0],
+        /^\[DB QUEUE SLOW\] action=updateMany waitMs=0 runMs=20600 depth=0 holder=- holderElapsedMs=- workerMs=\d+ mainMs=\d+ postMs=0 phases=begin=\d+,read=\d+,commit=\d+,commitSql=\d+,stats=\d+ keys=feeds:\d+ms\/0r\/0c\/0d\/0s\/2b$/);
 
     clock += 10_000;
     const outsideTrace = db.cacheInfo(cachePath);
     clock += 1000;
     assert.equal(await outsideTrace, null);
-    assert.deepEqual(warn.mock.calls[1].arguments, [
-        '[DB QUEUE SLOW] action=cacheInfo waitMs=1000 runMs=0 depth=0 holder=- holderElapsedMs=-'
-    ]);
+    assert.match(warn.mock.calls[1].arguments[0],
+        /^\[DB QUEUE SLOW\] action=cacheInfo waitMs=1000 runMs=0 depth=0 holder=- holderElapsedMs=- workerMs=\d+ mainMs=0 postMs=0 phases=cacheInfo=\d+ keys=-$/);
 
     await writer.flush();
     const jsonl = await fs.readFile(filename, 'utf8');
@@ -103,11 +156,153 @@ test('SQLite records a contended read in the waiting article trace and limits wa
     assert.equal(readerRecord.id, reader.id);
     assert.deepEqual(readerRecord.events.filter(event => event.name === 'db.queue'), [{
         name: 'db.queue', atMs: 20_600, action: 'cacheInfo', waitMs: 10_400, runMs: 0,
-        depthAtEnqueue: 1, holderAction: 'updateMany', holderElapsedMs: 10_200
+        depthAtEnqueue: 1, holderAction: 'updateMany', holderElapsedMs: 10_200, holderKey: 'feeds'
     }]);
     assert.equal(readerRecord.events.find(event => event.name === 'snapshot.check').durationMs, 10_400);
     assert.equal(holderRecord.id, holder.id);
     assert.equal(holderRecord.events.some(event => event.name === 'db.queue'), false);
+});
+
+test('SQLite slow execution warnings report the three longest collections even within the wait warning interval', async t => {
+    const { open } = await fixture(t);
+    const db = open();
+    await db.get('feeds');
+    let clock = 0;
+    t.mock.method(performance, 'now', () => clock);
+    const postMessage = Worker.prototype.postMessage;
+    t.mock.method(Worker.prototype, 'postMessage', function (...args) {
+        clock += 2;
+        return postMessage.apply(this, args);
+    });
+    const warn = t.mock.method(console, 'warn', () => {});
+    const changes = { first: ['one'], second: ['two'], third: ['three'], fourth: ['four'] };
+
+    for (let i = 0; i < 2; i++) {
+        await db.updateMany(Object.keys(changes), () => {
+            clock += 2000;
+            return changes;
+        });
+    }
+
+    assert.equal(warn.mock.calls.length, 2);
+    for (const [i, call] of warn.mock.calls.entries()) {
+        const line = call.arguments[0];
+        const [, workerMs, mainMs, keys] = line.match(
+            /runMs=2006 .* workerMs=(\d+) mainMs=(\d+) postMs=6 phases=begin=\d+,read=\d+,commit=\d+,commitSql=\d+,stats=\d+ keys=(\S+)$/);
+        assert.ok(Math.abs(Number(workerMs) + Number(mainMs) - 2006) <= 1);
+        const entries = keys.split(';');
+        assert.equal(entries.length, 3);
+        assert.equal(new Set(entries.map(entry => entry.split(':')[0])).size, 3);
+        const times = entries.map(entry => {
+            const [, key, ms, rows, changed, bytes] = entry.match(/^(\w+):(\d+)ms\/(\d+)r\/(\d+)c\/0d\/0s\/(\d+)b$/);
+            assert.ok(Object.hasOwn(changes, key));
+            const rowBytes = JSON.stringify(changes[key][0]).length;
+            assert.equal(Number(bytes), i === 0 ? rowBytes : rowBytes + JSON.stringify(changes[key]).length);
+            assert.equal(Number(rows), i === 0 ? 1 : 2);
+            assert.equal(Number(changed), i === 0 ? 1 : 0);
+            return Number(ms);
+        });
+        assert.deepEqual(times, times.toSorted((a, b) => b - a));
+    }
+});
+
+test('SQLite worker reports transaction phases and collection work alongside normal results and errors', async t => {
+    const unchanged = { link: 'https://example.test/stay' };
+    const old = {
+        link: 'https://example.test/update', feedUrl: 'https://example.test/feed',
+        relatedArticles: [{ link: 'https://example.test/member' }], topStory: { feed: 'top' }
+    };
+    const removed = { link: 'https://example.test/remove' };
+    const initial = JSON.stringify([unchanged, old, removed]);
+    const next = [{ ...old, title: 'updated' }, unchanged,
+        { link: 'https://example.test/new', feedUrl: 'https://example.test/new-feed' }];
+    const { root } = await fixture(t, { feeds: '[]', articles: initial });
+    const worker = new Worker(new URL('../src/database/sqlite/worker.js', import.meta.url), {
+        workerData: { root, filename: path.join(root, 'database_state', 'reader.sqlite') }
+    });
+    t.after(() => worker.terminate());
+    assert.deepEqual((await once(worker, 'message'))[0], { ready: true });
+    let id = 0;
+    async function request(action, args) {
+        const response = once(worker, 'message');
+        worker.postMessage({ id: ++id, action, args });
+        const [message] = await response;
+        assert.equal(message.id, id);
+        return message;
+    }
+    function assertPhases(timing, names) {
+        assert.deepEqual(Object.keys(timing.phases), names);
+        const durations = Object.values(timing.phases);
+        assert.ok(durations.every(ms => Number.isFinite(ms) && ms >= 0));
+        assert.ok(durations.reduce((a, b) => a + b, 0) <= timing.workerMs);
+    }
+    function assertKey({ ms, ...counts }, expected, phaseMs) {
+        assert.ok(ms >= 0 && ms <= phaseMs);
+        assert.deepEqual(counts, expected);
+    }
+
+    const begin = await request('begin', { keys: ['articles'] });
+    assert.equal(begin.result.values.articles.value, initial);
+    assertPhases(begin.timing, ['begin', 'read']);
+    assert.equal(begin.timing.keys.length, 1);
+    assertKey(begin.timing.keys[0],
+        { key: 'articles', rows: 3, changed: 0, deleted: 0, sideWrites: 0, bytes: initial.length }, begin.timing.phases.read);
+
+    const commit = await request('commit', { token: begin.result.token, changes: {
+        articles: JSON.stringify(next), topStoriesPublished: { articles: [unchanged] }
+    } });
+    assert.deepEqual(commit.result, { changed: ['articles', 'topStoriesPublished'] });
+    assertPhases(commit.timing, ['commit', 'commitSql']);
+    const [articles, published, child] = commit.timing.keys;
+    assert.equal(commit.timing.keys.length, 3);
+    assertKey(articles, { key: 'articles', rows: 3, changed: 2, deleted: 1, sideWrites: 5,
+        bytes: next.reduce((sum, row) => sum + JSON.stringify(row).length, 0) }, commit.timing.phases.commit);
+    assert.equal(published.key, 'topStoriesPublished');
+    assertKey(child, { key: '$topStoriesPublished.articles', rows: 1, changed: 1, deleted: 0, sideWrites: 0,
+        bytes: JSON.stringify(unchanged).length }, commit.timing.phases.commit);
+    assert.ok(articles.ms + published.ms + child.ms <= commit.timing.phases.commit);
+
+    const stats = await request('stats');
+    assertPhases(stats.timing, ['stats']);
+    assert.equal(stats.result.storage, 'sqlite');
+
+    const get = await request('get', { key: 'articles' });
+    assert.equal(get.result.value, JSON.stringify(next));
+    assertPhases(get.timing, ['read']);
+    assertKey(get.timing.keys[0], { key: 'articles', rows: 3, changed: 0, deleted: 0, sideWrites: 0,
+        bytes: get.result.value.length }, get.timing.phases.read);
+
+    const many = await request('getMany', {
+        keys: ['articles', 'missing', 'feeds'], revisions: { articles: get.result.info.revision }
+    });
+    assertPhases(many.timing, ['read']);
+    assert.equal(many.result.articles.cached, true);
+    assert.equal(many.result.missing.value, null);
+    assert.equal(many.result.feeds.value, '[]');
+    assert.deepEqual(many.timing.keys.map(({ key, bytes }) => [key, bytes]), [
+        ['articles', 0], ['missing', 0], ['feeds', 2]
+    ]);
+
+    const failedBegin = await request('begin', { keys: [] });
+    assertPhases(failedBegin.timing, ['begin']);
+    const failed = await request('commit', { token: failedBegin.result.token, changes: { articles: 'invalid' } });
+    assert.match(failed.error.message, /valid array/);
+    assertPhases(failed.timing, ['commit', 'rollback']);
+    assert.equal(failed.timing.keys[0].key, 'articles');
+
+    const ledgerKey = 'cacheIdentityLedger';
+    const delta = await request('patchChildEntries', { key: ledgerKey, patches: { articles: { upsert: { one: old, two: unchanged } } },
+        fields: { initialized_at: 1 }, writes: {} });
+    assertPhases(delta.timing, ['begin', 'commit', 'commitSql']);
+    const childDelta = delta.timing.keys.find(entry => entry.key === '$cacheIdentityLedger.articles');
+    assertKey(childDelta, { key: '$cacheIdentityLedger.articles', rows: 2, changed: 2, deleted: 0, sideWrites: 0,
+        bytes: JSON.stringify(old).length + JSON.stringify(unchanged).length }, delta.timing.phases.commit);
+    const childGet = await request('getChildEntries', { key: ledgerKey, ids: ['two'], selection: { children: ['articles'] } });
+    assert.deepEqual(childGet.result, { fields: {}, children: { articles: { two: unchanged } } });
+    assertPhases(childGet.timing, ['read']);
+    assertKey(childGet.timing.keys[1], { key: '$cacheIdentityLedger.articles', rows: 1, changed: 0, deleted: 0, sideWrites: 0,
+        bytes: JSON.stringify(unchanged).length }, childGet.timing.phases.read);
+    await request('close');
 });
 
 test('rank fingerprints are cheap, revision pinned and detect changes before materialization',async t=>{
@@ -222,8 +417,15 @@ test('Board archives update individual posts, preserve snapshots and support ver
     assert.equal(sql.prepare('SELECT count(*) n FROM archive_entries').get().n,3);
     assert.deepEqual(JSON.parse((await db.cacheGet(relative)).json),archive);sql.close();
     await db.put('savedStates','["latest"]');
+    const ledgerKey = 'cacheIdentityLedger';
+    await db.put(ledgerKey, JSON.stringify({ initialized_at: 100, articles: { 99: { auto_added: false } }, dismissals: {} }));
+    await db.patchChildEntries(ledgerKey, { articles: { upsert: { 2: { auto_added: true } } }, dismissals: { upsert: { x: { expires_at: 500 } } } });
     const result=await rollbackToJson(root);assert.equal(result.verified,true);
-    assert.deepEqual(JSON.parse(JSON.parse(await fs.readFile(path.join(root,'database.json'),'utf8')).savedStates),['latest']);
+    const exported = JSON.parse(await fs.readFile(path.join(root,'database.json'),'utf8'));
+    assert.deepEqual(JSON.parse(exported.savedStates),['latest']);
+    assert.deepEqual(JSON.parse(exported[ledgerKey]), {
+        initialized_at: 100, articles: { 2: { auto_added: true }, 99: { auto_added: false } }, dismissals: { x: { expires_at: 500 } }
+    });
     assert.deepEqual(JSON.parse(await fs.readFile(path.join(root,relative),'utf8')),archive);
     assert.equal(JSON.parse(await fs.readFile(path.join(root,'database_state/backend.json'),'utf8')).backend,'json');
 });

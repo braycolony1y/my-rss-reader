@@ -2,10 +2,12 @@ import { createDatabaseBatchWriter } from './batch-writer.js';
 import { serializedRankingInput } from '../articles/ranking-input.js';
 import {encodeStoredValue,encodeStoredSnapshot,decodeStoredValue,isSerializedValue,sameStoredValue,storedByteLength} from './stored-value.js';
 import {measureDatabaseRead} from './read-timing.js';
+import {CHILD_FIELDS} from './sqlite/codec.js';
 
 // Public database access and mutation transaction boundaries. The caller owns
 // persistence, locking and recovery; callers still receive the original API types.
 export function createDatabaseAccess({state,withDbLock,_loadDBFromDisk,_jsonParsedCache,_parseStoredArray,_backupFeeds,_persistToDisk,STATE_KEYS}) {
+    const select = (value, ids) => Object.fromEntries(ids.filter(id => Object.hasOwn(value, id)).map(id => [id, value[id]]));
     return {
             get: async (key, opts) => {
                 if (!state.value) {
@@ -27,6 +29,34 @@ export function createDatabaseAccess({state,withDbLock,_loadDBFromDisk,_jsonPars
                     return parsed;
                 }
                 return decodeStoredValue(val);
+            },
+            // The explicitly selected legacy JSON backend has no row storage.
+            // Keep rollback usable through the Board service's child API.
+            async getChildEntries(key, ids, { fields = [], children = [] } = {}) {
+                const value = await this.get(key, { type: 'json', shared: true });
+                if (!value) return null;
+                return structuredClone({
+                    fields: select(value, fields.filter(field => !CHILD_FIELDS[key]?.has(field))),
+                    children: Object.fromEntries(children.map(field => [field, select(value[field] || {}, ids)]))
+                });
+            },
+            async getCacheLedgerPending() {
+                const ledger = await this.get('cacheIdentityLedger', { type: 'json', shared: true });
+                return structuredClone(Object.values(ledger?.articles || {}).map(entry => entry?.pending).filter(Boolean));
+            },
+            async getExpiredCacheDismissals(now) {
+                const ledger = await this.get('cacheIdentityLedger', { type: 'json', shared: true });
+                return Object.entries(ledger?.dismissals || {}).filter(([, entry]) => entry?.expires_at <= now).map(([id]) => id);
+            },
+            patchChildEntries(key, patches, { fields = {}, writes = {}, ...options } = {}) {
+                return this.updateMany([key, ...Object.keys(writes)], current => {
+                    const next = { ...current[key], ...fields };
+                    for (const [field, { upsert = {}, remove = [] }] of Object.entries(patches)) {
+                        next[field] = { ...next[field], ...upsert };
+                        for (const id of remove) delete next[field][id];
+                    }
+                    return { ...writes, [key]: JSON.stringify(next) };
+                }, options);
             },
             put: (key, value, options = {}) => {
                 value = encodeStoredValue(value);

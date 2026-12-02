@@ -10,6 +10,11 @@ export const ARTICLE_ORIGINAL_LINK_INDEX = `articles_original_link_v${originalLi
 export const MEMBER_ORIGINAL_LINK_INDEX = `cluster_members_original_link_v${originalLinkIndexVersion}`;
 export const MEMBER_NESTED_VALUE = "json_extract(payload,'$.relatedArticles')";
 export const MEMBER_NESTED_INDEX = 'cluster_members_nested_v1';
+export const CACHE_PENDING_INDEX = 'cache_ledger_pending';
+export const CACHE_PENDING_ROWS = "collection='$cacheIdentityLedger.articles' AND json_type(value,'$.pending')='object'";
+export const CACHE_DISMISSAL_EXPIRY_INDEX = 'cache_ledger_dismissal_expiry';
+export const CACHE_DISMISSAL_EXPIRY = "json_extract(value,'$.expires_at')";
+export const CACHE_DISMISSAL_ROWS = `collection='$cacheIdentityLedger.dismissals' AND ${CACHE_DISMISSAL_EXPIRY} IS NOT NULL`;
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS storage_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -84,6 +89,8 @@ CREATE TABLE IF NOT EXISTS metadata_entries (
  PRIMARY KEY(collection,row_key)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS metadata_order ON metadata_entries(collection,position);
+CREATE INDEX IF NOT EXISTS ${CACHE_PENDING_INDEX} ON metadata_entries(position) WHERE ${CACHE_PENDING_ROWS};
+CREATE INDEX IF NOT EXISTS ${CACHE_DISMISSAL_EXPIRY_INDEX} ON metadata_entries(${CACHE_DISMISSAL_EXPIRY}) WHERE ${CACHE_DISMISSAL_ROWS};
 CREATE TABLE IF NOT EXISTS maintenance_runs (kind TEXT PRIMARY KEY, completed_at INTEGER NOT NULL, detail TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS cache_files (
  path TEXT PRIMARY KEY, digest TEXT NOT NULL, bytes INTEGER NOT NULL,

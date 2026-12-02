@@ -1,5 +1,6 @@
 import { googleNewsArticleId } from '../articles/google-news-decode.js';
 import { createMembershipReconciler } from './membership.js';
+import { createIdentityLedger, withoutPending } from './identity-ledger.js';
 import { createPreferenceUpdater } from './preference-update.js';
 import { createCacheFilesystem } from '../database/cache-filesystem.js';
 import { createLiveSync } from './live-sync.js';
@@ -14,6 +15,7 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
     const fs = createCacheFilesystem(env.RSS_DATA);
     retentionMs = Number.isFinite(retentionMs) && retentionMs > 0 ? retentionMs : 30 * 86400000;
     const db = env.RSS_DATA;
+    const ledger = createIdentityLedger(db, retentionMs);
     // Board mutations still run one at a time, but foreground
     // interactions must not sit behind a large backlog of cache
     // maintenance jobs.
@@ -408,66 +410,73 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
     }
     async function initialize() {
         await locked(async () => {
-            if (await get('cacheIdentityLedger', null)) return;
-            const ledger = { initialized_at: now(), articles: {}, dismissals: {} };
+            if (await ledger.read([], [])) return;
+            const initializedAt = now();
+            const entries = Object.create(null);
             for (const key of ['articles', 'smartRawArticles']) for (const a of await get(key, [])) {
-                const id = identity(a); if (id) ledger.articles[id] = { first_seen_at: now(), last_seen_at: now(), auto_added: false };
+                const id = identity(a);
+                if (id) entries[id] = ledger.newIdentity(now());
             }
-            await put('cacheIdentityLedger', ledger);
+            await ledger.write({ initializedAt, articles: entries });
         });
         await reconcileMembership();
         await cleanup();
         const members = await get('cacheMembers', {});
         for (const member of Object.values(members)) if (member.in_cache) await ensureArchive(member);
     }
-    const reconcileMembership = createMembershipReconciler({ locked, get, db, now, identity, isCache, canonicalUrl, retentionMs, protectedIds, updateRetention });
-    async function observe(articles) {
+    const reconcileMembership = createMembershipReconciler({ locked, get, db, ledger, now, identity, isCache, canonicalUrl, protectedIds, updateRetention });
+    function matchesCacheRule(article, rules) {
+        const title = String(article.title || '').normalize('NFKC').toLowerCase();
+        return rules.some(rule => rule.enabled && (!rule.source || rule.source === article.feedUrl)
+            && rule.keywords.some(word => title.includes(word.normalize('NFKC').toLowerCase())));
+    }
+    async function clearPending(id) {
+        await locked(async () => {
+            const entry = (await ledger.read([id], ['articles']))?.articles[id];
+            if (entry?.pending) await ledger.write({ articles: { [id]: withoutPending(entry) } });
+        });
+    }
+    async function observe(articles, { refreshDismissals = true } = {}) {
         await reactivation.observe(articles);
+        const batch = new Map();
+        for (const article of articles) {
+            const id = identity(article);
+            if (id && !batch.has(id)) batch.set(id, article);
+        }
+        if (!batch.size) return;
         const candidates = await locked(async () => {
-            let ledger = await db.get('cacheIdentityLedger', { type: 'json', shared: true });
-            if (!ledger) return [];
-            let changed = false;
-            const mutableLedger = () => {
-                if (!changed) {
-                    ledger = { ...ledger, articles: { ...ledger.articles }, dismissals: { ...ledger.dismissals } };
-                    changed = true;
-                }
-                return ledger;
-            };
+            const known = await ledger.read([...batch.keys()]);
+            if (!known) return [];
             const rules = await get('cacheAutoRules', []);
+            const entries = Object.create(null);
+            const dismissals = Object.create(null);
+            const removeDismissals = [];
             const pending = [];
-            for (const article of articles) {
-                const id = identity(article); if (!id) continue;
-                const known = ledger.articles[id];
-                const dismissal = ledger.dismissals[id];
-                if (dismissal && dismissal.expires_at > now()) {
-                    mutableLedger().dismissals[id] = { ...dismissal, last_seen_at: now(), expires_at: now() + retentionMs };
+            const time = now();
+            for (const [id, article] of batch) {
+                const dismissal = known.dismissals[id];
+                const activeDismissal = dismissal?.expires_at > time;
+                if (activeDismissal && refreshDismissals && ledger.shouldRefresh(dismissal, time)) {
+                    dismissals[id] = { ...dismissal, ...ledger.dismissal(time) };
+                } else if (dismissal && !activeDismissal) {
+                    removeDismissals.push(id);
                 }
-                else if (dismissal) delete mutableLedger().dismissals[id];
-                if (known) {
-                    // These entries remember identities permanently, not feed
-                    // activity. Only dismissal timestamps drive expiry. Rewriting
-                    // every known identity makes each feed copy the entire ledger.
-                    if (known.pending && !dismissal) pending.push({ article: known.pending, id, initialized_at: ledger.initialized_at });
-                    continue;
+                let entry = known.articles[id];
+                if (!entry) {
+                    entry = entries[id] = ledger.newIdentity(time);
+                    if (!activeDismissal && matchesCacheRule(article, rules)) entry.pending = article;
                 }
-                mutableLedger().articles[id] = { first_seen_at: now(), last_seen_at: now(), auto_added: false };
-                const title = String(article.title || '').normalize('NFKC').toLowerCase();
-                const match = rules.some(rule => rule.enabled && (!rule.source || rule.source === article.feedUrl)
-                    && rule.keywords.some(word => title.includes(word.normalize('NFKC').toLowerCase())));
-                if (match && !dismissal) { ledger.articles[id].pending = article; pending.push({ article, id, initialized_at: ledger.initialized_at }); }
+                if (!activeDismissal && entry.pending) pending.push({ article: entry.pending, id, initialized_at: known.initialized_at });
             }
-            for (const [id, dismissal] of Object.entries(ledger.dismissals)) if (dismissal.expires_at <= now()) delete mutableLedger().dismissals[id];
-            if (changed) await put('cacheIdentityLedger', ledger);
+            await ledger.write({ articles: entries, dismissals, removeDismissals });
             return pending;
         });
         for (const candidate of candidates) {
             let firstPage;
             try {
                 const rules = await get('cacheAutoRules', []);
-                const title = String(candidate.article.title || '').normalize('NFKC').toLowerCase();
-                if (!rules.some(r => r.enabled && (!r.source || r.source === candidate.article.feedUrl) && r.keywords.some(k => title.includes(k.normalize('NFKC').toLowerCase())))) {
-                    await locked(async () => { const ledger = await get('cacheIdentityLedger', null); delete ledger.articles[candidate.id].pending; await put('cacheIdentityLedger', ledger); });
+                if (!matchesCacheRule(candidate.article, rules)) {
+                    await clearPending(candidate.id);
                     continue;
                 }
                 firstPage = await fetchQueuedPage(canonicalUrl(candidate.article), candidate.article.feedUrl || '');
@@ -476,16 +485,21 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
                     ? firstPage.threadSnapshot?.posts.find(p => p.current_visible_number === 1 || p.current_position === 1)?.created_at
                     : candidate.article.createDate || candidate.article.pubDate;
                 if (!created || !Number.isFinite(new Date(created).getTime()) || new Date(created).getTime() < candidate.initialized_at) {
-                    await locked(async () => { const ledger = await get('cacheIdentityLedger', null); delete ledger.articles[candidate.id].pending; await put('cacheIdentityLedger', ledger); });
+                    await clearPending(candidate.id);
                     continue;
                 }
-                await locked(async () => {
+                const added = await locked(async () => {
+                    const known = await ledger.read([candidate.id]);
+                    const entry = known?.articles[candidate.id];
+                    if (!entry?.pending) return false;
+                    const next = withoutPending(entry);
                     const members = await get('cacheMembers', {});
-                    const ledger = await get('cacheIdentityLedger', null);
-                    if (ledger.dismissals[candidate.id] || members[candidate.id]?.in_cache) {
-                        delete ledger.articles[candidate.id].pending;
-                        await put('cacheIdentityLedger', ledger);
-                        return;
+                    const dismissal = known.dismissals[candidate.id];
+                    const activeDismissal = dismissal?.expires_at > now();
+                    const removeDismissals = dismissal && !activeDismissal ? [candidate.id] : [];
+                    if (activeDismissal || members[candidate.id]?.in_cache) {
+                        await ledger.write({ articles: { [candidate.id]: next }, removeDismissals });
+                        return false;
                     }
                     const prefs = await get('userPreferences', {});
                     const board = await get('boardStates', []);
@@ -495,19 +509,19 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
                     prefs.boardFolderMappings ||= {};
                     prefs.boardFolderMappings[url] = 'cache';
                     members[candidate.id] = { thread_id: candidate.id, url, article: { ...candidate.article, link: url }, active_caching: true, in_cache: true, left_cache_at: null, archive_expired_at: null, auto_added: true };
-                    ledger.articles[candidate.id].auto_added = true;
-                    delete ledger.articles[candidate.id].pending;
-                    await db.putMany(
-                        {
+                    await ledger.write({
+                        articles: { [candidate.id]: { ...next, auto_added: true } },
+                        removeDismissals,
+                        writes: {
                             cacheMembers: JSON.stringify(members),
-                            cacheIdentityLedger: JSON.stringify(ledger),
                             boardStates: JSON.stringify(board),
                             userPreferences: JSON.stringify(prefs)
                         },
-                        { lightweight: true }
-                    );
+                        lightweight: true
+                    });
+                    return true;
                 });
-                await syncOne(candidate.id, firstPage);
+                if (added) await syncOne(candidate.id, firstPage);
             } catch (error) { console.warn('[AUTO CACHE]', error.message); }
         }
     }
@@ -535,19 +549,10 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         if (ticking) return ticking;
 
         const run = (async () => {
-            const ledger = await db.get(
-                'cacheIdentityLedger',
-                { type: 'json', shared: true }
-            );
-
-            const pending = Object.values(
-                ledger?.articles || {}
-            )
-                .map(entry => entry.pending)
-                .filter(Boolean);
+            const pending = await ledger.pending();
 
             if (pending.length) {
-                await observe(pending);
+                await observe(pending, { refreshDismissals: false });
             }
 
             const members =
@@ -757,21 +762,17 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
                 updateRetention(members[id], folder !== null || saved.has(id));
                 writes.cacheMembers = JSON.stringify(members);
             }
-            // Inspect the discovery ledger without copying its megabytes for a
-            // normal folder move. Only write it when discovery/dismissal changes.
-            const knownLedger = await db.get('cacheIdentityLedger', { type: 'json', shared: true });
-
-            if (!knownLedger?.articles[id] || knownLedger.articles[id].pending ||
-                (folder === 'cache' && knownLedger.dismissals[id]) || (folder !== 'cache' && member?.auto_added && writes.cacheMembers)) {
-                const ledger = structuredClone(knownLedger || { initialized_at: now(), articles: {}, dismissals: {} });
-                ledger.articles[id] ||= { first_seen_at: now(), last_seen_at: now(), auto_added: false };
-                delete ledger.articles[id].pending;
-                if (folder === 'cache') delete ledger.dismissals[id];
-                else if (member?.auto_added && writes.cacheMembers) ledger.dismissals[id] = { last_seen_at: now(), expires_at: now() + retentionMs };
-                writes.cacheIdentityLedger = JSON.stringify(ledger);
-            }
-
-            await db.putMany(writes, { lightweight: true });
+            const known = await ledger.read([id]);
+            const entry = known?.articles[id];
+            const time = now();
+            await ledger.write({
+                initializedAt: known ? undefined : time,
+                articles: !entry || entry.pending ? { [id]: entry ? withoutPending(entry) : ledger.newIdentity(time) } : {},
+                dismissals: folder !== 'cache' && member?.auto_added && writes.cacheMembers ? { [id]: ledger.dismissal(time) } : {},
+                removeDismissals: folder === 'cache' && known?.dismissals[id] ? [id] : [],
+                writes,
+                lightweight: true
+            });
 
             return response();
         },

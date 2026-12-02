@@ -36,7 +36,7 @@ export async function exportLegacyDatabase(db,directory) {
                         await file.writeFile(JSON.stringify(value.slice(offset,end)).slice(1,-1));offset=end;}
                     await file.writeFile('"');
                 }else await file.writeFile(JSON.stringify(value));
-                manifest.push({key,encoding:info.encoding,shape:info.shape,digest:info.digest,count:info.item_count});
+                manifest.push({key,encoding:info.encoding,shape:info.shape,digest:repository.exportDigest(key,info),count:info.item_count});
             }
             await file.writeFile('}');await file.sync();
         }finally{await file.close();}

@@ -8,20 +8,59 @@ const TRACE_WAIT_MS = 50;
 const SLOW_QUEUE_MS = 1000;
 const SLOW_LOG_INTERVAL_MS = 10_000;
 
+const logKey = key => encodeURIComponent(String(key).toWellFormed());
+
+function collectTiming(diagnostics, timing) {
+    if (!timing) return;
+    diagnostics.workerMs += timing.workerMs;
+    for (const [phase, ms] of Object.entries(timing.phases)) {
+        diagnostics.phases[phase] = (diagnostics.phases[phase] ?? 0) + ms;
+    }
+    for (const entry of timing.keys) {
+        const total = diagnostics.keys.get(entry.key);
+        if (!total) {
+            diagnostics.keys.set(entry.key, entry);
+            continue;
+        }
+        total.ms += entry.ms;
+        total.rows += entry.rows;
+        total.changed += entry.changed;
+        total.deleted += entry.deleted;
+        total.sideWrites += entry.sideWrites;
+        total.bytes += entry.bytes;
+    }
+}
+
 export function createSqliteClient(options) {
     const cache=createRevisionCache({maxBytes:(Number(process.env.RSS_SQLITE_CACHE_MB)||48)*1024*1024});
     let nextSlowLogAt = -Infinity;
-    const queue = createDatabaseTransactionQueue({ onSettled(timing) {
+    const queue = createDatabaseTransactionQueue({ onSettled(timing, diagnostics, holderDiagnostics) {
         const { action, waitMs, runMs, depthAtEnqueue, holderAction, holderElapsedMs } = timing;
+        let slowestHolderKey;
+        if (waitMs >= TRACE_WAIT_MS && holderDiagnostics) {
+            for (const entry of holderDiagnostics.keys.values()) {
+                if (!slowestHolderKey || entry.ms > slowestHolderKey.ms) slowestHolderKey = entry;
+            }
+        }
+        const holderKey = slowestHolderKey && logKey(slowestHolderKey.key);
         if (waitMs >= TRACE_WAIT_MS) traceEvent('db.queue', {
             action, waitMs: Math.round(waitMs), runMs: Math.round(runMs), depthAtEnqueue, holderAction,
-            holderElapsedMs: holderElapsedMs === undefined ? undefined : Math.round(holderElapsedMs)
+            holderElapsedMs: holderElapsedMs === undefined ? undefined : Math.round(holderElapsedMs), holderKey
         });
         if (waitMs < SLOW_QUEUE_MS && runMs < SLOW_QUEUE_MS) return;
         const now = performance.now();
-        if (now < nextSlowLogAt) return;
+        // A slow holder can produce a burst of wait-only warnings.
+        if (runMs < SLOW_QUEUE_MS && now < nextSlowLogAt) return;
         nextSlowLogAt = now + SLOW_LOG_INTERVAL_MS;
-        console.warn(`[DB QUEUE SLOW] action=${action} waitMs=${Math.round(waitMs)} runMs=${Math.round(runMs)} depth=${depthAtEnqueue} holder=${holderAction || '-'} holderElapsedMs=${holderElapsedMs === undefined ? '-' : Math.round(holderElapsedMs)}`);
+        const workerMs = diagnostics?.workerMs ?? 0;
+        const mainMs = Math.max(0, runMs - workerMs);
+        const phases = Object.entries(diagnostics?.phases ?? {})
+            .map(([phase, ms]) => `${phase}=${Math.round(ms)}`).join(',') || '-';
+        const keys = [...(diagnostics?.keys.values() ?? [])].sort((a, b) => b.ms - a.ms).slice(0, 3)
+            .map(({ key, ms, rows, changed, deleted, sideWrites, bytes }) =>
+                `${logKey(key)}:${Math.round(ms)}ms/${rows}r/${changed}c/${deleted}d/${sideWrites}s/${bytes}b`).join(';') || '-';
+        const prefix = `[DB QUEUE SLOW] action=${action} waitMs=${Math.round(waitMs)} runMs=${Math.round(runMs)} depth=${depthAtEnqueue} holder=${holderAction || '-'} holderElapsedMs=${holderElapsedMs === undefined ? '-' : Math.round(holderElapsedMs)}`;
+        console.warn(`${prefix} workerMs=${Math.round(workerMs)} mainMs=${Math.round(mainMs)} postMs=${Math.round(diagnostics?.postMs ?? 0)} phases=${phases} keys=${keys}${holderKey ? ` holderKey=${holderKey}` : ''}`);
     } });
     let worker,ready,sequence=0,failure,closed=false,closeAcknowledged=false,onFatal;
     const pending=new Map();
@@ -48,21 +87,35 @@ export function createSqliteClient(options) {
                 const callback=pending.get(message.id);if(!callback)return;
                 if(callback.action==='close'&&!message.error)closeAcknowledged=true;
                 pending.delete(message.id);if(!pending.size)worker.unref();
+                collectTiming(callback.diagnostics,message.timing);
                 if(message.error)callback.reject(Object.assign(Error(message.error.message),message.error));else callback.resolve(message.result);
             });
             worker.on('error',error=>{fail(error);reject(error);});
             worker.on('exit',code=>{if(pending.size||(!closed&&!closeAcknowledged)){const error=Error(`SQLite worker exited (${code}); a pending commit may be uncertain. It was not replayed.`);error.code='SQLITE_WORKER_EXIT';fail(error);reject(error);}});
         });return ready;
     }
-    async function request(action,args={}) {
+    async function sendRequest(diagnostics,action,args={}) {
         if(failure)throw failure;if(closed)throw Error('SQLite storage closed');await start();if(failure)throw failure;
-        return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject,action});worker.ref();worker.postMessage({id,action,args});});
+        return new Promise((resolve,reject)=>{
+            const id=++sequence;
+            pending.set(id,{resolve,reject,action,diagnostics});worker.ref();
+            const started = performance.now();
+            try {
+                worker.postMessage({id,action,args});
+            } finally {
+                diagnostics.postMs += performance.now() - started;
+            }
+        });
     }
-    const runRequest = (action, args) => queue.run(() => request(action, args), { action });
+    function runQueued(action, operation, keys) {
+        const diagnostics = { workerMs: 0, postMs: 0, phases: {}, keys: new Map() };
+        return queue.run(() => operation((...args) => sendRequest(diagnostics, ...args)), { action, keys, diagnostics });
+    }
+    const runRequest = (action, args) => runQueued(action, request => request(action, args));
     const rawValue=result=>result?.value ?? null;
     function decoded(result){const value=rawValue(result);return typeof value==='string' && result?.info?.encoding!=='native'?JSON.parse(value):value;}
     async function read(key,opts={}) {
-        return queue.run(async()=>{
+        return runQueued('get',async request=>{
             const info=await request('info',{key});if(!info)return null;
             if(opts.fingerprint)return Object.freeze({digest:info.digest,
                 readAsync:async()=>rawValue(await runRequest('get',{key,revision:info.revision})),
@@ -77,10 +130,10 @@ export function createSqliteClient(options) {
             const value=decoded(result);
             if(opts.shared)cache.set(key,result.info.revision,value,(typeof raw==='string'?Buffer.byteLength(raw):JSON.stringify(raw).length)*2);
             return value;
-        }, { action: 'get' });
+        });
     }
     async function readMany(keys,{shared=false}={}) {
-        return queue.run(async()=>{
+        return runQueued('getMany',async request=>{
             const held=Object.fromEntries(keys.map(key=>[key,cache.peek(key)]));
             const revisions=Object.fromEntries(keys.filter(key=>held[key]).map(key=>[key,held[key].revision]));
             const results=await request('getMany',{keys,revisions});
@@ -96,10 +149,10 @@ export function createSqliteClient(options) {
                 }
                 return [key,shared?value:structuredClone(value)];
             }));
-        }, { action: 'getMany' });
+        });
     }
     async function mutate(action,keys,updater,writeOptions={},readCurrent=true) {
-        return queue.run(async()=>{
+        return runQueued(action,async request=>{
             const transaction=await request('begin',{keys:readCurrent?keys:[],projections:writeOptions.readProjections});
             try{
                 const current=readCurrent?Object.fromEntries(keys.map(key=>[key,decoded(transaction.values[key])])):{};
@@ -112,7 +165,7 @@ export function createSqliteClient(options) {
                 statistics={...statistics,...await request('stats')};
                 return result;
             }catch(error){await request('rollback',{token:transaction.token}).catch(()=>{});throw error;}
-        },{keys,action});
+        },keys);
     }
     // Maintenance writes through a second connection (WAL: one writer, many
     // readers). While it runs, new writes wait here, before entering the FIFO
@@ -140,16 +193,24 @@ export function createSqliteClient(options) {
         updateMany:gated((...args)=>mutate('updateMany',...args)),
         findArticles:(key,query={})=>runRequest('findArticles',{key,options:query}),
         getEntries:(key,ids)=>runRequest('getEntries',{key,ids}),
-        patchEntries:gated((key,values,remove=[])=>queue.run(async()=>{
+        getChildEntries:(key,ids,selection={})=>runRequest('getChildEntries',{key,ids,selection}),
+        getCacheLedgerPending:()=>runRequest('getCacheLedgerPending'),
+        getExpiredCacheDismissals:now=>runRequest('getExpiredCacheDismissals',{now}),
+        patchChildEntries:gated((key,patches,{fields={},writes={},...options}={})=>runQueued('patchChildEntries',async request=>{
+            const result=await request('patchChildEntries',{key,patches,fields,writes,options});
+            for(const changed of result.changed)cache.invalidate(changed);
+            return result;
+        },[key,...Object.keys(writes)])),
+        patchEntries:gated((key,values,remove=[])=>runQueued('patchEntries',async request=>{
             const result=await request('patchEntries',{key,values,remove});
             if(result.changed)cache.invalidate(key);
             return result;
-        }, { action: 'patchEntries' })),
-        repairGoogleNewsUrls:gated(destinations=>queue.run(async()=>{
+        })),
+        repairGoogleNewsUrls:gated(destinations=>runQueued('repairGoogleNewsUrls',async request=>{
             const result=await request('repairGoogleNewsUrls',{destinations});
             for(const key of result.changed)cache.invalidate(key);
             return result;
-        }, { action: 'repairGoogleNewsUrls' })),
+        })),
         keys:()=>runRequest('keys'),
         async backup(opts={}){await start();return maintenanceRequest('backup',opts);},
         // compact=false stops after the row phase; the VACUUM phase (which

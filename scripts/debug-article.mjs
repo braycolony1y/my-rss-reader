@@ -81,7 +81,8 @@ export async function readArticleTraces(directory, url, cutoff) {
 
 function dbQueueHolder(event) {
     const elapsed = Number.isFinite(event.holderElapsedMs) ? ` (already running ${duration(event.holderElapsedMs)} at enqueue)` : '';
-    return event.holderAction ? ` behind ${event.holderAction}${elapsed}` : '';
+    const key = event.holderKey ? ` [${event.holderKey}]` : '';
+    return event.holderAction ? ` behind ${event.holderAction}${key}${elapsed}` : '';
 }
 
 function timedEvent(event) {

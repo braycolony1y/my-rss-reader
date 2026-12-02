@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { canonicalIdentity, extractThreadSnapshot, reconcilePosts, contentHash, extractLegacyPosts } from '../src/board/thread-model.js';
 import { createBoardCache } from '../src/board/cache-service.js';
+import { createSqliteDatabaseStore } from '../src/database/sqlite/store.js';
 import { renderArchive } from '../src/board/presentation.js';
+import { addMemoryBoardLedger } from './helpers/memory-board-ledger.js';
 const url = 'https://voz.vn/t/sample.123/';
 const id = canonicalIdentity(url);
 const post = (post_id, content = 'Original', position = 1, page = 1) => ({ thread_id: id, post_id: String(post_id), author_id: '8', author_name: 'Alice', current_content: `<p>${content}</p>`, created_at: '2026-09-06T00:01:00Z', edited_at: null, current_page: page, current_position: position, current_visible_number: position, permalink: `https://voz.vn/p/${post_id}` });
@@ -16,6 +18,7 @@ async function fixture(t, extra = {}) {
     t.after(() => fs.rm(directory, { recursive: true, force: true }));
     const values = { articles: [], boardStates: [], userPreferences: { boardFolders: ['cache'], boardFolderMappings: {} }, ...extra.values };
     const db = { get: async key => structuredClone(values[key]), put: async (key, value) => { values[key] = JSON.parse(value); }, putMany: async pairs => { for (const [key, value] of Object.entries(pairs)) values[key] = JSON.parse(value); } };
+    addMemoryBoardLedger(db, values);
     let time = Date.parse('2026-09-06T00:00:00Z');
     const service = createBoardCache({ env: { RSS_DATA: db }, directory, now: () => time,
         writeJson: (file, data) => fs.writeFile(file, JSON.stringify(data)), fetchPage: extra.fetchPage || (async () => snapshot(1, 1, [post(10)])), ...extra.options });
@@ -144,29 +147,56 @@ test('dismissals extend on activity, expire and purge, without ever treating an 
     assert.equal(await service.archive(url), null, 'departed archives expire independently of dismissal tracking');
 });
 
-test('observing known identities skips ledger writes and new identities never mutate shared state', async t => {
+test('observed activity refreshes a dismissal at most once per six hours', async t => {
+    const article = { link: url, title: 'New camera' };
+    const { service, values, db, advance } = await fixture(t);
+    await service.saveRules([{ keywords: ['camera'] }]);
+    await service.observe([article]);
+    await service.setFolder(article, null);
+    const patch = t.mock.method(db, 'patchChildEntries');
+    const original = values.cacheIdentityLedger.dismissals[id];
+    const hour = 3600000;
+    advance(hour);
+    await service.observe([article, { ...article, link: url + 'page-2' }]);
+    await service.observe([article]);
+    assert.equal(patch.mock.callCount(), 0);
+    assert.deepEqual(values.cacheIdentityLedger.dismissals[id], original);
+
+    advance(5 * hour);
+    await service.observe([article]);
+    await service.observe([article]);
+    assert.equal(patch.mock.callCount(), 1);
+    assert.deepEqual(Object.keys(patch.mock.calls[0].arguments[1]), ['dismissals']);
+    assert.deepEqual(values.cacheIdentityLedger.dismissals[id], {
+        last_seen_at: original.last_seen_at + 6 * hour, expires_at: original.expires_at + 6 * hour
+    });
+    assert.equal(values.cacheMembers[id].in_cache, false);
+});
+
+test('observe reads only batch IDs, writes only changed identities, and leaves state intact on failure', async t => {
     const article = { link: url, title: 'Known thread', feedUrl: 'feed-A' };
     const { service, values, db, advance } = await fixture(t, { values: { articles: [article] } });
-    const originalGet = db.get;
-    const originalPut = db.put;
-    let ledgerWrites = 0;
-    db.get = async (key, options) => key === 'cacheIdentityLedger' && options?.shared
-        ? values[key] : originalGet(key);
-    db.put = async (key, value) => { if (key === 'cacheIdentityLedger') ledgerWrites++; return originalPut(key, value); };
-    const shared = values.cacheIdentityLedger;
-    const before = structuredClone(shared);
+    const originalGet = db.get, originalPut = db.put, originalPutMany = db.putMany;
+    db.get = async (key, options) => { assert.notEqual(key, 'cacheIdentityLedger'); return originalGet(key, options); };
+    db.put = async (key, value) => { assert.notEqual(key, 'cacheIdentityLedger'); return originalPut(key, value); };
+    db.putMany = async writes => { assert.ok(!Object.hasOwn(writes, 'cacheIdentityLedger')); return originalPutMany(writes); };
+    const reads = t.mock.method(db, 'getChildEntries');
+    const patch = t.mock.method(db, 'patchChildEntries');
+    const before = structuredClone(values.cacheIdentityLedger.articles[id]);
     advance(60000);
     await service.observe([{ ...article, link: url + 'page-2' }]);
     await service.observe([article]);
-    assert.equal(ledgerWrites, 0);
-    assert.deepEqual(shared, before);
+    assert.equal(patch.mock.callCount(), 0);
     const fresh = { ...article, link: 'https://voz.vn/t/new.456/' };
-    await service.observe([fresh]);
-    assert.equal(ledgerWrites, 1);
+    await service.observe([article, fresh, { ...fresh, link: fresh.link + 'page-2' }]);
+    assert.deepEqual(reads.mock.calls.map(call => call.arguments[1]), [[id], [id], [id, 'voz.vn:thread:456']]);
+    assert.equal(patch.mock.callCount(), 1);
+    assert.deepEqual(Object.keys(patch.mock.calls[0].arguments[1].articles.upsert), ['voz.vn:thread:456']);
+    assert.deepEqual(Object.keys(patch.mock.calls[0].arguments[1]), ['articles']);
     assert.ok(values.cacheIdentityLedger.articles['voz.vn:thread:456']);
-    assert.deepEqual(shared, before, 'copy-on-write must preserve the published ledger');
+    assert.deepEqual(values.cacheIdentityLedger.articles[id], before);
     const committed = structuredClone(values.cacheIdentityLedger);
-    db.put = async () => { throw new Error('Disk unavailable'); };
+    db.patchChildEntries = async () => { throw new Error('Disk unavailable'); };
     await assert.rejects(service.observe([{ ...article, link: 'https://voz.vn/t/new.789/' }]), /Disk unavailable/);
     assert.deepEqual(values.cacheIdentityLedger, committed, 'a failed save cannot leak an uncommitted identity');
 });
@@ -202,6 +232,74 @@ test('new-article capture retries a temporary reader failure, without reclassify
     await service.tick();
     assert.equal(values.boardStates.length, 1);
     assert.equal(values.cacheIdentityLedger.articles[id].pending, undefined);
+});
+
+test('persisted pending rows are indexed and resolved by membership, folder moves and ticks', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'board-ledger-test-'));
+    const owner = createSqliteDatabaseStore({ root });
+    t.after(async () => { await owner.close(); await fs.rm(root, { recursive: true, force: true }); });
+    const db = owner.env.RSS_DATA;
+    const time = Date.parse('2026-09-06T00:00:00Z');
+    const candidates = [url, 'https://voz.vn/t/manual.456/', 'https://voz.vn/t/moved.789/'].map(link => ({ link, title: 'New camera' }));
+    const ids = candidates.map(canonicalIdentity);
+    const ledgerKey = 'cacheIdentityLedger';
+    await db.putMany({
+        [ledgerKey]: JSON.stringify({ initialized_at: time, articles: Object.fromEntries(candidates.map((pending, i) =>
+            [ids[i], { first_seen_at: time, last_seen_at: time, auto_added: false, pending }])), dismissals: {} }),
+        cacheAutoRules: JSON.stringify([{ keywords: ['camera'], enabled: true }])
+    });
+    const get = db.get, put = db.put, putMany = db.putMany;
+    db.get = (key, options) => { assert.notEqual(key, ledgerKey); return get(key, options); };
+    db.put = (key, value) => { assert.notEqual(key, ledgerKey); return put(key, value); };
+    db.putMany = (writes, options) => { assert.ok(!Object.hasOwn(writes, ledgerKey)); return putMany(writes, options); };
+    const read = t.mock.method(db, 'getChildEntries');
+    const service = createBoardCache({ env: { RSS_DATA: db }, directory: path.join(root, 'threads'), now: () => time,
+        writeJson: (file, data) => fs.writeFile(file, JSON.stringify(data)),
+        fetchPage: async () => snapshot(1, 1, [post(10)]) });
+    await service.initialize();
+    assert.deepEqual(read.mock.calls[0].arguments.slice(1), [[], { fields: ['initialized_at'], children: [] }]);
+    assert.deepEqual(await db.getCacheLedgerPending(), candidates);
+
+    await db.putMany({
+        boardStates: JSON.stringify([candidates[1].link]),
+        userPreferences: JSON.stringify({ boardFolderMappings: { [candidates[1].link]: 'cache' } })
+    });
+    await service.reconcileMembership();
+    assert.deepEqual(await db.getCacheLedgerPending(), [candidates[0], candidates[2]]);
+    await service.setFolder(candidates[2], 'Reading');
+    assert.deepEqual(await db.getCacheLedgerPending(), [candidates[0]]);
+    await service.tick();
+    assert.deepEqual(await db.getCacheLedgerPending(), []);
+    const { fields, children } = await db.getChildEntries(ledgerKey, ids, { fields: ['initialized_at'], children: ['articles'] });
+    assert.equal(fields.initialized_at, time);
+    assert.ok(ids.every(entryId => !Object.hasOwn(children.articles[entryId], 'pending')));
+    assert.deepEqual(ids.map(entryId => children.articles[entryId].auto_added), [true, false, false]);
+});
+
+test('an explicit folder move cancels an auto-cache candidate during its fetch', async t => {
+    let release, signalStarted;
+    const gate = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { signalStarted = resolve; });
+    const { service, values, db } = await fixture(t, { fetchPage: async () => {
+        signalStarted();
+        await gate;
+        return snapshot(1, 1, [post(10)]);
+    } });
+    const article = { link: url, title: 'New camera' };
+    await service.saveRules([{ keywords: ['camera'] }]);
+    const observing = service.observe([article]);
+    try {
+        await started;
+        assert.deepEqual(await db.getCacheLedgerPending(), [article]);
+        await service.setFolder(article, 'Reading');
+        assert.deepEqual(await db.getCacheLedgerPending(), []);
+    } finally {
+        release();
+        await observing;
+    }
+    assert.equal(values.userPreferences.boardFolderMappings[values.boardStates[0]], 'Reading');
+    assert.equal(values.cacheMembers[id], undefined);
+    assert.equal(values.cacheIdentityLedger.articles[id].auto_added, false);
 });
 
 test('pausing an in-flight scan prevents later page requests and deletion inference', async t => {

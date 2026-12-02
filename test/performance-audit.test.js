@@ -8,6 +8,8 @@ import { beginArticleRequest } from '../src/articles/request-priority.js';
 import { createNextArticlesPrefetch } from '../src/feeds/next-articles-prefetch.js';
 import { withArticleFetchLane } from '../src/articles/fetch-lanes.js';
 import { createMembershipReconciler } from '../src/board/membership.js';
+import { createIdentityLedger } from '../src/board/identity-ledger.js';
+import { addMemoryBoardLedger } from './helpers/memory-board-ledger.js';
 import { listJsonCompression } from '../src/middleware/json-compression.js';
 const response = () => ({ statusCode:200, status(code){this.statusCode=code;return this;},json(payload){this.payload=payload;return this;} });
 test('equivalent article requests share extraction; errors release flights; page and refresh requests remain distinct', async () => {
@@ -36,7 +38,8 @@ test('unchanged board membership never clones article corpora; new members own i
  const state={userPreferences:{boardFolderMappings:{a:'cache'}},boardStates:['a'],cacheMembers:{a:{in_cache:true,url:'a'}},cacheIdentityLedger:{articles:{},dismissals:{}}};
  let corpusReads=0;const original={link:'b',title:'B',nested:{value:1}};
  const db={get:async(key,opts)=>{if(['articles','smartRawArticles'].includes(key)){corpusReads++;assert.equal(opts.shared,true);return [original];}return state[key];},putMany:async()=>{}};
- const reconcile=createMembershipReconciler({locked:fn=>fn(),get:async(key,fallback)=>structuredClone(state[key]??fallback),db,now:()=>1,identity:v=>typeof v==='string'?v:v.link,isCache:v=>v==='cache',canonicalUrl:v=>v,retentionMs:100,protectedIds:async()=>new Set(),updateRetention:()=>{}});
+ const ledger=createIdentityLedger(addMemoryBoardLedger(db,state),100);
+ const reconcile=createMembershipReconciler({locked:fn=>fn(),get:async(key,fallback)=>structuredClone(state[key]??fallback),db,ledger,now:()=>1,identity:v=>typeof v==='string'?v:v.link,isCache:v=>v==='cache',canonicalUrl:v=>v,protectedIds:async()=>new Set(),updateRetention:()=>{}});
  await reconcile();assert.equal(corpusReads,0);
  state.boardStates.push('b');state.userPreferences.boardFolderMappings.b='cache';const members=await reconcile();assert.equal(corpusReads,2);members.b.article.nested.value=2;assert.equal(original.nested.value,1);
 });
