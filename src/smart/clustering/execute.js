@@ -77,9 +77,13 @@ export async function clusterSmartCandidates({ candidates, existingClusters, clu
         )
       );
 
-    const rebindWorkerGroups = groups =>
-      (Array.isArray(groups) ? groups : [])
-        .map(group => ({
+    const rebindWorkerGroups = async groups => {
+      if (!Array.isArray(groups)) return [];
+      const rebound = [];
+      for (let index = 0; index < groups.length; index++) {
+        if (index > 0 && index % 200 === 0) await new Promise(resolve => setImmediate(resolve));
+        const group = groups[index];
+        rebound.push({
           ...group,
           articles:
             (Array.isArray(group?.articles)
@@ -101,15 +105,18 @@ export async function clusterSmartCandidates({ candidates, existingClusters, clu
 
               return canonicalArticle;
             })
-        }));
+        });
+      }
+      return rebound;
+    };
 
     autoMergedClusters =
-      rebindWorkerGroups(
+      await rebindWorkerGroups(
         clusteringResult
           .autoMergedClusters
       );
     ambiguousGroups =
-      rebindWorkerGroups(
+      await rebindWorkerGroups(
         clusteringResult
           .ambiguousGroups
       );
@@ -117,22 +124,19 @@ export async function clusterSmartCandidates({ candidates, existingClusters, clu
 
   clusteringResult = null;
 
-  if (typeof global.gc === 'function') {
-    global.gc();
-    const memory =
-      process.memoryUsage();
-    console.log(
-      '[SMART MEMORY] post-clustering-gc',
-      JSON.stringify({
-        rssMB:
-          Math.round(memory.rss / 1024 / 1024),
-        heapUsedMB:
-          Math.round(memory.heapUsed / 1024 / 1024),
-        heapTotalMB:
-          Math.round(memory.heapTotal / 1024 / 1024)
-      })
-    );
-  }
+  const memory =
+    process.memoryUsage();
+  console.log(
+    '[SMART MEMORY] post-clustering',
+    JSON.stringify({
+      rssMB:
+        Math.round(memory.rss / 1024 / 1024),
+      heapUsedMB:
+        Math.round(memory.heapUsed / 1024 / 1024),
+      heapTotalMB:
+        Math.round(memory.heapTotal / 1024 / 1024)
+    })
+  );
 
   const ambiguousGroupCount = ambiguousGroups.length;
   let reviewGroups = prepareIncrementalReviewGroups(ambiguousGroups, autoMergedClusters);

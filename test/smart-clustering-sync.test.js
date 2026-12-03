@@ -2,8 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { createSmartNewsEngine } from '../smart-news.js';
+import { NormalizedSet, hasArticleState } from '../src/utils/article-utils.js';
 
-test('A/B/P/Q/R/S refresh, deterministic resolution, failure retention and explicit rebuild', async () => {
+test('missing article links never match URL state', () => {
+  const state = new NormalizedSet(['https://a/x', undefined]);
+  assert.equal(state.has(undefined), false);
+  assert.equal(state.has(''), false);
+  assert.equal(hasArticleState(state, { articleKey: 'k' }), false);
+  assert.equal(hasArticleState(new Set([undefined, '']), { articleKey: 'k' }), false);
+  assert.equal(hasArticleState(state, { originalLink: 'https://a/x/' }), true);
+});
+
+test('A/B/P/Q/R/S refresh, deterministic resolution, failure retention and explicit rebuild', async t => {
   const oldWebEnabled = process.env.GEMINI_WEB_ENABLED;
   process.env.GEMINI_WEB_ENABLED = 'false';
   const oldFetch = global.fetch, oldEnabled = process.env.ANTIGRAVITY_ENABLED, oldKey = process.env.GEMINI_API_KEY;
@@ -113,6 +123,17 @@ test('A/B/P/Q/R/S refresh, deterministic resolution, failure retention and expli
     assert.equal(retained?.link, lead.link);
     assert.deepEqual(retained.relatedArticles.map(article => article.link), [member.link]);
     assert.ok(!snapshot.some(cluster => cluster.link === member.link));
+
+    const log = t.mock.method(console, 'log');
+    articles[0] = { ...articles[0], content: `${articles[0].content} The mission reached its planned orbit.` };
+    result = await engine.sync(progress, category);
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.skipped, undefined);
+    assert.equal(result.metrics.unchangedArticles, 1);
+    assert.equal(result.metrics.modifiedArticles, 1);
+    assert.equal(result.metrics.newArticles, 0);
+    const gate = log.mock.calls.find(call => call.arguments[0] === '[CONTENT FILTER] Smart heavy-work gate');
+    assert.equal(JSON.parse(gate.arguments[1]).previousSkipped, 0);
   } finally {
     global.fetch=oldFetch;
     if(oldWebEnabled===undefined)delete process.env.GEMINI_WEB_ENABLED;else process.env.GEMINI_WEB_ENABLED=oldWebEnabled;

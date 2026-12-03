@@ -1,6 +1,6 @@
 import { buildPublicationClusterSnapshot } from '../clustering/publication-snapshot.js';
 import { mergeRelatedDevelopmentRelationships } from '../clustering/relationships.js';
-import { resolveAmbiguousGroups } from '../clustering/resolver.js';
+import { resolveAmbiguousGroupsAsync } from '../clustering/resolver.js';
 import { pruneReviewGroup } from '../prefilter/boundaries.js';
 import { getSharedVectorStore } from '../../ranking/vector-store.js';
 
@@ -14,7 +14,9 @@ export async function resolveSmartCandidates(context) {
   const loading = vectors.warm(reviewGroups.flatMap(group => group.reviewUniverse || group.articles));
   if (loading) await loading;
   reviewGroups.forEach(pruneReviewGroup);
-  const reviewResult = resolveAmbiguousGroups(reviewGroups, { vectorOf: article => article._vec || vectors.get(article) });
+  await new Promise(resolve => setImmediate(resolve));
+  const reviewResult = await resolveAmbiguousGroupsAsync(reviewGroups, { vectorOf: article => article._vec || vectors.get(article) });
+  await new Promise(resolve => setImmediate(resolve));
   notify?.('smart-resolve', `Resolved ${reviewResult.ambiguousGroupsTotal} ambiguous groups · ${reviewResult.mergedComponentPairs} merged on strong evidence`, {
     current: reviewResult.ambiguousGroupsTotal, total: reviewResult.ambiguousGroupsTotal });
 
@@ -28,6 +30,7 @@ export async function resolveSmartCandidates(context) {
       reviewResult.storyRelationships || []
     );
 
+  await new Promise(resolve => setImmediate(resolve));
   let finalSnapshot =
     buildPublicationClusterSnapshot({
       candidates,
@@ -42,6 +45,7 @@ export async function resolveSmartCandidates(context) {
       storyIdRetentionClusters,
       storyRelationships: mergedStoryRelationships
     });
+  await new Promise(resolve => setImmediate(resolve));
 
   let clusters = finalSnapshot.clusters;
   let currentLinks = finalSnapshot.currentLinks;
@@ -111,39 +115,32 @@ export async function resolveSmartCandidates(context) {
   // the wrapper object itself.
   finalSnapshot = null;
 
-  if (
-    typeof global.gc ===
-    'function'
-  ) {
-    global.gc();
+  const memory =
+    process.memoryUsage();
 
-    const memory =
-      process.memoryUsage();
-
-    console.log(
-      '[SMART MEMORY] post-resolve-gc',
-      JSON.stringify({
-        rssMB:
-          Math.round(
-            memory.rss /
-            1024 /
-            1024
-          ),
-        heapUsedMB:
-          Math.round(
-            memory.heapUsed /
-            1024 /
-            1024
-          ),
-        heapTotalMB:
-          Math.round(
-            memory.heapTotal /
-            1024 /
-            1024
-          )
-      })
-    );
-  }
+  console.log(
+    '[SMART MEMORY] post-resolve',
+    JSON.stringify({
+      rssMB:
+        Math.round(
+          memory.rss /
+          1024 /
+          1024
+        ),
+      heapUsedMB:
+        Math.round(
+          memory.heapUsed /
+          1024 /
+          1024
+        ),
+      heapTotalMB:
+        Math.round(
+          memory.heapTotal /
+          1024 /
+          1024
+        )
+    })
+  );
 
 
   return { clusters, currentLinks, storyRelationshipsForSnapshot, candidateCountForCompleted, autoMergedClusterCountForCompleted, smartClusteringInputsJson, reviewResult, ambiguousGroupCount };

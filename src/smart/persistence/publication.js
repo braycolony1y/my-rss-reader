@@ -1,20 +1,20 @@
-import { survivingClusters } from '../prefilter/boundaries.js';
+import { survivingClustersAsync } from '../prefilter/boundaries.js';
 import { buildCluster } from '../clustering/cluster.js';
 import { SMART_CLUSTER_VERSION, SMART_NEWS_CLUSTER_CONFIG } from '../config.js';
 import { toVietnamIso } from '../dates/publication-time.js';
 import { putManySafe } from './smart-state.js';
+import { stringifyArrayChunked } from './stringify-chunked.js';
 
 export async function publishSmartSnapshot(context) {
   let { clusters, currentLinks, storyRelationshipsForSnapshot, candidateCountForCompleted, autoMergedClusterCountForCompleted, smartClusteringInputsJson, reviewResult, ambiguousGroupCount, smartSources, db, notify, metrics, embeddingIdentity, currentSignature, aiConfiguration, startedAt, sourceCounts, successfulSourceCount, sourceErrors, hiddenArticleCount, getProgress } = context;
   context = null;
   let autoMergedClusters = null, reviewGroups = null, candidates = null, storyIdRetentionClusters = null, existingClusters = null, finalSnapshot = null;
-  clusters = survivingClusters(clusters, buildCluster);
+  clusters = await survivingClustersAsync(clusters, buildCluster);
 
-  if (typeof global.gc === 'function') {
-    global.gc();
+  {
     const memory = process.memoryUsage();
     console.log(
-      '[SMART MEMORY] post-prefilter-gc',
+      '[SMART MEMORY] post-prefilter',
       JSON.stringify({
         rssMB: Math.round(memory.rss / 1024 / 1024),
         heapUsedMB: Math.round(memory.heapUsed / 1024 / 1024),
@@ -50,10 +50,7 @@ export async function publishSmartSnapshot(context) {
         }),
       smartClusteringInputs:
         smartClusteringInputsJson,
-      smartClusters:
-        JSON.stringify(
-          clusters
-        ),
+      smartClusters: await stringifyArrayChunked(clusters),
 
       /*
        * Timestamp/snapshot identifier for this saved result.
@@ -110,11 +107,10 @@ export async function publishSmartSnapshot(context) {
     }
   );
 
-  if (typeof global.gc === 'function') {
-    global.gc();
+  {
     const memory = process.memoryUsage();
     console.log(
-      '[SMART MEMORY] post-final-persist-gc',
+      '[SMART MEMORY] post-final-persist',
       JSON.stringify({
         rssMB: Math.round(memory.rss / 1024 / 1024),
         heapUsedMB: Math.round(memory.heapUsed / 1024 / 1024),
@@ -207,11 +203,10 @@ export async function publishSmartSnapshot(context) {
   clusters.length = 0;
   clusters = null;
 
-  if (typeof global.gc === 'function') {
-    global.gc();
+  {
     const memory = process.memoryUsage();
     console.log(
-      '[SMART MEMORY] pre-ready-gc',
+      '[SMART MEMORY] pre-ready',
       JSON.stringify({
         rssMB: Math.round(memory.rss / 1024 / 1024),
         heapUsedMB: Math.round(memory.heapUsed / 1024 / 1024),

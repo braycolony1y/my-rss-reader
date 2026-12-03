@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 
 const MB = 1024 * 1024;
 export function readMemoryBudget({ read = readFileSync, memory = process.memoryUsage } = {}) {
@@ -35,15 +35,50 @@ export function boundedWorkerOptions(heapMB) {
     };
 }
 
-export function startServiceWatchdog() {
+export function startServiceWatchdog({ spawnHelper = spawn, notify = execFile } = {}) {
     const interval = Number(process.env.WATCHDOG_USEC) / 2000;
     if (!process.env.NOTIFY_SOCKET || !Number.isFinite(interval) || interval <= 0) return;
     if (process.env.WATCHDOG_PID && Number(process.env.WATCHDOG_PID) !== process.pid) return;
+
+    let helper;
+    const stopHelper = () => {
+        const child = helper;
+        helper = null;
+        child?.kill();
+    };
+    const helperFailed = message => {
+        console.warn('[WATCHDOG]', `Helper ${message}; falling back to systemd-notify`);
+        stopHelper();
+    };
+    try {
+        helper = spawnHelper('/bin/sh', ['-c', 'while IFS= read -r _; do /usr/bin/systemd-notify WATCHDOG=1; done'], {
+            stdio: ['pipe', 'ignore', 'inherit']
+        });
+        helper.once('error', error => { if (helper) helperFailed(error.message); });
+        helper.once('exit', (code, signal) => { if (helper) helperFailed(`exited (${signal || code})`); });
+        helper.stdin.on('error', error => { if (helper) helperFailed(error.message); });
+        helper.stdin.unref?.();
+        helper.unref();
+    } catch (error) {
+        helperFailed(error.message);
+    }
+
     // systemd handles recovery even when this event loop cannot run at all.
     const timer = setInterval(() => {
-        execFile('/usr/bin/systemd-notify', ['WATCHDOG=1'], { timeout: 5000 }, error => {
+        if (helper) {
+            helper.stdin.write('\n');
+            return;
+        }
+        notify('/usr/bin/systemd-notify', ['WATCHDOG=1'], { timeout: 5000 }, error => {
             if (error) console.warn('[WATCHDOG]', error.message);
         }).unref();
     }, Math.min(20000, interval));
     timer.unref();
+    const stop = () => {
+        clearInterval(timer);
+        stopHelper();
+        process.removeListener('exit', stop);
+    };
+    process.once('exit', stop);
+    return stop;
 }

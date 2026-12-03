@@ -9,7 +9,12 @@ export async function preparePrefilterCandidates({ db, articles, sources, metric
   if (!prefilterEnabled()) return articles;
   const store = await getPrefilterStore(db, metrics);
   const kept = [];
-  for (const original of articles) {
+  for (let index = 0; index < articles.length; index++) {
+    if (index > 0 && index % 200 === 0) {
+      await new Promise(resolve => setImmediate(resolve));
+      if (metrics) store.metrics = metrics;
+    }
+    const original = articles[index];
     const article = { ...original };
     evaluateCandidate(store, article, rawAllowedDestinations(article, sources));
     if (!fullyExcluded(article)) kept.push(article);
@@ -28,16 +33,25 @@ export function survivingArticles(articles) {
 export function survivingGroups(groups) {
   return groups.map(group => ({ ...group, articles: survivingArticles(group.articles) })).filter(group => group.articles.length);
 }
+function survivingCluster(cluster, rebuild) {
+  const original = [cluster, ...(cluster.relatedArticles || [])];
+  const kept = survivingArticles(original);
+  if (!kept.length) return null;
+  if (kept.length === original.length) return cluster;
+  const rebuilt = rebuild(kept, { validated: true, verification: cluster.verification });
+  return rebuilt ? { ...rebuilt, clusterId: cluster.clusterId } : null;
+}
 export function survivingClusters(clusters, rebuild) {
-  return clusters.flatMap(cluster => {
-    const original = [cluster, ...(cluster.relatedArticles || [])];
-    const kept = survivingArticles(original);
-    if (!kept.length) return [];
-    if (kept.length === original.length) return [cluster];
-    // Use the existing cluster builder; do not invent a new representative or score.
-    const rebuilt = rebuild(kept, { validated: true, verification: cluster.verification });
-    return rebuilt ? [{ ...rebuilt, clusterId: cluster.clusterId }] : [];
-  });
+  return clusters.map(cluster => survivingCluster(cluster, rebuild)).filter(Boolean);
+}
+export async function survivingClustersAsync(clusters, rebuild) {
+  const kept = [];
+  for (let index = 0; index < clusters.length; index++) {
+    if (index > 0 && index % 200 === 0) await new Promise(resolve => setImmediate(resolve));
+    const cluster = survivingCluster(clusters[index], rebuild);
+    if (cluster) kept.push(cluster);
+  }
+  return kept;
 }
 export function pruneReviewGroup(group) {
   group.articles = survivingArticles(group.articles || []);

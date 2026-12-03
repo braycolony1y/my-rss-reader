@@ -1,3 +1,4 @@
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { canonicalSmartCategory } from '../../utils/smart-destinations.js';
 import { clusterSmartCandidates } from '../clustering/execute.js';
 import { VALID_SMART_CATEGORIES } from '../config.js';
@@ -126,37 +127,49 @@ export function createSmartRefresh({ db, helpers, headers, getSources, getSettin
     let smartSources = [];
     const metrics = createSmartRefreshMetrics();
     let attemptedState = null;
+    const phases = {};
+    const eventLoopDelay = monitorEventLoopDelay({ resolution: 10 });
+    eventLoopDelay.enable();
 
     try {
       smartSources =
         await getSources();
 
+      let phaseStart = performance.now();
       let prepared = await prepareSmartCandidates({
         db, smartSources, getSettings, setStatus,
         getProgress: () => currentProgress, notify, metrics, options,
         isTargeted, targetCategory, startedAt, helpers, headers,
         setAttemptedState: value => { attemptedState = value; }
       });
+      phases.prepare = performance.now() - phaseStart;
       if (prepared.outcome) return prepared.outcome;
       let { candidates, existingClusters, storyIdRetentionClusters, ...configuration } = prepared;
       prepared = null;
+      await new Promise(resolve => setImmediate(resolve));
+      phaseStart = performance.now();
       let clustered = await clusterSmartCandidates({
         ...configuration, candidates, existingClusters, clusterWorkerFactory,
         metrics, notify, options
       });
+      phases.cluster = performance.now() - phaseStart;
+      await new Promise(resolve => setImmediate(resolve));
+      phaseStart = performance.now();
       let publicationPromise = resolveSmartCandidates({
         ...configuration, ...clustered, candidates, existingClusters,
         storyIdRetentionClusters, isTargeted, targetCategory, startedAt,
         db, notify, metrics
       });
-      // The resolve stage owns the input graphs now. Drop the orchestration
-      // references before its explicit collection.
+      // The resolve stage owns the input graphs now.
       candidates = null;
       existingClusters = null;
       storyIdRetentionClusters = null;
       clustered = null;
       let publication = await publicationPromise;
       publicationPromise = null;
+      phases.resolve = performance.now() - phaseStart;
+      await new Promise(resolve => setImmediate(resolve));
+      phaseStart = performance.now();
       let completionPromise = publishSmartSnapshot({
         ...configuration, ...publication, smartSources, db, notify,
         metrics, startedAt,
@@ -165,6 +178,7 @@ export function createSmartRefresh({ db, helpers, headers, getSources, getSettin
       publication = null;
       const completed = await completionPromise;
       completionPromise = null;
+      phases.publish = performance.now() - phaseStart;
 
       await setStatus(
         completed
@@ -228,6 +242,10 @@ export function createSmartRefresh({ db, helpers, headers, getSources, getSettin
       };
     } finally {
       await recordSmartRefreshMetrics(db, metrics);
+      eventLoopDelay.disable();
+      const ms = duration => duration == null ? 'n/a' : `${duration.toFixed(1)}ms`;
+      const maxDelay = eventLoopDelay.count ? eventLoopDelay.max / 1e6 : null;
+      console.log(`[SMART PHASES] prepare=${ms(phases.prepare)} cluster=${ms(phases.cluster)} resolve=${ms(phases.resolve)} publish=${ms(phases.publish)} maxEventLoopDelay=${ms(maxDelay)}`);
       if (refreshLeaseActive) {
         endSmartRefresh();
         refreshLeaseActive = false;
@@ -245,7 +263,7 @@ export function createSmartRefresh({ db, helpers, headers, getSources, getSettin
         }, idleMs);
       }
 
-      if (global.gc) {
+      if (process.env.SMART_FORCE_GC === '1' && typeof global.gc === 'function') {
         global.gc();
       }
     }

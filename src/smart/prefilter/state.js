@@ -2,6 +2,7 @@ import { systemLogMetadata } from './log-metadata.js';
 import { articleIdentity } from './identity.js';
 import { retiredReason, retireSavedReasons } from './retired-reasons.js';
 import { FILTER_VERSION, FILTER_STATE_KEY, SECTIONS, prefilterEnabled, evaluatePolicy } from './policy.js';
+import { stringifyArrayChunked } from '../persistence/stringify-chunked.js';
 
 const stores = new WeakMap();
 const loadingStores = new WeakMap();
@@ -66,8 +67,13 @@ async function loadPrefilterStore(db, metrics = null) {
   const store = { records, index, metrics, dirty: false, revision: 0, pendingWrite: Promise.resolve(), persist: () => {
     const write = store.pendingWrite.then(async () => {
       if (!store.dirty) return;
-      const revision = store.revision;
-      await db.put(FILTER_STATE_KEY, JSON.stringify({ filterVersion: FILTER_VERSION, records: [...records.values()].slice(-MAX_RECORDS) }));
+      let revision, recordsJson;
+      // Record objects can change while serialization yields. Retry before writing a mixed revision.
+      do {
+        revision = store.revision;
+        recordsJson = await stringifyArrayChunked([...records.values()].slice(-MAX_RECORDS));
+      } while (store.revision !== revision);
+      await db.put(FILTER_STATE_KEY, `{"filterVersion":${JSON.stringify(FILTER_VERSION)},"records":${recordsJson}}`);
       if (store.revision === revision) store.dirty = false;
     });
     store.pendingWrite = write.catch(() => {});

@@ -150,8 +150,7 @@ export function resolveReviewGroup(group, { vectorOf, config = RESOLVER_CONFIG }
   return { partitions, merges, componentCount: components.length };
 }
 
-/** Resolve every review group. Same result shape the publication stage reads. */
-export function resolveAmbiguousGroups(groups, options = {}) {
+function* resolveGroupBatches(groups, options) {
   const statistics = {
     ambiguousGroupsTotal: groups.length,
     ambiguousGroupsMerged: 0,
@@ -162,7 +161,9 @@ export function resolveAmbiguousGroups(groups, options = {}) {
     groupResults: []
   };
   const clusters = [];
-  for (const group of groups) {
+  for (let index = 0; index < groups.length; index++) {
+    if (index > 0 && index % 200 === 0) yield;
+    const group = groups[index];
     if (!group?.articles?.length) continue;
     const { partitions, merges, componentCount } = resolveReviewGroup(group, options);
     clusters.push(...partitions);
@@ -172,4 +173,22 @@ export function resolveAmbiguousGroups(groups, options = {}) {
     statistics.groupResults.push({ groupId: group.id, articleCount: group.articles.length, componentCount, merges });
   }
   return { clusters, ...statistics };
+}
+
+/** Resolve every review group. Same result shape the publication stage reads. */
+export function resolveAmbiguousGroups(groups, options = {}) {
+  const batches = resolveGroupBatches(groups, options);
+  let result = batches.next();
+  while (!result.done) result = batches.next();
+  return result.value;
+}
+
+export async function resolveAmbiguousGroupsAsync(groups, options = {}) {
+  const batches = resolveGroupBatches(groups, options);
+  let result = batches.next();
+  while (!result.done) {
+    await new Promise(resolve => setImmediate(resolve));
+    result = batches.next();
+  }
+  return result.value;
 }

@@ -1,6 +1,6 @@
 import { buildCluster, cleanStoredCluster } from '../clustering/cluster.js';
 import { sourceWorkView } from '../prefilter/source-work.js';
-import { preparePrefilterCandidates, prefilterConfiguration, hydrateStoredClusters, survivingClusters } from '../prefilter/boundaries.js';
+import { preparePrefilterCandidates, prefilterConfiguration, hydrateStoredClusters, survivingClustersAsync } from '../prefilter/boundaries.js';
 import { normalizeBlockedKeywordEntries, articleContentFilterMatches } from '../../filters/content-filter.js';
 import { storyMembers } from '../../articles/story-ranking.js';
 import { NormalizedSet, hasArticleState } from '../../utils/article-utils.js';
@@ -304,7 +304,10 @@ export async function prepareSmartCandidates({ db, smartSources, getSettings, se
     if (cleaned?.relatedArticles.length) {
       // Keep the stored lead in the snapshot so this gate cannot turn its coverage into new stories.
       contentFilteredClusters.push(cleaned);
-      for (const article of storyMembers(cleaned)) contentFilteredLinks.push(article.link, article.originalLink);
+      for (const article of storyMembers(cleaned)) {
+        if (article.link) contentFilteredLinks.push(article.link);
+        if (article.originalLink) contentFilteredLinks.push(article.originalLink);
+      }
     }
     else {
       clustersForClustering.push(cluster);
@@ -417,29 +420,7 @@ export async function prepareSmartCandidates({ db, smartSources, getSettings, se
     rawCandidateCountBeforeContentFilter -
     rawCandidates.length;
 
-  let previousRawArticles = (await db.get('smartClusteringInputs', { type: 'json', shared: true })) || (await db.get('smartRawArticles', { type: 'json', shared: true })) || [];
-
-  const previousRawArticleCountBeforeContentFilter =
-    previousRawArticles.length;
-
-  if (blockedKeywordEntries.length) {
-    previousRawArticles =
-      previousRawArticles.filter(
-        article =>
-          !articleIsContentFilteredForSmart(
-            article
-          )
-      );
-  }
-
-  const contentFilteredPreviousSmartCount =
-    previousRawArticleCountBeforeContentFilter -
-    previousRawArticles.length;
-
-  if (
-    contentFilteredSmartCandidateCount > 0 ||
-    contentFilteredPreviousSmartCount > 0
-  ) {
+  if (contentFilteredSmartCandidateCount > 0) {
     console.log(
       '[CONTENT FILTER] Smart heavy-work gate',
       JSON.stringify({
@@ -447,15 +428,16 @@ export async function prepareSmartCandidates({ db, smartSources, getSettings, se
           blockedKeywordEntries.length,
         currentSkipped:
           contentFilteredSmartCandidateCount,
-        previousSkipped:
-          contentFilteredPreviousSmartCount,
+        previousSkipped: 0,
         heavyCandidatesRemaining:
           rawCandidates.length
       })
     );
   }
   rawCandidates = await preparePrefilterCandidates({ db, articles: rawCandidates, sources: smartSources, metrics });
-  existingClusters = survivingClusters(await hydrateStoredClusters(db, existingClusters, smartSources), buildCluster);
+  existingClusters = await survivingClustersAsync(await hydrateStoredClusters(db, existingClusters, smartSources), buildCluster);
+  // Stored inputs may only have a key and hash. Compare them by key after filtering the current candidates.
+  let previousRawArticles = (await db.get('smartClusteringInputs', { type: 'json', shared: true })) || (await db.get('smartRawArticles', { type: 'json', shared: true })) || [];
   let previousArticleMap = new Map();
   for (const article of previousRawArticles) {
     if (article.articleKey) {
@@ -689,19 +671,16 @@ export async function prepareSmartCandidates({ db, smartSources, getSettings, se
   activeCandidates.clear();
   activeCandidates = null;
 
-  if (typeof global.gc === 'function') {
-    global.gc();
-    const memory = process.memoryUsage();
-    console.log(
-      '[SMART MEMORY] pre-clustering-release',
-      JSON.stringify({
-        rssMB: Math.round(memory.rss / 1024 / 1024),
-        heapUsedMB: Math.round(memory.heapUsed / 1024 / 1024),
-        heapTotalMB: Math.round(memory.heapTotal / 1024 / 1024),
-        cleanRebuild: clusterVersionChanged
-      })
-    );
-  }
+  const memory = process.memoryUsage();
+  console.log(
+    '[SMART MEMORY] pre-clustering-release',
+    JSON.stringify({
+      rssMB: Math.round(memory.rss / 1024 / 1024),
+      heapUsedMB: Math.round(memory.heapUsed / 1024 / 1024),
+      heapTotalMB: Math.round(memory.heapTotal / 1024 / 1024),
+      cleanRebuild: clusterVersionChanged
+    })
+  );
 
 
 return { candidates, existingClusters, contentFilteredClusters, storyIdRetentionClusters, sourceCounts, sourceErrors, successfulSourceCount, hiddenArticleCount, currentSignature, aiConfiguration, embeddingIdentity, clusterVersionChanged, storedClusterVersion, existingClusterCountBeforeRebuild, storedStoryRelationships };

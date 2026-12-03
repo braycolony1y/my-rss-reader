@@ -177,9 +177,12 @@ async function mapWithConcurrency(items, concurrency, mapper) {
 
 class NormalizedSet extends Set {
     constructor(iterable) {
-        super(iterable ? iterable.map(normalizeStateUrl) : []);
+        super(iterable ? iterable.map(normalizeStateUrl).filter(Boolean) : []);
     }
-    has(val) { return super.has(normalizeStateUrl(val)); }
+    has(val) {
+        const url = normalizeStateUrl(val);
+        return Boolean(url && super.has(url));
+    }
 }
 
 class NormalizedMap extends Map {
@@ -190,7 +193,10 @@ class NormalizedMap extends Map {
 }
 
 export function hasArticleState(state, article) {
-    return state.has(article.link) || Boolean(article.originalLink && article.originalLink !== article.link && state.has(article.originalLink));
+    return Boolean(
+        (article.link && state.has(article.link)) ||
+        (article.originalLink && article.originalLink !== article.link && state.has(article.originalLink))
+    );
 }
 
 export function getArticleState(index, article) {
