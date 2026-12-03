@@ -6,8 +6,9 @@ import { preparePrefilterCandidates, survivingArticles, survivingGroups } from '
 import { sourceWorkView } from '../src/smart/prefilter/source-work.js';
 import { articleIdentity } from '../src/smart/prefilter/identity.js';
 import { rawAllowedDestinations } from '../src/ranking/destinations.js';
-import { buildPublicationClusterSnapshot } from '../src/smart/clustering/publication-snapshot.js';
+import { buildPublicationClusterSnapshot, buildPublicationClusterSnapshotAsync } from '../src/smart/clustering/publication-snapshot.js';
 import { getArticleId } from '../src/smart/articles/identity.js';
+import { createYielder } from '../src/utils/yield-budget.js';
 
 const allowedDestinations = (article, sources) => filterDestinations(article, rawAllowedDestinations(article, sources));
 let serial = 0;
@@ -148,6 +149,38 @@ test('early source gate excludes only Smart-specific work and preserves raw entr
   const mixed = await sourceWorkView(dbFixture(), [{ articles: [article('95% doanh nghiệp Việt dùng AI')] }], [{ url: 'https://fixture.test/rss', category: 'tech' }]);
   assert.equal(mixed[0].articles.length, 1); // still needs Global shared work
   assert.deepEqual(allowedDestinations(mixed[0].articles[0], [{ url:'https://fixture.test/rss',category:'tech' }]), ['tech_global']);
+});
+
+test('a yielding publication snapshot keeps its prefilter decisions when source work adds an exclusion', async t => {
+  const store = await getPrefilterStore(dbFixture());
+  const candidate = article('95% doanh nghiệp Việt dùng AI');
+  evaluateCandidate(store, candidate, [news], () => ({ status: 'keep', final: false }));
+  candidate.smartTopPrefilterSections = [tech];
+  const grouped = { ...candidate }, stored = { ...candidate };
+  const previous = article('Previous coverage', { clusterId: 'previous', relatedArticles: [stored] });
+  const fixture = {
+    candidates: [candidate], autoMergedClusters: [{ articles: [grouped] }],
+    reviewedClusters: [], reviewGroups: [], existingClusters: [previous], storyIdRetentionClusters: []
+  };
+  const yielder = createYielder({ budgetMs: 0 });
+  const { maybeYield } = yielder;
+  let update;
+  t.mock.method(yielder, 'maybeYield', label => {
+    if (label === 'filterArticles' && !update) {
+      update = new Promise(resolve => setImmediate(resolve)).then(() => {
+        evaluateCandidate(store, { ...candidate }, [tech]);
+      });
+    }
+    return maybeYield(label);
+  });
+
+  const snapshot = await buildPublicationClusterSnapshotAsync(fixture, yielder);
+  assert.ok(update);
+  await update;
+  assert.equal(fullyExcluded(candidate), true);
+  assert.deepEqual(snapshot.currentLinks, new Set([candidate.link]));
+  assert.deepEqual(snapshot.clusters.map(cluster => cluster.link), [candidate.link]);
+  for (const row of [grouped, candidate, stored]) assert.equal(row.smartTopPrefilter[tech], undefined);
 });
 
 test('concurrent readers share one authoritative store and ordered writes preserve new decisions', async () => {

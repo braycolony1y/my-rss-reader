@@ -37,7 +37,11 @@ export async function loadEmbeddingSubset(filename, keys, importEntries) {
     let entries = 0, matched = 0;
     for await (const { key, encodedJson } of embeddingEntries(filename)) {
         entries++;
-        if (keys.has(key)) { importEntries({ [key]: JSON.parse(encodedJson) }); matched++; }
+        if (keys.has(key)) {
+            const pending = importEntries({ [key]: JSON.parse(encodedJson) });
+            if (pending) await pending;
+            matched++;
+        }
     }
     return { entries, matched };
 }

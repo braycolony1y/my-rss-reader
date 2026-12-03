@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { decodeHTML } from 'entities';
+import { runSynchronously } from '../utils/yield-budget.js';
 
 export const storyText = value => decodeHTML(String(value || '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
 export const storyMembers = cluster => [cluster, ...(cluster.relatedArticles || [])];
@@ -49,16 +50,26 @@ export function rankStory(articles, tab = '', now = Date.now(), editorial = null
 
 // Only inherit an identity once when a previous cluster splits. When events
 // merge, the largest overlapping identity wins; the revision still invalidates prose.
-export function retainStoryIds(clusters, previous) {
+export function* retainStoryIdSteps(clusters, previous) {
     const byLink = new Map();
-    for (const old of previous) if (old.clusterId) for (const member of storyMembers(old)) byLink.set(member.link, old.clusterId);
+    for (const old of previous) {
+        if (old.clusterId) for (const member of storyMembers(old)) {
+            byLink.set(member.link, old.clusterId);
+            yield 'indexPreviousStoryIds';
+        }
+    }
     const claimed = new Set();
-    return clusters.map(cluster => {
+    const retained = [];
+    for (const cluster of clusters) {
         const counts = new Map();
         for (const member of storyMembers(cluster)) { const id = byLink.get(member.link); if (id) counts.set(id, (counts.get(id) || 0) + 1); }
         const match = [...counts].sort((a,b) => b[1]-a[1] || a[0].localeCompare(b[0])).find(([id]) => !claimed.has(id));
         const clusterId = match?.[0] || cluster.clusterId;
         claimed.add(clusterId);
-        return { ...cluster, clusterId };
-    });
+        retained.push({ ...cluster, clusterId });
+        yield 'retainStoryIds';
+    }
+    return retained;
 }
+
+export const retainStoryIds = (clusters, previous) => runSynchronously(retainStoryIdSteps(clusters, previous));

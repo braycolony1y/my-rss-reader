@@ -3,6 +3,7 @@ import { rawAllowedDestinations } from '../../ranking/destinations.js';
 import { FILTER_VERSION, prefilterEnabled } from './policy.js';
 import { FILTER_POLICY_REVISION } from './retired-reasons.js';
 import { getPrefilterStore, evaluateCandidate, fullyExcluded, stampDecisions } from './state.js';
+import { runYielding } from '../../utils/yield-budget.js';
 
 export const prefilterConfiguration = () => prefilterEnabled() ? [FILTER_VERSION, FILTER_POLICY_REVISION] : [];
 export async function preparePrefilterCandidates({ db, articles, sources, metrics }) {
@@ -26,16 +27,29 @@ export async function preparePrefilterCandidates({ db, articles, sources, metric
   await store.persist();
   return kept;
 }
-export function survivingArticles(articles) {
+export function survivingArticles(articles, decisions) {
   if (!prefilterEnabled()) return articles;
-  return articles.filter(article => !fullyExcluded(article)).map(stampDecisions);
+  return articles.filter(article => !fullyExcluded(article, decisions)).map(article => stampDecisions(article, decisions));
+}
+export function* survivingArticleSteps(articles, decisions) {
+  if (!prefilterEnabled()) return articles;
+  const kept = [];
+  for (const article of articles) {
+    if (!fullyExcluded(article, decisions)) kept.push(article);
+    yield 'filterArticles';
+  }
+  for (const article of kept) {
+    stampDecisions(article, decisions);
+    yield 'stampArticleDecisions';
+  }
+  return kept;
 }
 export function survivingGroups(groups) {
   return groups.map(group => ({ ...group, articles: survivingArticles(group.articles) })).filter(group => group.articles.length);
 }
-function survivingCluster(cluster, rebuild) {
+function survivingCluster(cluster, rebuild, decisions) {
   const original = [cluster, ...(cluster.relatedArticles || [])];
-  const kept = survivingArticles(original);
+  const kept = survivingArticles(original, decisions);
   if (!kept.length) return null;
   if (kept.length === original.length) return cluster;
   const rebuilt = rebuild(kept, { validated: true, verification: cluster.verification });
@@ -44,19 +58,22 @@ function survivingCluster(cluster, rebuild) {
 export function survivingClusters(clusters, rebuild) {
   return clusters.map(cluster => survivingCluster(cluster, rebuild)).filter(Boolean);
 }
-export async function survivingClustersAsync(clusters, rebuild) {
+export function* survivingClusterSteps(clusters, rebuild, decisions) {
   const kept = [];
-  for (let index = 0; index < clusters.length; index++) {
-    if (index > 0 && index % 200 === 0) await new Promise(resolve => setImmediate(resolve));
-    const cluster = survivingCluster(clusters[index], rebuild);
+  for (const original of clusters) {
+    const cluster = survivingCluster(original, rebuild, decisions);
     if (cluster) kept.push(cluster);
+    yield 'filterClusters';
   }
   return kept;
+}
+export function survivingClustersAsync(clusters, rebuild, yielder) {
+  return runYielding(survivingClusterSteps(clusters, rebuild), yielder);
 }
 export function pruneReviewGroup(group) {
   group.articles = survivingArticles(group.articles || []);
   if (group.reviewUniverse) group.reviewUniverse = survivingArticles(group.reviewUniverse);
-  if (group.deferredComponents) group.deferredComponents = group.deferredComponents.map(survivingArticles).filter(items => items.length);
+  if (group.deferredComponents) group.deferredComponents = group.deferredComponents.map(articles => survivingArticles(articles)).filter(items => items.length);
   return group;
 }
 

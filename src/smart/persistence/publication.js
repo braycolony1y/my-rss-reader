@@ -4,12 +4,14 @@ import { SMART_CLUSTER_VERSION, SMART_NEWS_CLUSTER_CONFIG } from '../config.js';
 import { toVietnamIso } from '../dates/publication-time.js';
 import { putManySafe } from './smart-state.js';
 import { stringifyArrayChunked } from './stringify-chunked.js';
+import { createYielder } from '../../utils/yield-budget.js';
 
 export async function publishSmartSnapshot(context) {
   let { clusters, currentLinks, storyRelationshipsForSnapshot, candidateCountForCompleted, autoMergedClusterCountForCompleted, smartClusteringInputsJson, reviewResult, ambiguousGroupCount, smartSources, db, notify, metrics, embeddingIdentity, currentSignature, aiConfiguration, startedAt, sourceCounts, successfulSourceCount, sourceErrors, hiddenArticleCount, getProgress } = context;
   context = null;
   let autoMergedClusters = null, reviewGroups = null, candidates = null, storyIdRetentionClusters = null, existingClusters = null, finalSnapshot = null;
-  clusters = await survivingClustersAsync(clusters, buildCluster);
+  const yielder = createYielder();
+  clusters = await survivingClustersAsync(clusters, buildCluster, yielder);
 
   {
     const memory = process.memoryUsage();
@@ -36,21 +38,19 @@ export async function publishSmartSnapshot(context) {
       progressive: false
     }
   );
-  await putManySafe(
-    db,
-    {
+  const relationshipHeader = JSON.stringify({
+    algorithmVersion: SMART_CLUSTER_VERSION,
+    updatedAt: toVietnamIso(Date.now()),
+    groups: []
+  });
+  const values = {
       smartEmbeddingIdentity: embeddingIdentity,
       smartClusteringFailedAttempt: 'null',
       smartDeferredReviewGroups:
-        JSON.stringify({
-          algorithmVersion: SMART_CLUSTER_VERSION,
-          updatedAt: toVietnamIso(Date.now()),
-          groups: [],
-          relationships: storyRelationshipsForSnapshot
-        }),
+        `${relationshipHeader.slice(0, -1)},"relationships":${await stringifyArrayChunked(storyRelationshipsForSnapshot, undefined, yielder)}}`,
       smartClusteringInputs:
         smartClusteringInputsJson,
-      smartClusters: await stringifyArrayChunked(clusters),
+      smartClusters: await stringifyArrayChunked(clusters, undefined, yielder),
 
       /*
        * Timestamp/snapshot identifier for this saved result.
@@ -91,19 +91,22 @@ export async function publishSmartSnapshot(context) {
         }),
 
       smartCandidateLinks:
-        JSON.stringify(
-          [...currentLinks].sort()
-        ),
+        await stringifyArrayChunked([...currentLinks].sort(), undefined, yielder),
 
       smartCandidateSignature:
         currentSignature,
 
       smartAiConfig:
         aiConfiguration
-    },
+  };
+  // SQLite's worker message serializes these strings on the sending thread.
+  await yielder.maybeYield('preparePublishPayload', true);
+  await putManySafe(
+    db,
+    values,
     {
-      allowLargeReduction:
-        true
+      allowLargeReduction: true,
+      transferJsonKeys: ['smartClusters']
     }
   );
 

@@ -1,109 +1,66 @@
-import { survivingArticles, survivingGroups, survivingClusters } from '../prefilter/boundaries.js';
-import { retainStoryIds } from '../../articles/story-ranking.js';
+import { survivingArticleSteps, survivingClusterSteps } from '../prefilter/boundaries.js';
+import { capturePrefilterDecisions } from '../prefilter/state.js';
+import { retainStoryIdSteps } from '../../articles/story-ranking.js';
 import { getArticleId, stableId } from '../articles/identity.js';
 import { detectArticleLanguage } from '../articles/language.js';
 import { DAY_MS, HOUR_MS } from '../config.js';
-import { parsePublishedTimestamp, safeDate } from '../dates/publication-time.js';
+import { parsePublishedTimestamp } from '../dates/publication-time.js';
 import { hostFromUrl } from '../sources/identity.js';
 import { buildCluster, cleanStoredCluster } from './cluster.js';
-import { attachBroaderStoryMetadata } from './relationships.js';
-import { integrateIncrementalReviews } from './review-groups.js';
+import { attachBroaderStorySteps } from './relationships.js';
+import { integrateReviewSteps } from './review-groups.js';
+import { runSynchronously, runYielding } from '../../utils/yield-budget.js';
 
-function assertEveryCandidateAppearsExactlyOnce(
-  candidates,
-  rawGroups
-) {
-  const expectedIds =
-    new Set(
-      candidates.map(
-        getArticleId
-      )
-    );
-
+function* assertCandidateMembership(candidates, rawGroups) {
+  const expectedIds = new Set();
   const seenIds = new Set();
-
+  for (const article of candidates) {
+    expectedIds.add(getArticleId(article));
+    yield 'indexCandidates';
+  }
   for (const group of rawGroups) {
-    if (
-      !group ||
-      !Array.isArray(
-        group.articles
-      ) ||
-      !group.articles.length
-    ) {
-      throw new Error(
-        'Invariant failed: empty raw group'
-      );
+    if (!group || !Array.isArray(group.articles) || !group.articles.length) {
+      throw new Error('Invariant failed: empty raw group');
     }
-
-    for (
-      const article
-      of group.articles
-    ) {
-      const id =
-        getArticleId(article);
-
-      if (!expectedIds.has(id)) {
-        throw new Error(
-          `Invariant failed: unexpected article ${id}`
-        );
-      }
-
-      if (seenIds.has(id)) {
-        throw new Error(
-          `Invariant failed: duplicate article ${id}`
-        );
-      }
-
+    for (const article of group.articles) {
+      const id = getArticleId(article);
+      if (!expectedIds.has(id)) throw new Error(`Invariant failed: unexpected article ${id}`);
+      if (seenIds.has(id)) throw new Error(`Invariant failed: duplicate article ${id}`);
       seenIds.add(id);
+      yield 'validateRawGroups';
     }
   }
 
-  const missing =
-    [...expectedIds].filter(
-      id => !seenIds.has(id)
-    );
-
-  if (missing.length) {
-    throw new Error(
-      `Invariant failed: missing ${missing.length} article(s): ${missing.slice(0, 5).join(', ')}`
-    );
+  let missing = 0;
+  const examples = [];
+  for (const id of expectedIds) {
+    if (!seenIds.has(id)) {
+      missing++;
+      if (examples.length < 5) examples.push(id);
+    }
+    yield 'checkMissingCandidates';
   }
+  if (missing) throw new Error(`Invariant failed: missing ${missing} article(s): ${examples.join(', ')}`);
 }
 
 function getClusterArticleLinks(cluster) {
-  return new Set(
-    [
-      cluster?.link,
-      ...(Array.isArray(
-        cluster?.relatedArticles
-      )
-        ? cluster.relatedArticles.map(
-          article =>
-            article.link
-        )
-        : [])
-    ].filter(Boolean)
-  );
+  return new Set([cluster?.link, ...(Array.isArray(cluster?.relatedArticles)
+    ? cluster.relatedArticles.map(article => article.link)
+    : [])].filter(Boolean));
 }
 
 function getLatestClusterCoverageTime(cluster) {
-  const times = [
-    cluster?.pubDate,
-    ...(Array.isArray(cluster?.relatedArticles)
-      ? cluster.relatedArticles.map(
-        article => article.pubDate
-      )
-      : [])
-  ]
-    .map(parsePublishedTimestamp)
-    .filter(Number.isFinite);
-
-  return times.length
-    ? Math.max(...times)
-    : NaN;
+  let latest = parsePublishedTimestamp(cluster?.pubDate);
+  if (Array.isArray(cluster?.relatedArticles)) {
+    for (const article of cluster.relatedArticles) {
+      const timestamp = parsePublishedTimestamp(article.pubDate);
+      if (Number.isFinite(timestamp)) latest = Number.isFinite(latest) ? Math.max(latest, timestamp) : timestamp;
+    }
+  }
+  return Number.isFinite(latest) ? latest : NaN;
 }
 
-function buildPublicationClusterSnapshot({
+function* buildPublicationClusterSteps({
   candidates,
   autoMergedClusters,
   reviewedClusters,
@@ -116,149 +73,121 @@ function buildPublicationClusterSnapshot({
   storyIdRetentionClusters,
   storyRelationships = []
 }) {
-  const rawGroups = survivingGroups(integrateIncrementalReviews(
-    autoMergedClusters,
-    reviewedClusters,
-    reviewGroups
-  ));
-  candidates = survivingArticles(candidates);
-  existingClusters = survivingClusters(existingClusters, buildCluster);
+  const decisions = capturePrefilterDecisions();
+  const integrated = yield* integrateReviewSteps(autoMergedClusters, reviewedClusters, reviewGroups);
+  const rawGroups = [];
+  for (const group of integrated) {
+    const articles = yield* survivingArticleSteps(group.articles, decisions);
+    if (articles.length) rawGroups.push({ ...group, articles });
+    yield 'filterGroups';
+  }
+  candidates = yield* survivingArticleSteps(candidates, decisions);
+  existingClusters = yield* survivingClusterSteps(existingClusters, buildCluster, decisions);
+  yield* assertCandidateMembership(candidates, rawGroups);
 
-  assertEveryCandidateAppearsExactlyOnce(
-    candidates,
-    rawGroups
-  );
+  const newClusters = [];
+  for (const group of rawGroups) {
+    const cluster = buildCluster(group.articles, { validated: true, verification: group.verification });
+    if (cluster) newClusters.push(cluster);
+    yield 'buildClusters';
+  }
+  const currentLinks = new Set();
+  for (const article of candidates) {
+    currentLinks.add(article.link);
+    yield 'indexCandidateLinks';
+  }
 
-  const newClusters = rawGroups
-    .map(group =>
-      buildCluster(
-        group.articles,
-        {
-          validated: true,
-          verification: group.verification
-        }
-      )
-    )
-    .filter(Boolean);
-
-  const currentLinks = new Set(
-    candidates.map(article => article.link)
-  );
   const sevenDaysAgo = Date.now() - 7 * DAY_MS;
-
-  const untouchedOldClusters =
-    [...(clusterVersionChanged ? [] : existingClusters), ...contentFilteredClusters]
-      .filter(cluster => {
-        const links = getClusterArticleLinks(cluster);
-
-        // Candidate identity wins before targeted-category preservation.
-        if ([...links].some(link => currentLinks.has(link))) {
-          return false;
-        }
-
-        if (
-          isTargeted &&
-          targetCategory &&
-          cluster.smartCategory !== targetCategory
-        ) {
-          return true;
-        }
-
-        const latestCoverageAt =
-          getLatestClusterCoverageTime(cluster);
-        return (
-          Number.isFinite(latestCoverageAt) &&
-          latestCoverageAt >= sevenDaysAgo
-        );
-      })
-      // This repair pass is for retained historical clusters. Newly built
-      // groups have already passed the current membership invariant.
-      .map(cleanStoredCluster)
-      .filter(Boolean);
-
-  let clusters = [
-    ...untouchedOldClusters,
-    ...newClusters
-  ];
-
-  clusters.sort(
-    (left, right) =>
-      Number(right.hotness || 0) -
-        Number(left.hotness || 0) ||
-      Number(right.sourceWeight || 1) -
-        Number(left.sourceWeight || 1) ||
-      safeDate(right.pubDate) -
-        safeDate(left.pubDate)
-  );
-
-  clusters = retainStoryIds(
-    clusters,
-    storyIdRetentionClusters
-  );
-
-  const activeRelationshipArticleIds = new Set(
-    clusters.flatMap(cluster =>
-      [cluster, ...(cluster.relatedArticles || [])]
-        .map(getArticleId)
-    )
-  );
-
-  const activeRelationships = storyRelationships.filter(
-    relationship =>
-      (relationship.leftArticleIds || []).some(
-        articleId => activeRelationshipArticleIds.has(articleId)
-      ) &&
-      (relationship.rightArticleIds || []).some(
-        articleId => activeRelationshipArticleIds.has(articleId)
-      )
-  );
-
-  clusters = attachBroaderStoryMetadata(
-    clusters,
-    activeRelationships
-  );
-
-  for (const cluster of clusters) {
-    if (cluster) delete cluster._vec;
-    if (Array.isArray(cluster?.relatedArticles)) {
-      for (const article of cluster.relatedArticles) {
-        delete article._vec;
+  const untouched = [];
+  for (const source of [clusterVersionChanged ? [] : existingClusters, contentFilteredClusters]) {
+    for (const cluster of source) {
+      yield 'selectOldClusters';
+      if (cluster?.link && currentLinks.has(cluster.link)) continue;
+      if (Array.isArray(cluster?.relatedArticles) &&
+          cluster.relatedArticles.some(article => article.link && currentLinks.has(article.link))) continue;
+      if (isTargeted && targetCategory && cluster.smartCategory !== targetCategory) {
+        untouched.push(cluster);
+        continue;
       }
+      const at = getLatestClusterCoverageTime(cluster);
+      if (Number.isFinite(at) && at >= sevenDaysAgo) untouched.push(cluster);
     }
   }
 
-  const publishedCounts = new Map();
-  for (const cluster of clusters) {
-    for (const article of [
-      cluster,
-      ...(cluster.relatedArticles || [])
-    ]) {
-      const id = getArticleId(article);
-      publishedCounts.set(
-        id,
-        (publishedCounts.get(id) || 0) + 1
-      );
-    }
+  let clusters = [];
+  for (const cluster of untouched) {
+    const cleaned = cleanStoredCluster(cluster);
+    if (cleaned) clusters.push(cleaned);
+    yield 'repairOldClusters';
+  }
+  for (const cluster of newClusters) {
+    clusters.push(cluster);
+    yield 'appendNewClusters';
   }
 
-  if (
-    candidates.some(
-      article =>
-        publishedCounts.get(getArticleId(article)) !== 1
-    ) ||
-    [...publishedCounts.values()].some(count => count !== 1)
-  ) {
-    throw new Error(
-      'Final clustering snapshot failed membership validation; previous state retained.'
-    );
+  // Preserve the native stable sort and its fallback for unparseable dates,
+  // while avoiding repeated timestamp parsing in the comparator.
+  const dates = new Map();
+  for (const { pubDate } of clusters) {
+    if (!dates.has(pubDate)) dates.set(pubDate, parsePublishedTimestamp(pubDate));
+    yield 'parseClusterSortDates';
   }
-
-  return {
-    clusters,
-    currentLinks,
-    storyRelationships: activeRelationships
+  const sortDate = value => {
+    const date = dates.get(value);
+    return Number.isFinite(date) && date > 0 ? date : Date.now();
   };
+  yield 'parseClusterSortDates';
+  clusters.sort((left, right) =>
+    Number(right.hotness || 0) - Number(left.hotness || 0) ||
+    Number(right.sourceWeight || 1) - Number(left.sourceWeight || 1) ||
+    sortDate(right.pubDate) - sortDate(left.pubDate)
+  );
+  yield 'sortClusters';
+
+  clusters = yield* retainStoryIdSteps(clusters, storyIdRetentionClusters);
+  const activeRelationships = [];
+  if (storyRelationships.length) {
+    const activeIds = new Set();
+    for (const cluster of clusters) {
+      activeIds.add(getArticleId(cluster));
+      for (const article of cluster.relatedArticles || []) {
+        activeIds.add(getArticleId(article));
+        yield 'indexRelationshipArticles';
+      }
+      yield 'indexRelationshipArticles';
+    }
+    for (const relationship of storyRelationships) {
+      if ((relationship.leftArticleIds || []).some(id => activeIds.has(id)) &&
+          (relationship.rightArticleIds || []).some(id => activeIds.has(id))) {
+        activeRelationships.push(relationship);
+      }
+      yield 'filterRelationships';
+    }
+  }
+
+  clusters = yield* attachBroaderStorySteps(clusters, activeRelationships);
+
+  const publishedIds = new Set();
+  const membershipError = () => new Error('Final clustering snapshot failed membership validation; previous state retained.');
+  for (const cluster of clusters) {
+    for (const article of [cluster, ...(cluster.relatedArticles || [])]) {
+      delete article._vec;
+      const id = getArticleId(article);
+      if (publishedIds.has(id)) throw membershipError();
+      publishedIds.add(id);
+      yield 'indexPublishedArticles';
+    }
+  }
+  for (const article of candidates) {
+    if (!publishedIds.has(getArticleId(article))) throw membershipError();
+    yield 'validatePublishedCandidates';
+  }
+
+  return { clusters, currentLinks, storyRelationships: activeRelationships };
 }
+
+const buildPublicationClusterSnapshot = options => runSynchronously(buildPublicationClusterSteps(options));
+const buildPublicationClusterSnapshotAsync = (options, yielder) => runYielding(buildPublicationClusterSteps(options), yielder);
 
 function isActiveCluster(cluster, now = Date.now()) {
   const latestCoverageAt =
@@ -345,4 +274,4 @@ function extractActiveClusterArticles(
   );
 }
 
-export { buildPublicationClusterSnapshot, isActiveCluster, extractActiveClusterArticles };
+export { buildPublicationClusterSnapshot, buildPublicationClusterSnapshotAsync, isActiveCluster, extractActiveClusterArticles };

@@ -31,3 +31,23 @@ test('Smart metadata and rank updates preserve corpus files and recover through 
         assert.equal(await restarted.get('topStoriesState'),'{"rank":2}');
     } finally {process.chdir(previous);await fs.rm(directory,{recursive:true,force:true});}
 });
+
+test('SQLite preserves chunked snapshot text and rolls back all keys on an invalid snapshot', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rss-smart-transfer-'));
+    const db = createDatabaseStore({ root }).env.RSS_DATA;
+    try {
+        const article = { link: 'https://example.test/utf8', title: 'Tiếng Việt', content: '' };
+        const prefixLength = JSON.stringify([article]).length - 3;
+        article.content = 'x'.repeat(256 * 1024 - prefixLength - 1) + '🪁 Cà Mau 漢字';
+        const smartClusters = JSON.stringify([article]);
+        const options = { transferJsonKeys: ['smartClusters'] };
+        await db.putMany({ smartClusterVersion: 'old', smartClusters }, options);
+        assert.deepEqual(await db.get('smartClusters', { type: 'json' }), [article]);
+        await assert.rejects(db.putMany({ smartClusterVersion: 'new', smartClusters: '{' }, options), /not a valid array/);
+        assert.equal(await db.get('smartClusterVersion'), 'old');
+        assert.deepEqual(await db.get('smartClusters', { type: 'json' }), [article]);
+    } finally {
+        await db.close();
+        await fs.rm(root, { recursive: true, force: true });
+    }
+});

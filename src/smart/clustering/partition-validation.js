@@ -2,6 +2,7 @@ import { getArticleId } from '../articles/identity.js';
 import { detectEventConflicts } from './event-evidence.js';
 import { cosineSimilarity, classifyE5Match, MatchDecision, isAiRecoveryReviewCandidate } from './similarity.js';
 import { tokenOverlapCount, tokenSimilarity } from '../text/normalize.js';
+import { runSynchronously } from '../../utils/yield-budget.js';
 
 // Structural checks applied to any proposed multi-article cluster: no hard event
 // conflict between members and every member reachable through eligible pairs.
@@ -68,17 +69,15 @@ function pairEligibleForVerifiedCluster(
   );
 }
 
-function postValidatePartition(
+function* validatePartitionSteps(
   result,
   articles
 ) {
-  const articleById =
-    new Map(
-      articles.map(article => [
-        getArticleId(article),
-        article
-      ])
-    );
+  const articleById = new Map();
+  for (const article of articles) {
+    articleById.set(getArticleId(article), article);
+    yield 'indexPartitionArticles';
+  }
 
   for (const cluster of result.clusters) {
     const clusterArticles =
@@ -117,6 +116,7 @@ function postValidatePartition(
             clusterArticles[left],
             clusterArticles[right]
           );
+        yield 'validatePartitionConflicts';
 
         if (
           conflicts.hasHardConflict
@@ -156,6 +156,7 @@ function postValidatePartition(
           visited.add(candidate);
           queue.push(candidate);
         }
+        yield 'validatePartitionConnectivity';
       }
     }
 
@@ -170,4 +171,6 @@ function postValidatePartition(
   return true;
 }
 
-export { pairEligibleForVerifiedCluster, postValidatePartition };
+const postValidatePartition = (result, articles) => runSynchronously(validatePartitionSteps(result, articles));
+
+export { pairEligibleForVerifiedCluster, postValidatePartition, validatePartitionSteps };

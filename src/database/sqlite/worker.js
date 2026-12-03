@@ -66,7 +66,10 @@ async function dispatch(action,args,{ phases, keys }) {
         try{
             const changed = measurePhase(phases,'commit',()=>{
                 const changed = [];
-                for (const [key,value] of Object.entries(args.changes)) {
+                for (const [key,encoded] of Object.entries(args.changes)) {
+                    const value = args.transferJsonKeys?.includes(key)
+                        ? Buffer.concat(encoded).toString('utf8')
+                        : encoded;
                     if (repository.write(key,value,args.options,keys)) changed.push(key);
                 }
                 return changed;

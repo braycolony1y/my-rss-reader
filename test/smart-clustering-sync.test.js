@@ -134,6 +134,11 @@ test('A/B/P/Q/R/S refresh, deterministic resolution, failure retention and expli
     assert.equal(result.metrics.newArticles, 0);
     const gate = log.mock.calls.find(call => call.arguments[0] === '[CONTENT FILTER] Smart heavy-work gate');
     assert.equal(JSON.parse(gate.arguments[1]).previousSkipped, 0);
+    const steps = log.mock.calls.map(call => call.arguments[0]).filter(line =>
+      typeof line === 'string' && line.startsWith('[SMART RESOLVE STEPS]')
+    );
+    assert.equal(steps.length, 1);
+    assert.match(steps[0], /rebind=.*reviewPrep=.*warm=.*prune=.*resolver=.*relationships=.*snapshot=.*inputs=.*longestSync=\w+:[\d.]+ms$/);
   } finally {
     global.fetch=oldFetch;
     if(oldWebEnabled===undefined)delete process.env.GEMINI_WEB_ENABLED;else process.env.GEMINI_WEB_ENABLED=oldWebEnabled;

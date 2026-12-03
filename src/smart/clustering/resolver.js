@@ -20,10 +20,11 @@ import { detectArticleLanguage } from '../articles/language.js';
 import { SMART_NEWS_CLUSTER_CONFIG, HOUR_MS } from '../config.js';
 import { parsePublishedTimestamp } from '../dates/publication-time.js';
 import { detectEventConflicts } from './event-evidence.js';
-import { postValidatePartition } from './partition-validation.js';
+import { validatePartitionSteps } from './partition-validation.js';
 import { deferredReviewPartitions } from './review-groups.js';
 import { extractEvidence, BROAD_PLACES } from './resolver-evidence.js';
 import { cosineSimilarity } from './similarity.js';
+import { runSynchronously, runYielding } from '../../utils/yield-budget.js';
 
 export const RESOLVER_CONFIG = Object.freeze({
   cosineMargin: 0.02,
@@ -92,9 +93,14 @@ function sampleOf(articles, size) {
  * @returns {{ partitions:object[], merges:object[], componentCount:number }}
  *   partitions: resolved groups in the same shape the publication step has always consumed.
  */
-export function resolveReviewGroup(group, { vectorOf, config = RESOLVER_CONFIG } = {}) {
+function* resolveReviewGroupSteps(group, { vectorOf, config = RESOLVER_CONFIG } = {}) {
   const components = deferredReviewPartitions(group, 'resolver').map(partition => partition.articles);
-  const samples = components.map(articles => sampleOf(articles, config.sampleArticles));
+  yield 'partitionReviewComponents';
+  const samples = [];
+  for (const articles of components) {
+    samples.push(sampleOf(articles, config.sampleArticles));
+    yield 'sampleReviewComponents';
+  }
 
   const links = [];
   for (let i = 0; i < components.length; i++) {
@@ -104,26 +110,43 @@ export function resolveReviewGroup(group, { vectorOf, config = RESOLVER_CONFIG }
         for (const right of samples[j]) {
           const score = scorePair(left, right, { vectorOf, config });
           if (score.merge && (!best || score.points > best.points || (score.points === best.points && score.cosine > best.cosine))) best = score;
+          yield 'scoreReviewPairs';
         }
       }
       if (best) links.push({ i, j, ...best });
     }
   }
   links.sort((x, y) => y.points - x.points || y.cosine - x.cosine || x.i - y.i || x.j - y.j);
+  yield 'sortReviewLinks';
 
   const owner = components.map((_, index) => index);       // component -> cluster id
   const members = new Map(components.map((_, index) => [index, [index]]));
   const merges = [];
   for (const link of links) {
+    yield 'mergeReviewLinks';
     const ci = owner[link.i], cj = owner[link.j];
     if (ci === cj) continue;
     const left = members.get(ci), right = members.get(cj);
     const articles = [...left, ...right].flatMap(index => components[index]);
     if (articles.length > config.maxClusterArticles) continue;
     // Every sampled cross pair must be free of hard conflicts, not just the linking pair.
-    const conflicted = left.some(x => right.some(y => samples[x].some(a => samples[y].some(b => detectEventConflicts(a, b).hasHardConflict))));
+    let conflicted = false;
+    conflictCheck:
+    for (const x of left) {
+      for (const y of right) {
+        for (const a of samples[x]) {
+          for (const b of samples[y]) {
+            yield 'checkMergeConflicts';
+            if (detectEventConflicts(a, b).hasHardConflict) {
+              conflicted = true;
+              break conflictCheck;
+            }
+          }
+        }
+      }
+    }
     if (conflicted) continue;
-    if (!postValidatePartition({ clusters: [{ articleIds: articles.map(getArticleId) }] }, articles)) continue;
+    if (!(yield* validatePartitionSteps({ clusters: [{ articleIds: articles.map(getArticleId) }] }, articles))) continue;
     for (const index of right) owner[index] = ci;
     members.set(ci, [...left, ...right]);
     members.delete(cj);
@@ -133,6 +156,7 @@ export function resolveReviewGroup(group, { vectorOf, config = RESOLVER_CONFIG }
 
   const partitions = [];
   for (const indexes of members.values()) {
+    yield 'buildReviewPartitions';
     const articles = indexes.flatMap(index => components[index]);
     const merged = indexes.length > 1;
     // A group that is not a full repartition only needs its changes: untouched components stay as published.
@@ -150,6 +174,9 @@ export function resolveReviewGroup(group, { vectorOf, config = RESOLVER_CONFIG }
   return { partitions, merges, componentCount: components.length };
 }
 
+export const resolveReviewGroup = (group, options) =>
+  runSynchronously(resolveReviewGroupSteps(group, options));
+
 function* resolveGroupBatches(groups, options) {
   const statistics = {
     ambiguousGroupsTotal: groups.length,
@@ -161,12 +188,13 @@ function* resolveGroupBatches(groups, options) {
     groupResults: []
   };
   const clusters = [];
-  for (let index = 0; index < groups.length; index++) {
-    if (index > 0 && index % 200 === 0) yield;
-    const group = groups[index];
+  for (const group of groups) {
     if (!group?.articles?.length) continue;
-    const { partitions, merges, componentCount } = resolveReviewGroup(group, options);
-    clusters.push(...partitions);
+    const { partitions, merges, componentCount } = yield* resolveReviewGroupSteps(group, options);
+    for (const partition of partitions) {
+      clusters.push(partition);
+      yield 'collectReviewPartitions';
+    }
     statistics.reviewedArticleCount += group.articles.length;
     statistics.mergedComponentPairs += merges.length;
     if (merges.length) statistics.ambiguousGroupsMerged++; else statistics.ambiguousGroupsKeptSeparate++;
@@ -177,18 +205,9 @@ function* resolveGroupBatches(groups, options) {
 
 /** Resolve every review group. Same result shape the publication stage reads. */
 export function resolveAmbiguousGroups(groups, options = {}) {
-  const batches = resolveGroupBatches(groups, options);
-  let result = batches.next();
-  while (!result.done) result = batches.next();
-  return result.value;
+  return runSynchronously(resolveGroupBatches(groups, options));
 }
 
-export async function resolveAmbiguousGroupsAsync(groups, options = {}) {
-  const batches = resolveGroupBatches(groups, options);
-  let result = batches.next();
-  while (!result.done) {
-    await new Promise(resolve => setImmediate(resolve));
-    result = batches.next();
-  }
-  return result.value;
+export function resolveAmbiguousGroupsAsync(groups, options = {}, yielder) {
+  return runYielding(resolveGroupBatches(groups, options), yielder);
 }

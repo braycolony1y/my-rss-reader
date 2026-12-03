@@ -1,22 +1,25 @@
 import { getArticleId, createGroupId } from '../articles/identity.js';
-import { postValidatePartition } from './partition-validation.js';
+import { validatePartitionSteps } from './partition-validation.js';
 import { detectEventConflicts } from './event-evidence.js';
+import { runSynchronously, runYielding } from '../../utils/yield-budget.js';
 
-function prepareIncrementalReviewGroups(groups, automatic) {
+function* prepareReviewGroups(groups, automatic) {
   const owner = new Map();
   const articleById = new Map();
 
-  automatic.forEach((group, index) => {
-    group.articles.forEach(article => {
+  for (let index = 0; index < automatic.length; index++) {
+    for (const article of automatic[index].articles) {
       const articleId = getArticleId(article);
       owner.set(articleId, index);
       articleById.set(articleId, article);
-    });
-  });
+      yield 'indexReviewOwners';
+    }
+  }
 
   for (const group of groups) {
     for (const article of group.articles || []) {
       articleById.set(getArticleId(article), article);
+      yield 'indexReviewArticles';
     }
   }
 
@@ -41,7 +44,8 @@ function prepareIncrementalReviewGroups(groups, automatic) {
     return result;
   };
 
-  const result = groups.map(group => {
+  const result = [];
+  for (const group of groups) {
     const originalArticles = uniqueArticles(group.articles || []);
     const storedComponents = Array.isArray(group.deterministicComponents)
       ? group.deterministicComponents.map(componentIds =>
@@ -54,8 +58,19 @@ function prepareIncrementalReviewGroups(groups, automatic) {
       .filter(index => index !== undefined);
     const affectedComponents = affected.map(index => automatic[index].articles);
     const established = affected.filter(index => automatic[index].established || automatic[index].articles.length > 1);
-    const conflict = established.some(index => automatic[index].articles.some(member =>
-      originalArticles.some(article => owner.get(getArticleId(article)) !== index && detectEventConflicts(member, article).hasHardConflict)));
+    let conflict = false;
+    conflicts:
+    for (const index of established) {
+      for (const member of automatic[index].articles) {
+        for (const article of originalArticles) {
+          yield 'checkReviewConflicts';
+          if (owner.get(getArticleId(article)) !== index && detectEventConflicts(member, article).hasHardConflict) {
+            conflict = true;
+            break conflicts;
+          }
+        }
+      }
+    }
     const fullRepartition = established.length > 1 || conflict;
     const articles = fullRepartition ? affected.flatMap(index => automatic[index].articles) : affected.flatMap(index => {
       const component = automatic[index];
@@ -71,7 +86,7 @@ function prepareIncrementalReviewGroups(groups, automatic) {
       ...deferredComponents.flat()
     ]);
 
-    return {
+    result.push({
       ...group,
       articles: articles.length ? uniqueArticles(articles) : originalArticles,
       fullRepartition,
@@ -80,12 +95,14 @@ function prepareIncrementalReviewGroups(groups, automatic) {
           ? deferredComponents
           : originalArticles.map(article => [article]),
       reviewUniverse
-    };
-  });
+    });
+    yield 'prepareReviewGroups';
+  }
 
   // Structural groups sharing a component must be partitioned together.
   for (let i = 0; i < result.length; i++) {
     for (let j = i + 1; j < result.length;) {
+      yield 'combineReviewGroups';
       const ids = new Set(result[i].articles.map(getArticleId));
       if ((result[i].fullRepartition || result[j].fullRepartition) && result[j].articles.some(a => ids.has(getArticleId(a)))) {
         const merged = new Map([...result[i].articles, ...result[j].articles].map(a => [getArticleId(a), a]));
@@ -122,25 +139,44 @@ function prepareIncrementalReviewGroups(groups, automatic) {
     }
   }
 
-  return result.map(group => ({
-    ...group,
-    id: createGroupId(group.articles)
-  }));
+  for (let index = 0; index < result.length; index++) {
+    const group = result[index];
+    result[index] = { ...group, id: createGroupId(group.articles) };
+    yield 'identifyReviewGroups';
+  }
+  return result;
 }
 
-function integrateIncrementalReviews(automatic, reviewed, requests) {
-  const broadIds = new Set(
-    requests
-      .filter(group => group.fullRepartition)
-      .flatMap(group => (group.reviewUniverse || group.articles).map(getArticleId))
-  );
-  let groups = automatic.map(group => ({ ...group, articles: group.articles.filter(a => !broadIds.has(getArticleId(a))) })).filter(g => g.articles.length);
+const prepareIncrementalReviewGroups = (groups, automatic) =>
+  runSynchronously(prepareReviewGroups(groups, automatic));
+const prepareIncrementalReviewGroupsAsync = (groups, automatic, yielder) =>
+  runYielding(prepareReviewGroups(groups, automatic), yielder);
+
+function* integrateReviewSteps(automatic, reviewed, requests) {
+  const broadIds = new Set();
+  for (const group of requests) {
+    if (!group.fullRepartition) continue;
+    for (const article of group.reviewUniverse || group.articles) {
+      broadIds.add(getArticleId(article));
+      yield 'indexRepartitionArticles';
+    }
+  }
+  let groups = [];
+  for (const group of automatic) {
+    const articles = group.articles.filter(article => !broadIds.has(getArticleId(article)));
+    if (articles.length) groups.push({ ...group, articles });
+    yield 'keepAutomaticGroups';
+  }
   for (const partition of reviewed) {
+    yield 'applyReviewPartitions';
     if (partition.verification?.method === 'deferred') {
       const deferredIds = new Set(partition.articles.map(getArticleId));
-      groups = groups.filter(group =>
-        !group.articles.some(article => deferredIds.has(getArticleId(article)))
-      );
+      const kept = [];
+      for (const group of groups) {
+        if (!group.articles.some(article => deferredIds.has(getArticleId(article)))) kept.push(group);
+        yield 'replaceDeferredGroups';
+      }
+      groups = kept;
       groups.push(partition);
       continue;
     }
@@ -148,36 +184,79 @@ function integrateIncrementalReviews(automatic, reviewed, requests) {
     // A negative pair decision leaves both automatic components intact.
     if (partition.articles.length < 2) continue;
     const ids = new Set(partition.articles.map(getArticleId));
-    const touched = groups.filter(g => g.articles.some(a => ids.has(getArticleId(a))));
+    const touched = [];
+    for (const group of groups) {
+      if (group.articles.some(article => ids.has(getArticleId(article)))) touched.push(group);
+      yield 'findMergedGroups';
+    }
     const members = [...new Map(touched.flatMap(g => g.articles).map(a => [getArticleId(a), a])).values()];
     const proposed = { clusters: [{ articleIds: members.map(getArticleId) }], uncertain: false };
-    if (!postValidatePartition(proposed, members)) {
+    if (!(yield* validatePartitionSteps(proposed, members))) {
       // A resolver merge is optional: when it does not validate against the established events it is simply not applied.
       if (partition.verification?.method === 'deterministic_resolver') continue;
       const error = new Error('Incremental match conflicts with established event; retaining previous clusters.');
       error.code = 'CLUSTER_VERIFICATION_UNRESOLVED'; throw error;
     }
-    groups = groups.filter(g => !touched.includes(g));
+    const touchedSet = new Set(touched);
+    const kept = [];
+    for (const group of groups) {
+      if (!touchedSet.has(group)) kept.push(group);
+      yield 'replaceMergedGroups';
+    }
+    groups = kept;
     groups.push({ ...partition, articles: members });
   }
   // Do not turn an explicit separation into a merge through a different pair.
-  for (const request of requests) {
-    const partitions = reviewed.filter(partition => partition.reviewRequestId === request.id);
-    if (
-      partitions.length &&
-      partitions.every(partition => partition.verification?.method === 'deferred')
-    ) {
-      continue;
-    }
+  const partitionsByRequest = new Map();
+  for (const partition of reviewed) {
+    const id = partition.reviewRequestId;
+    if (!partitionsByRequest.has(id)) partitionsByRequest.set(id, []);
+    partitionsByRequest.get(id).push(partition);
+    yield 'indexReviewPartitions';
+  }
+  // Each article can participate in multiple requests. Index those assignments
+  // once, then check each final group only against the requests it touches.
+  const assignments = new Map();
+  for (const { id } of requests) {
+    const partitions = partitionsByRequest.get(id);
+    if (!partitions?.length || partitions.every(partition => partition.verification?.method === 'deferred')) continue;
+    partitionsByRequest.delete(id);
     const partitionById = new Map();
-    partitions.forEach((partition, index) => partition.articles.forEach(article => partitionById.set(getArticleId(article), index)));
-    if (groups.some(group => new Set(group.articles.map(article => partitionById.get(getArticleId(article))).filter(index => index !== undefined)).size > 1)) {
-      const error = new Error('Affected comparisons disagree; retaining the last valid event state.');
-      error.code = 'CLUSTER_VERIFICATION_UNRESOLVED'; throw error;
+    for (let index = 0; index < partitions.length; index++) {
+      for (const article of partitions[index].articles) {
+        partitionById.set(getArticleId(article), index);
+        yield 'indexReviewAssignments';
+      }
+    }
+    for (const [articleId, index] of partitionById) {
+      if (!assignments.has(articleId)) assignments.set(articleId, []);
+      assignments.get(articleId).push([id, index]);
+      yield 'indexReviewAssignments';
+    }
+  }
+  if (assignments.size) {
+    for (const group of groups) {
+      if (group.articles.length > 1) {
+        const seen = new Map();
+        for (const article of group.articles) {
+          for (const [id, index] of assignments.get(getArticleId(article)) || []) {
+            if (seen.has(id) && seen.get(id) !== index) {
+              const error = new Error('Affected comparisons disagree; retaining the last valid event state.');
+              error.code = 'CLUSTER_VERIFICATION_UNRESOLVED'; throw error;
+            }
+            seen.set(id, index);
+          }
+          yield 'validateReviewAssignments';
+        }
+      }
+      yield 'validateReviewAssignments';
     }
   }
   return groups;
 }
+
+const integrateIncrementalReviews = (automatic, reviewed, requests) =>
+  runSynchronously(integrateReviewSteps(automatic, reviewed, requests));
 
 function deferredReviewPartitions(
   group,
@@ -227,4 +306,4 @@ function deferredReviewPartitions(
     }));
 }
 
-export { prepareIncrementalReviewGroups, integrateIncrementalReviews, deferredReviewPartitions };
+export { prepareIncrementalReviewGroups, prepareIncrementalReviewGroupsAsync, integrateIncrementalReviews, integrateReviewSteps, deferredReviewPartitions };

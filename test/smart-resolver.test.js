@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getArticleId } from '../src/smart/articles/identity.js';
 import { extractEvidence, extractNumbers } from '../src/smart/clustering/resolver-evidence.js';
-import { scorePair, resolveReviewGroup, resolveAmbiguousGroups, RESOLVER_CONFIG } from '../src/smart/clustering/resolver.js';
-import { integrateIncrementalReviews, prepareIncrementalReviewGroups, deferredReviewPartitions } from '../src/smart/clustering/review-groups.js';
-import { buildPublicationClusterSnapshot } from '../src/smart/clustering/publication-snapshot.js';
+import { scorePair, resolveReviewGroup, resolveAmbiguousGroups, resolveAmbiguousGroupsAsync, RESOLVER_CONFIG } from '../src/smart/clustering/resolver.js';
+import { integrateIncrementalReviews, prepareIncrementalReviewGroups, prepareIncrementalReviewGroupsAsync, deferredReviewPartitions } from '../src/smart/clustering/review-groups.js';
+import { buildPublicationClusterSnapshot, buildPublicationClusterSnapshotAsync } from '../src/smart/clustering/publication-snapshot.js';
 import { canReuseSmartSnapshot } from '../src/smart/refresh/reuse-policy.js';
+import { createYielder } from '../src/utils/yield-budget.js';
 
 const T0 = Date.parse('2026-11-20T08:00:00.000Z');
 const at = hours => new Date(T0 + hours * 3600_000).toISOString();
@@ -187,4 +188,50 @@ test('deferred partitions stay disjoint when stored and current components overl
 test('a snapshot with a recorded deferral is not reused', async () => {
   const db = { get: async key => key === 'smartDeferredReviewGroups' ? { groups: [{ reason: 'time_budget' }] } : key === 'smartClusteringAlgorithmVersion' ? 'x' : null };
   assert.equal(await canReuseSmartSnapshot({ forceRebuild: false, currentSignature: 's', previousSignature: 's', previousAiConfiguration: 'c', aiConfiguration: 'c', db }), false);
+});
+
+test('budgeted review and publication preserve membership, order and snapshot metadata', async t => {
+  t.mock.method(Date, 'now', () => T0 + 6 * 3600_000);
+  const yielder = createYielder({ budgetMs: 0 });
+  const nasa = article('nasa', 'NASA approves Kennedy Space Center launch', { hours: 1 });
+  const stored = article('old', 'Previous industry report', { hours: -12, extra: { clusterId: 'old-id', relatedArticles: [] } });
+  const candidates = [boeingA, boeingB, nasa];
+  const automatic = candidates.map(a => ({ articles: [a] }));
+  const requests = [{ articles: [boeingA, boeingB] }];
+  const reviewGroups = prepareIncrementalReviewGroups(requests, automatic);
+  assert.deepEqual(await prepareIncrementalReviewGroupsAsync(requests, automatic, yielder), reviewGroups);
+  const options = { vectorOf: pairVectors(boeingA, boeingB, 0.92) };
+  const resolved = resolveAmbiguousGroups(reviewGroups, options);
+  assert.equal(resolved.mergedComponentPairs, 1);
+  let otherImmediateRan = false;
+  setImmediate(() => { otherImmediateRan = true; });
+  const asyncResult = await resolveAmbiguousGroupsAsync(reviewGroups, options, yielder);
+  assert.ok(otherImmediateRan);
+  assert.deepEqual(asyncResult, resolved);
+  const fixture = {
+    candidates, autoMergedClusters: automatic, reviewedClusters: resolved.clusters, reviewGroups,
+    existingClusters: [stored], storyIdRetentionClusters: [{ ...boeingA, clusterId: 'retained-id' }],
+    storyRelationships: [{ type: 'related_development', leftArticleIds: [getArticleId(boeingA)], rightArticleIds: [getArticleId(nasa)] }]
+  };
+  const expected = buildPublicationClusterSnapshot(structuredClone(fixture));
+  const actual = await buildPublicationClusterSnapshotAsync(structuredClone(fixture), yielder);
+  assert.deepEqual(actual, expected);
+  assert.equal(JSON.stringify(actual.clusters), JSON.stringify(expected.clusters));
+  assert.equal(actual.clusters.find(cluster => cluster.clusterId === 'retained-id').broaderStory.events.length, 2);
+  assert.ok(actual.clusters.some(cluster => cluster.clusterId === 'old-id'));
+});
+
+test('overlapping review requests still reject a merge that would undo a separation', async () => {
+  const candidates = [boeingA, boeingB];
+  const automatic = candidates.map(a => ({ articles: [a] }));
+  const reviewGroups = [{ id: 'separate' }, { id: 'merge' }];
+  const reviewedClusters = [
+    { reviewRequestId: 'separate', articles: [boeingA] },
+    { reviewRequestId: 'separate', articles: [boeingB] },
+    { reviewRequestId: 'merge', articles: candidates, verification: { method: 'deterministic_resolver' } }
+  ];
+  const fixture = { candidates, autoMergedClusters: automatic, reviewedClusters, reviewGroups, existingClusters: [], storyIdRetentionClusters: [] };
+  const error = { code: 'CLUSTER_VERIFICATION_UNRESOLVED' };
+  assert.throws(() => buildPublicationClusterSnapshot(fixture), error);
+  await assert.rejects(buildPublicationClusterSnapshotAsync(fixture), error);
 });

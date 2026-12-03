@@ -15,10 +15,17 @@ const live = new Map();
 const MAX_RECORDS = 20000;
 const MAX_AGE = 30 * 86400000;
 const valid = decision => decision?.filterVersion === FILTER_VERSION && !retiredReason(decision.reasonCode);
-export function decisionsFor(article) {
+export function capturePrefilterDecisions() {
+  if (!prefilterEnabled()) return;
+  const records = new Map();
+  // Source work can add or replace sections in an existing decisions object.
+  for (const [key, decisions] of live) records.set(key, { ...decisions });
+  return records;
+}
+export function decisionsFor(article, records = live) {
   if (!prefilterEnabled()) return {};
-  if (article.smartTopPrefilterKey) return live.get(article.smartTopPrefilterKey) || article.smartTopPrefilter || {};
-  if (!live.size) return article.smartTopPrefilter || {};
+  if (article.smartTopPrefilterKey) return records.get(article.smartTopPrefilterKey) || article.smartTopPrefilter || {};
+  if (!records.size) return article.smartTopPrefilter || {};
   // Old published objects may predate the metadata stamp. Bind their EXACT
   // revision once; this is a state lookup, never a rule or similarity check.
   let binding = readBindings.get(article);
@@ -26,21 +33,21 @@ export function decisionsFor(article) {
     binding = { key: articleIdentity(article).key, title: article.title, content: article.content, link: article.link, description:article.description, summary:article.summary };
     readBindings.set(article, binding);
   }
-  return live.get(binding.key) || article.smartTopPrefilter || {};
+  return records.get(binding.key) || article.smartTopPrefilter || {};
 }
-export function terminalExcluded(article, section) {
-  const d = decisionsFor(article)[section];
+export function terminalExcluded(article, section, records) {
+  const d = decisionsFor(article, records)[section];
   return valid(d) && d.section === section && d.status === 'exclude' && d.final === true;
 }
 export function filterDestinations(article, destinations) {
   return destinations.filter(section => !terminalExcluded(article, section));
 }
-export function fullyExcluded(article) {
+export function fullyExcluded(article, records) {
   const sections = article.smartTopPrefilterSections;
-  return prefilterEnabled() && Array.isArray(sections) && sections.length > 0 && sections.every(section => terminalExcluded(article, section));
+  return prefilterEnabled() && Array.isArray(sections) && sections.length > 0 && sections.every(section => terminalExcluded(article, section, records));
 }
-export function stampDecisions(article) {
-  if (prefilterEnabled() && article.smartTopPrefilterKey) article.smartTopPrefilter = decisionsFor(article);
+export function stampDecisions(article, records) {
+  if (prefilterEnabled() && article.smartTopPrefilterKey) article.smartTopPrefilter = decisionsFor(article, records);
   return article;
 }
 

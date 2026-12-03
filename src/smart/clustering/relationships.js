@@ -4,6 +4,7 @@ import { canonicalSourceIdentity } from '../sources/identity.js';
 import { tokenSimilarity, tokenOverlapCount } from '../text/normalize.js';
 import { detectEventConflicts } from './event-evidence.js';
 import { cosineSimilarity } from './similarity.js';
+import { runSynchronously } from '../../utils/yield-budget.js';
 
 function isGenuinelyRelated(
   article,
@@ -126,27 +127,33 @@ function isGenuinelyRelated(
   );
 }
 
-function attachBroaderStoryMetadata(clusters, relationships = []) {
+function* attachBroaderStorySteps(clusters, relationships = []) {
   if (!Array.isArray(clusters) || !clusters.length || !Array.isArray(relationships) || !relationships.length) {
     return clusters;
   }
 
-  const copies = clusters.map(cluster => ({ ...cluster }));
-  const clusterById = new Map(copies.map(cluster => [cluster.clusterId, cluster]));
+  const copies = [];
+  const clusterById = new Map();
   const clusterIdByArticleId = new Map();
+  const adjacency = new Map();
 
-  for (const cluster of copies) {
+  for (const original of clusters) {
+    const cluster = { ...original };
+    copies.push(cluster);
+    clusterById.set(cluster.clusterId, cluster);
+    adjacency.set(cluster.clusterId, new Set());
     for (const article of [cluster, ...(cluster.relatedArticles || [])]) {
       const articleId = getArticleId(article);
       if (articleId) clusterIdByArticleId.set(articleId, cluster.clusterId);
+      yield 'indexRelatedStoryArticles';
     }
   }
 
-  const adjacency = new Map(copies.map(cluster => [cluster.clusterId, new Set()]));
   const edges = [];
   const edgeKeys = new Set();
 
   for (const relationship of relationships) {
+    yield 'indexRelatedStoryEdges';
     if (relationship?.type !== 'related_development') continue;
     const leftClusterId = (relationship.leftArticleIds || [])
       .map(articleId => clusterIdByArticleId.get(articleId))
@@ -185,31 +192,36 @@ function attachBroaderStoryMetadata(clusters, relationships = []) {
 
   const visited = new Set();
   for (const cluster of copies) {
+    yield 'visitRelatedStories';
     if (visited.has(cluster.clusterId) || !adjacency.get(cluster.clusterId)?.size) continue;
     const queue = [cluster.clusterId];
     const storyClusterIds = [];
     visited.add(cluster.clusterId);
 
-    while (queue.length) {
-      const current = queue.shift();
+    for (let index = 0; index < queue.length; index++) {
+      const current = queue[index];
       storyClusterIds.push(current);
       for (const neighbor of adjacency.get(current) || []) {
         if (visited.has(neighbor)) continue;
         visited.add(neighbor);
         queue.push(neighbor);
       }
+      yield 'walkRelatedStory';
     }
 
     if (storyClusterIds.length < 2) continue;
     const storyId = `story_${stableId([...storyClusterIds].sort().join('|'))}`;
-    const storyEdges = edges.filter(edge =>
-      storyClusterIds.includes(edge.leftClusterId) &&
-      storyClusterIds.includes(edge.rightClusterId)
-    );
-    const events = storyClusterIds
-      .map(clusterId => clusterById.get(clusterId))
-      .filter(Boolean)
-      .map(eventCluster => ({
+    const storyIds = new Set(storyClusterIds);
+    const storyEdges = [];
+    for (const edge of edges) {
+      if (storyIds.has(edge.leftClusterId) && storyIds.has(edge.rightClusterId)) storyEdges.push(edge);
+      yield 'collectRelatedStoryEdges';
+    }
+    const events = [];
+    for (const clusterId of storyClusterIds) {
+      const eventCluster = clusterById.get(clusterId);
+      if (!eventCluster) continue;
+      events.push({
         clusterId: eventCluster.clusterId,
         title: eventCluster.title,
         date: eventCluster.pubDate,
@@ -221,8 +233,11 @@ function attachBroaderStoryMetadata(clusters, relationships = []) {
             array.findIndex(other => other.link === source.link) === index
           )
           .slice(0, 8)
-      }))
-      .sort((left, right) => safeDate(left.date) - safeDate(right.date));
+      });
+      yield 'collectRelatedStoryEvents';
+    }
+    events.sort((left, right) => safeDate(left.date) - safeDate(right.date));
+    yield 'sortRelatedStoryEvents';
 
     for (const clusterId of storyClusterIds) {
       const eventCluster = clusterById.get(clusterId);
@@ -233,13 +248,14 @@ function attachBroaderStoryMetadata(clusters, relationships = []) {
         events,
         edges: storyEdges
       };
+      yield 'attachRelatedStory';
     }
   }
 
   return copies;
 }
 
-function mergeRelatedDevelopmentRelationships(
+function* mergeRelationshipSteps(
   storedRelationships = [],
   reviewRelationships = []
 ) {
@@ -254,19 +270,21 @@ function mergeRelatedDevelopmentRelationships(
   };
 
   const relationships = new Map();
-  for (const relationship of [
-    ...storedRelationships,
-    ...reviewRelationships
-  ]) {
-    if (relationship?.type === 'related_development') {
-      relationships.set(
-        relationshipKey(relationship),
-        relationship
-      );
+  for (const source of [storedRelationships, reviewRelationships]) {
+    for (const relationship of source) {
+      if (relationship?.type === 'related_development') {
+        relationships.set(relationshipKey(relationship), relationship);
+      }
+      yield 'mergeRelationships';
     }
   }
 
   return [...relationships.values()];
 }
 
-export { isGenuinelyRelated, attachBroaderStoryMetadata, mergeRelatedDevelopmentRelationships };
+const attachBroaderStoryMetadata = (clusters, relationships) =>
+  runSynchronously(attachBroaderStorySteps(clusters, relationships));
+const mergeRelatedDevelopmentRelationships = (stored, reviewed) =>
+  runSynchronously(mergeRelationshipSteps(stored, reviewed));
+
+export { isGenuinelyRelated, attachBroaderStoryMetadata, attachBroaderStorySteps, mergeRelatedDevelopmentRelationships, mergeRelationshipSteps };

@@ -1,10 +1,12 @@
+import { performance } from 'node:perf_hooks';
 import { requestClusterWorker } from './worker-request.js';
 import { withLocalCompute } from '../../ai/local-compute.js';
 import { getArticleId } from '../articles/identity.js';
 import { SMART_CLUSTER_VERSION } from '../config.js';
 import { EMBEDDING_CACHE_FILE } from '../embeddings/config.js';
 import { isActiveCluster } from './publication-snapshot.js';
-import { prepareIncrementalReviewGroups } from './review-groups.js';
+import { prepareIncrementalReviewGroupsAsync } from './review-groups.js';
+import { createYielder } from '../../utils/yield-budget.js';
 
 export async function clusterSmartCandidates({ candidates, existingClusters, clusterVersionChanged, storedClusterVersion, existingClusterCountBeforeRebuild, clusterWorkerFactory, metrics, notify, options }) {
 // Reuse one clustering worker for the lifetime of this Node process.
@@ -64,63 +66,37 @@ export async function clusterSmartCandidates({ candidates, existingClusters, clu
   );
   Object.assign(metrics, clusteringResult.metrics || {});
 
-  let autoMergedClusters;
-  let ambiguousGroups;
-  {
-    const canonicalArticleById =
-      new Map(
-        candidates.map(
-          article => [
-            getArticleId(article),
-            article
-          ]
-        )
-      );
-
-    const rebindWorkerGroups = async groups => {
-      if (!Array.isArray(groups)) return [];
-      const rebound = [];
-      for (let index = 0; index < groups.length; index++) {
-        if (index > 0 && index % 200 === 0) await new Promise(resolve => setImmediate(resolve));
-        const group = groups[index];
-        rebound.push({
-          ...group,
-          articles:
-            (Array.isArray(group?.articles)
-              ? group.articles
-              : []
-            ).map(article => {
-              const articleId =
-                getArticleId(article);
-              const canonicalArticle =
-                canonicalArticleById.get(
-                  articleId
-                );
-
-              if (!canonicalArticle) {
-                throw new Error(
-                  `Clustering worker returned unknown article ${articleId}`
-                );
-              }
-
-              return canonicalArticle;
-            })
-        });
-      }
-      return rebound;
-    };
-
-    autoMergedClusters =
-      await rebindWorkerGroups(
-        clusteringResult
-          .autoMergedClusters
-      );
-    ambiguousGroups =
-      await rebindWorkerGroups(
-        clusteringResult
-          .ambiguousGroups
-      );
+  const rebindStarted = performance.now();
+  const yielder = createYielder();
+  const canonicalArticleById = new Map();
+  for (const article of candidates) {
+    canonicalArticleById.set(getArticleId(article), article);
+    const pause = yielder.maybeYield('indexWorkerCandidates');
+    if (pause) await pause;
   }
+
+  async function rebindWorkerGroups(groups) {
+    const rebound = [];
+    for (const group of Array.isArray(groups) ? groups : []) {
+      const articles = [];
+      for (const article of Array.isArray(group?.articles) ? group.articles : []) {
+        const id = getArticleId(article);
+        const canonical = canonicalArticleById.get(id);
+        if (!canonical) throw new Error(`Clustering worker returned unknown article ${id}`);
+        articles.push(canonical);
+        const pause = yielder.maybeYield('rebindWorkerArticles');
+        if (pause) await pause;
+      }
+      rebound.push({ ...group, articles });
+      const pause = yielder.maybeYield('rebindWorkerGroups');
+      if (pause) await pause;
+    }
+    return rebound;
+  }
+
+  const autoMergedClusters = await rebindWorkerGroups(clusteringResult.autoMergedClusters);
+  const ambiguousGroups = await rebindWorkerGroups(clusteringResult.ambiguousGroups);
+  canonicalArticleById.clear();
 
   clusteringResult = null;
 
@@ -138,11 +114,17 @@ export async function clusterSmartCandidates({ candidates, existingClusters, clu
     })
   );
 
+  const prepareStarted = performance.now();
   const ambiguousGroupCount = ambiguousGroups.length;
-  let reviewGroups = prepareIncrementalReviewGroups(ambiguousGroups, autoMergedClusters);
-  ambiguousGroups = null;
+  const reviewGroups = await prepareIncrementalReviewGroupsAsync(ambiguousGroups, autoMergedClusters, yielder);
   metrics.ambiguousGroups = reviewGroups.length;
   metrics.fullGroupRepartitions = reviewGroups.filter(group => group.fullRepartition).length;
 
-return { autoMergedClusters, reviewGroups, ambiguousGroupCount };
+  yielder.observe('prepareReviewGroups');
+  const clusteringSteps = {
+    rebind: prepareStarted - rebindStarted,
+    reviewPrep: performance.now() - prepareStarted,
+    longest: yielder.longest
+  };
+  return { autoMergedClusters, reviewGroups, ambiguousGroupCount, clusteringSteps };
 }

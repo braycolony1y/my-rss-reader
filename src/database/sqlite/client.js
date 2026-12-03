@@ -3,12 +3,37 @@ import { createDatabaseTransactionQueue } from '../transaction-queue.js';
 import { createRevisionCache } from './revision-cache.js';
 import { runStorageMaintenance } from './background-maintenance.js';
 import { traceEvent } from '../../diagnostics/article-trace.js';
+import { createYielder } from '../../utils/yield-budget.js';
 
 const TRACE_WAIT_MS = 50;
 const SLOW_QUEUE_MS = 1000;
 const SLOW_LOG_INTERVAL_MS = 10_000;
 
 const logKey = key => encodeURIComponent(String(key).toWellFormed());
+
+// Keep surrogate pairs together when encoding each chunk to UTF-8.
+async function prepareJsonTransfer(changes, keys) {
+    const values = { ...changes }, transfer = [], encoder = new TextEncoder();
+    const yielder = createYielder();
+    for (const key of keys) {
+        if (typeof values[key] !== 'string' || !Object.hasOwn(changes, key)) throw TypeError('Expected serialized JSON for worker transfer');
+        const json = values[key], chunks = [];
+        let offset = 0;
+        while (offset < json.length) {
+            let end = Math.min(offset + 256 * 1024, json.length);
+            const last = json.charCodeAt(end - 1);
+            if (end < json.length && last >= 0xD800 && last <= 0xDBFF) end--;
+            const chunk = encoder.encode(json.slice(offset, end));
+            chunks.push(chunk);
+            transfer.push(chunk.buffer);
+            offset = end;
+            const pause = yielder.maybeYield('encodeSqliteJson');
+            if (pause) await pause;
+        }
+        values[key] = chunks;
+    }
+    return { values, keys, transfer };
+}
 
 function collectTiming(diagnostics, timing) {
     if (!timing) return;
@@ -94,14 +119,18 @@ export function createSqliteClient(options) {
             worker.on('exit',code=>{if(pending.size||(!closed&&!closeAcknowledged)){const error=Error(`SQLite worker exited (${code}); a pending commit may be uncertain. It was not replayed.`);error.code='SQLITE_WORKER_EXIT';fail(error);reject(error);}});
         });return ready;
     }
-    async function sendRequest(diagnostics,action,args={}) {
+    async function sendRequest(diagnostics,action,args={},transfer) {
         if(failure)throw failure;if(closed)throw Error('SQLite storage closed');await start();if(failure)throw failure;
         return new Promise((resolve,reject)=>{
             const id=++sequence;
             pending.set(id,{resolve,reject,action,diagnostics});worker.ref();
             const started = performance.now();
             try {
-                worker.postMessage({id,action,args});
+                worker.postMessage({id,action,args},transfer);
+            } catch (error) {
+                pending.delete(id);
+                if (!pending.size) worker.unref();
+                reject(error);
             } finally {
                 diagnostics.postMs += performance.now() - started;
             }
@@ -109,7 +138,7 @@ export function createSqliteClient(options) {
     }
     function runQueued(action, operation, keys) {
         const diagnostics = { workerMs: 0, postMs: 0, phases: {}, keys: new Map() };
-        return queue.run(() => operation((...args) => sendRequest(diagnostics, ...args)), { action, keys, diagnostics });
+        return queue.run(() => operation((...args) => sendRequest(diagnostics, ...args), diagnostics.phases), { action, keys, diagnostics });
     }
     const runRequest = (action, args) => runQueued(action, request => request(action, args));
     const rawValue=result=>result?.value ?? null;
@@ -151,16 +180,27 @@ export function createSqliteClient(options) {
             }));
         });
     }
-    async function mutate(action,keys,updater,writeOptions={},readCurrent=true) {
-        return runQueued(action,async request=>{
+    async function mutate(action,keys,updater,writeOptions={},readCurrent=true,prepareChanges) {
+        return runQueued(action,async (request,phases)=>{
+            let encoded;
+            if (prepareChanges) {
+                const started = performance.now();
+                try {
+                    encoded = await prepareChanges();
+                } finally {
+                    phases.encode = performance.now() - started;
+                }
+            }
             const transaction=await request('begin',{keys:readCurrent?keys:[],projections:writeOptions.readProjections});
             try{
                 const current=readCurrent?Object.fromEntries(keys.map(key=>[key,decoded(transaction.values[key])])):{};
-                const changes=updater(current)||{};
+                const changes=encoded ? encoded.values : updater(current)||{};
                 if(changes?.then){Promise.resolve(changes).catch(()=>{});throw TypeError('Database updater must be synchronous');}
                 for(const key of Object.keys(changes))if(!keys.includes(key))throw Error(`Database updater wrote undeclared key: ${key}`);
                 for(const key of Object.keys(changes))if(writeOptions.readProjections?.[key])throw Error(`Cannot replace projected collection: ${key}`);
-                const result=await request('commit',{token:transaction.token,changes,options:writeOptions});
+                const result=await request('commit',{
+                    token:transaction.token,changes,options:writeOptions,transferJsonKeys:encoded?.keys
+                },encoded?.transfer);
                 for(const key of result.changed)cache.invalidate(key);
                 statistics={...statistics,...await request('stats')};
                 return result;
@@ -189,7 +229,8 @@ export function createSqliteClient(options) {
         get:read,
         getMany:readMany,
         put:gated((key,value,opts={})=>mutate('put',[key],()=>({[key]:value}),opts,false)),
-        putMany:gated((changes,opts={})=>mutate('putMany',Object.keys(changes),()=>changes,opts,false)),
+        putMany:gated((changes,{transferJsonKeys,...opts}={})=>mutate('putMany',Object.keys(changes),()=>changes,opts,false,
+            transferJsonKeys?.length ? ()=>prepareJsonTransfer(changes,transferJsonKeys) : undefined)),
         updateMany:gated((...args)=>mutate('updateMany',...args)),
         findArticles:(key,query={})=>runRequest('findArticles',{key,options:query}),
         getEntries:(key,ids)=>runRequest('getEntries',{key,ids}),
