@@ -14,10 +14,15 @@ export async function clusterSmartCandidates({ candidates, existingClusters, clu
   // safely be unloaded and then loaded by a replacement Worker.
   const worker = clusterWorkerFactory();
 
-    const reusableExistingClusters =
-      clusterVersionChanged
-        ? []
-        : existingClusters.filter(cluster => isActiveCluster(cluster));
+  const yielder = createYielder();
+  const reusableExistingClusters = [];
+  if (!clusterVersionChanged) {
+    for (const cluster of existingClusters) {
+      if (isActiveCluster(cluster)) reusableExistingClusters.push(cluster);
+      const pause = yielder.maybeYield('selectReusableClusters');
+      if (pause) await pause;
+    }
+  }
 
     console.log(
       '[HNSW VERSION CHECK]',
@@ -39,6 +44,7 @@ export async function clusterSmartCandidates({ candidates, existingClusters, clu
     'xenova-clustering',
     () => requestClusterWorker(worker, {
       type: 'cluster',
+      compactResult: true,
       mode:
         process.env.SMART_CLUSTERING_MODE ||
         'incremental-hnsw',
@@ -64,10 +70,9 @@ export async function clusterSmartCandidates({ candidates, existingClusters, clu
         );
     })
   );
-  Object.assign(metrics, clusteringResult.metrics || {});
-
   const rebindStarted = performance.now();
-  const yielder = createYielder();
+  yielder.reset();
+  Object.assign(metrics, clusteringResult.metrics || {});
   const canonicalArticleById = new Map();
   for (const article of candidates) {
     canonicalArticleById.set(getArticleId(article), article);
@@ -80,7 +85,7 @@ export async function clusterSmartCandidates({ candidates, existingClusters, clu
     for (const group of Array.isArray(groups) ? groups : []) {
       const articles = [];
       for (const article of Array.isArray(group?.articles) ? group.articles : []) {
-        const id = getArticleId(article);
+        const id = typeof article === 'string' ? article : getArticleId(article);
         const canonical = canonicalArticleById.get(id);
         if (!canonical) throw new Error(`Clustering worker returned unknown article ${id}`);
         articles.push(canonical);
@@ -118,7 +123,12 @@ export async function clusterSmartCandidates({ candidates, existingClusters, clu
   const ambiguousGroupCount = ambiguousGroups.length;
   const reviewGroups = await prepareIncrementalReviewGroupsAsync(ambiguousGroups, autoMergedClusters, yielder);
   metrics.ambiguousGroups = reviewGroups.length;
-  metrics.fullGroupRepartitions = reviewGroups.filter(group => group.fullRepartition).length;
+  metrics.fullGroupRepartitions = 0;
+  for (const group of reviewGroups) {
+    if (group.fullRepartition) metrics.fullGroupRepartitions++;
+    const pause = yielder.maybeYield('countReviewRepartitions');
+    if (pause) await pause;
+  }
 
   yielder.observe('prepareReviewGroups');
   const clusteringSteps = {

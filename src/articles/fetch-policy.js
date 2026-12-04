@@ -2,6 +2,7 @@ import { associatedSourceUrls } from './source-policy-index.js';
 import { hasWarmOpenCliBrowserFetch } from '../opencli-reader.js';
 import { normalizedHostname, isRedditUrl } from '../utils/article-utils.js';
 import { sourceFetchPolicyIdentity } from '../../smart-news.js';
+import { storedSmartSources } from '../smart/sources/settings.js';
 
 export function createArticleFetchPolicy({
     env,
@@ -241,37 +242,24 @@ export function createArticleFetchPolicy({
             JSON.stringify(normalizeConfiguredSourceFetchMethods(right));
     }
 
-    async function synchronizeConfiguredSourceFetchMethods(source, fetchMethods, suppliedFeeds = null) {
-        const identity = sourceFetchPolicyIdentity(source);
-        if (!identity) throw new Error('Could not identify this source publisher.');
+    async function synchronizeConfiguredSourceFetchMethods(source, fetchMethods, feedChanges) {
         const normalizedFetchMethods = normalizeConfiguredSourceFetchMethods(fetchMethods);
-        const feeds = Array.isArray(suppliedFeeds)
-            ? suppliedFeeds
-            : await env.RSS_DATA.get('feeds', { type: 'json' }) || [];
-        const synchronizedFeeds = feeds.map(feed =>
-            sourceFetchPolicyIdentity(feed) === identity
-                ? { ...feed, fetchMethods: [...normalizedFetchMethods] }
-                : feed
-        );
-
-        const [synchronizedSmartSources] = await Promise.all([
-            smartNews.setSourceFetchMethodsByIdentity(
-                identity,
-                normalizedFetchMethods
-            ),
-            env.RSS_DATA.put('feeds', JSON.stringify(synchronizedFeeds))
-        ]);
-
-        return {
-            identity,
-            feeds: synchronizedFeeds,
-            sources: synchronizedSmartSources
-        };
+        let identity, updatedFeeds;
+        const sources = await smartNews.setSourceFetchMethodsByIdentity(source, normalizedFetchMethods, feeds => {
+            const index = feedChanges ? feeds.findIndex(feed => feed.url === source) : -1;
+            if (feedChanges && index < 0) return null;
+            const target = feedChanges ? feeds[index] : source;
+            identity = sourceFetchPolicyIdentity(target);
+            if (!identity) throw new Error('Could not identify this source publisher.');
+            updatedFeeds = feeds.map((feed, i) => sourceFetchPolicyIdentity(feed) === identity
+                ? { ...feed, ...(i === index ? feedChanges : {}), fetchMethods: [...normalizedFetchMethods] }
+                : feed);
+            return { source: target, feeds: updatedFeeds };
+        });
+        return sources && { identity, feeds: updatedFeeds, sources };
     }
 
-    async function reconcileAllConfiguredSourceFetchMethods() {
-        const feeds = await env.RSS_DATA.get('feeds', { type: 'json' }) || [];
-        const sources = await smartNews.getSourceSettings();
+    function synchronizedSourcePolicies(feeds, sources) {
         const strictPolicyByIdentity = new Map();
 
         // Existing installations did not keep duplicate source rows in sync.
@@ -301,14 +289,22 @@ export function createArticleFetchPolicy({
             return { ...source, fetchMethods: [...methods] };
         });
 
-        if (feedsChanged) {
-            await env.RSS_DATA.put('feeds', JSON.stringify(synchronizedFeeds));
-        }
-        if (sourcesChanged) {
-            await env.RSS_DATA.put('smartSources', JSON.stringify(synchronizedSources));
-        }
+        return { feeds: synchronizedFeeds, sources: synchronizedSources, feedsChanged, sourcesChanged };
+    }
 
-        return { feeds: synchronizedFeeds, sources: synchronizedSources };
+    async function reconcileAllConfiguredSourceFetchMethods() {
+        const feeds = await env.RSS_DATA.get('feeds', { type: 'json' }) || [];
+        let result = synchronizedSourcePolicies(feeds, await smartNews.getSourceSettings());
+        if (result.feedsChanged || result.sourcesChanged) {
+            await env.RSS_DATA.updateMany(['feeds', 'smartSources', 'smartSourceScores'], current => {
+                result = synchronizedSourcePolicies(current.feeds || [], storedSmartSources(current.smartSources, current.smartSourceScores));
+                return {
+                    ...(result.feedsChanged ? { feeds: JSON.stringify(result.feeds) } : {}),
+                    ...(result.sourcesChanged ? { smartSources: JSON.stringify(result.sources) } : {})
+                };
+            });
+        }
+        return { feeds: result.feeds, sources: result.sources };
     }
 
     return {

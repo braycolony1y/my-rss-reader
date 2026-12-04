@@ -4,16 +4,19 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createSqliteDatabaseStore } from '../src/database/sqlite/store.js';
+import { createSqliteClient } from '../src/database/sqlite/client.js';
 import { fileHash } from '../src/database/sqlite/files.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { Worker } from 'node:worker_threads';
+import { MessagePort, Worker } from 'node:worker_threads';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { exportLegacyDatabase } from '../src/database/sqlite/export.js';
 import { openSqlite } from '../src/database/sqlite/connection.js';
 import { createCacheFilesystem, writeCacheJson } from '../src/database/cache-filesystem.js';
 import { rollbackToJson } from '../src/database/sqlite/rollback.js';
 import { createArticleTracer, createTraceWriter, observeArticleWork } from '../src/diagnostics/article-trace.js';
+import { registerSettingsRoutes } from '../src/routes/settings-routes.js';
 
 async function fixture(t,snapshot={feeds:'[]',articles:'[]'}){
     const root=await fs.mkdtemp('/tmp/rss-sqlite-test-');
@@ -113,7 +116,7 @@ test('child-row patches preserve unselected entries, parent revisions and atomic
     } finally { check.close(); }
 });
 
-test('SQLite records a contended read in the waiting article trace and limits warnings', async t => {
+test('SQLite records the interactive queue holder in the waiting article trace and limits warnings', async t => {
     const { root, open } = await fixture(t);
     let clock = 0;
     t.mock.method(performance, 'now', () => clock);
@@ -126,28 +129,32 @@ test('SQLite records a contended read in the waiting article trace and limits wa
     const holder = tracer.start('https://example.test/holder', { lane: 'p0' });
     const reader = tracer.start('https://example.test/reader', { lane: 'p0' });
     const cachePath = 'article_cache/private-key.json';
+    const holderPath = 'article_cache/another-private-key.json';
 
-    await reader.run(() => db.cacheInfo(cachePath));
     let read;
-    await holder.run(() => db.updateMany(['feeds'], () => {
-        clock += 10_200;
-        read = reader.run(() => observeArticleWork('snapshot.check', {}, () => db.cacheInfo(cachePath)));
-        clock += 10_400;
-        return {};
-    }));
+    const postMessage = Worker.prototype.postMessage;
+    t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+        if (message.args.path === holderPath) {
+            clock += 10_200;
+            read = reader.run(() => observeArticleWork('snapshot.check', {}, () => db.cacheInfo(cachePath)));
+            clock += 10_400;
+        }
+        return postMessage.call(this, message, transfer);
+    });
+    await holder.run(() => db.cacheInfo(holderPath));
     assert.equal(await read, null);
     reader.finish({ outcome: 'ok' });
     holder.finish({ outcome: 'ok' });
     assert.equal(warn.mock.calls.length, 1);
     assert.match(warn.mock.calls[0].arguments[0],
-        /^\[DB QUEUE SLOW\] action=updateMany waitMs=0 runMs=20600 depth=0 holder=- holderElapsedMs=- workerMs=\d+ mainMs=\d+ postMs=0 phases=begin=\d+,read=\d+,commit=\d+,commitSql=\d+,stats=\d+ keys=feeds:\d+ms\/0r\/0c\/0d\/0s\/2b$/);
+        /^\[DB QUEUE SLOW\] action=cacheInfo waitMs=0 runMs=20600 depth=0 holder=- holderElapsedMs=- workerMs=\d+ mainMs=\d+ postMs=20600 phases=cacheInfo=\d+ keys=- lane=interactive walBytes=\d+$/);
 
     clock += 10_000;
     const outsideTrace = db.cacheInfo(cachePath);
     clock += 1000;
     assert.equal(await outsideTrace, null);
     assert.match(warn.mock.calls[1].arguments[0],
-        /^\[DB QUEUE SLOW\] action=cacheInfo waitMs=1000 runMs=0 depth=0 holder=- holderElapsedMs=- workerMs=\d+ mainMs=0 postMs=0 phases=cacheInfo=\d+ keys=-$/);
+        /^\[DB QUEUE SLOW\] action=cacheInfo waitMs=1000 runMs=0 depth=0 holder=- holderElapsedMs=- workerMs=\d+ mainMs=0 postMs=0 phases=cacheInfo=\d+ keys=- lane=interactive walBytes=\d+$/);
 
     await writer.flush();
     const jsonl = await fs.readFile(filename, 'utf8');
@@ -155,12 +162,370 @@ test('SQLite records a contended read in the waiting article trace and limits wa
     const [readerRecord, holderRecord] = jsonl.trim().split('\n').map(JSON.parse);
     assert.equal(readerRecord.id, reader.id);
     assert.deepEqual(readerRecord.events.filter(event => event.name === 'db.queue'), [{
-        name: 'db.queue', atMs: 20_600, action: 'cacheInfo', waitMs: 10_400, runMs: 0,
-        depthAtEnqueue: 1, holderAction: 'updateMany', holderElapsedMs: 10_200, holderKey: 'feeds'
+        name: 'db.queue', atMs: 20_600, action: 'cacheInfo', dbLane: 'interactive', waitMs: 10_400, runMs: 0,
+        depthAtEnqueue: 1, holderAction: 'cacheInfo', holderElapsedMs: 10_200
     }]);
     assert.equal(readerRecord.events.find(event => event.name === 'snapshot.check').durationMs, 10_400);
-    assert.equal(holderRecord.id, holder.id);
     assert.equal(holderRecord.events.some(event => event.name === 'db.queue'), false);
+});
+
+function promptly(promise) {
+    return Promise.race([promise, delay(2000, undefined, { ref: false }).then(() => {
+        throw Error('Interactive read waited for a blocked SQLite lane');
+    })]);
+}
+
+test('interactive reads see committed data while a Smart write is blocked by an open WAL transaction', async t => {
+    const { root, open } = await fixture(t, { feeds: '[]', articles: '[]',
+        smartClusters: '[{"link":"old"}]', savedStates: '["old"]', boardStates: '["old"]' });
+    const db = open(), cachePath = 'article_cache/reader.json';
+    await db.cachePut(cachePath, '{"version":1}');
+    await db.get('savedStates');
+    const otherWriter = new DatabaseSync(path.join(root, 'database_state/reader.sqlite'));
+    const started = Promise.withResolvers();
+    const postMessage = Worker.prototype.postMessage;
+    t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+        if (message.action === 'begin') started.resolve();
+        return postMessage.call(this, message, transfer);
+    });
+    otherWriter.exec("BEGIN IMMEDIATE; UPDATE cache_files SET json='{}' WHERE deleted=0;");
+    const write = db.putMany({ smartClusters: '[{"link":"new"}]', savedStates: '["new"]', boardStates: '["new"]' });
+    try {
+        await started.promise;
+        assert.equal(await promptly(db.get('savedStates')), '["old"]');
+        assert.equal((await promptly(db.cacheGet(cachePath))).json, '{"version":1}');
+        assert.deepEqual(await promptly(db.getMany(['savedStates', 'boardStates'])),
+            { savedStates: ['old'], boardStates: ['old'] });
+    } finally {
+        otherWriter.exec('ROLLBACK');
+        otherWriter.close();
+        await write;
+    }
+    assert.deepEqual(await db.getMany(['savedStates', 'boardStates', 'smartClusters']),
+        { savedStates: ['new'], boardStates: ['new'], smartClusters: [{ link: 'new' }] });
+});
+
+test('a held Smart snapshot keeps ordered members and lets interactive reads and writes finish', async t => {
+    const rows = Array.from({ length: 1100 }, (_, i) => ({
+        link: `https://example.test/${i}`, title: `"🪁 ${i},"`,
+        relatedArticles: i % 3 ? [{ link: `https://related.test/${i}`, nested: [null, '\\', 'À'] }] : [],
+        extra: { value: ['x,y', false] }
+    }));
+    const json = JSON.stringify(rows);
+    const { open } = await fixture(t, { feeds: '[]', articles: '[{"link":"cached-article"}]', smartClusters: json, savedStates: '["old"]' });
+    const db = open();
+    await db.get('savedStates');
+    await db.cachePut('article_cache/reader.json', '{"cached":true}');
+    assert.equal(await db.get('smartClusters'), json, 'serialized member insertion preserves property order');
+    const cachedArticles = await db.get('articles', { type: 'json', shared: true });
+    const firstBatch = Promise.withResolvers();
+    let releaseAck;
+    const postMessage = MessagePort.prototype.postMessage;
+    t.mock.method(MessagePort.prototype, 'postMessage', function (message, ...args) {
+        if (message === null && !releaseAck) {
+            releaseAck = () => postMessage.call(this, message, ...args);
+            firstBatch.resolve();
+            return;
+        }
+        return postMessage.call(this, message, ...args);
+    });
+    const read = db.get('smartClusters', { type: 'json', chunked: true });
+    try {
+        await promptly(firstBatch.promise);
+        assert.equal(await promptly(db.get('articles', { type: 'json', shared: true })), cachedArticles);
+        const combined = await promptly(db.getMany(['articles', 'savedStates'], { shared: true }));
+        assert.equal(combined.articles, cachedArticles);
+        assert.deepEqual(combined.savedStates, ['old']);
+        assert.equal(await promptly(db.get('savedStates')), '["old"]');
+        assert.equal((await promptly(db.cacheGet('article_cache/reader.json'))).json, '{"cached":true}');
+        await promptly(db.putMany({ smartClusters: '[{"link":"after"}]', savedStates: '["new"]' },
+            { allowLargeReduction: true }));
+        assert.equal(await promptly(db.get('savedStates')), '["new"]');
+    } finally {
+        releaseAck?.();
+        await read;
+    }
+    assert.equal(JSON.stringify(await read), json);
+    assert.deepEqual(await db.get('smartClusters', { type: 'json', chunked: true }), [{ link: 'after' }]);
+});
+
+test('a crashed reader rejects its request and recovers without restarting the writer', async t => {
+    const { root } = await fixture(t, { feeds: '[]', articles: '[{"link":"old"}]' });
+    const client = createSqliteClient({ root, filename: path.join(root, 'database_state/reader.sqlite') });
+    t.after(() => client.api.close());
+    const { api: db } = client;
+    const fatal = t.mock.fn();
+    client.onFatal(fatal);
+    const warn = t.mock.method(console, 'warn', () => {});
+    await db.get('articles');
+    let failedWorker, recoveredWorker, firstWriter, nextWriter;
+    const postMessage = Worker.prototype.postMessage;
+    t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+        if (message.action === 'begin') {
+            if (!firstWriter) firstWriter = this;
+            else nextWriter = this;
+        }
+        if (message.action === 'get' && message.args.key === 'articles') {
+            if (!failedWorker) {
+                failedWorker = this;
+                void this.terminate();
+                return;
+            }
+            recoveredWorker = this;
+        }
+        return postMessage.call(this, message, transfer);
+    });
+    await db.put('articles', '[{"link":"before"}]');
+    const crashed = assert.rejects(db.get('articles'), { code: 'SQLITE_READER_EXIT', message: /snapshot reader worker exited/ });
+    assert.equal(await db.get('feeds'), '[]');
+    await crashed;
+    await db.put('articles', '[{"link":"after"}]');
+    assert.equal(await db.get('articles'), '[{"link":"after"}]');
+    assert.notEqual(recoveredWorker, failedWorker);
+    assert.equal(firstWriter, nextWriter);
+    assert.equal(fatal.mock.callCount(), 0);
+    assert.ok(warn.mock.calls.some(call => /\[SQLITE READER EXIT\].*snapshot.*exited.*restart in/.test(call.arguments[0])));
+});
+
+test('closing cancels a reader restart already waiting on backoff', async t => {
+    const { open } = await fixture(t);
+    const db = open();
+    await db.cacheList('');
+    t.mock.method(console, 'warn', () => {});
+    const now = performance.now();
+    t.mock.method(performance, 'now', () => now);
+    const postMessage = Worker.prototype.postMessage;
+    let crashed;
+    t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+        if (!crashed && message.action === 'cacheList') {
+            crashed = this;
+            void this.terminate();
+            return;
+        }
+        return postMessage.call(this, message, transfer);
+    });
+    await assert.rejects(db.cacheList(''), { code: 'SQLITE_READER_EXIT' });
+
+    const waiting = Promise.withResolvers();
+    const setTimer = globalThis.setTimeout;
+    t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+        if (ms > 0 && ms <= 100) {
+            waiting.resolve();
+            return setTimer(callback, 5000, ...args);
+        }
+        return setTimer(callback, ms, ...args);
+    });
+    const retry = assert.rejects(db.cacheList(''), { code: 'SQLITE_READER_EXIT' });
+    await promptly(waiting.promise);
+
+    const on = t.mock.method(Worker.prototype, 'on');
+    await promptly(db.close());
+    await retry;
+    assert.equal(on.mock.calls.filter(call => call.arguments[0] === 'message').length, 0);
+});
+
+test('the reader heap guard tolerates headroom and transient spikes, then recovers after sustained pressure', async t => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    const { open } = await fixture(t, { feeds: '[]', articles: '[{"link":"article"}]' });
+    const db = open();
+    const emit = Worker.prototype.emit;
+    t.mock.method(Worker.prototype, 'emit', function (event, message, ...args) {
+        if (event === 'message' && message.heapSizeLimit) message = { ...message, heapSizeLimit: 3072 * 1024 * 1024 };
+        return emit.call(this, event, message, ...args);
+    });
+    await db.get('articles');
+    let attempt;
+    const postMessage = Worker.prototype.postMessage;
+    t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+        if (attempt && !attempt.worker && message.action === 'get' && message.args.key === 'articles') {
+            attempt.worker = this;
+            attempt.release = () => postMessage.call(this, message, transfer);
+            return;
+        }
+        return postMessage.call(this, message, transfer);
+    });
+    const getHeapStatistics = Worker.prototype.getHeapStatistics;
+    t.mock.method(Worker.prototype, 'getHeapStatistics', function () {
+        if (this !== attempt?.worker) return getHeapStatistics.call(this);
+        const sample = attempt.samples.shift() ?? (attempt.complete ? 385 : 449);
+        attempt.sampleCount++;
+        if (attempt.complete && !attempt.samples.length && attempt.release) {
+            attempt.release();
+            attempt.release = undefined;
+        }
+        return Promise.resolve({ used_heap_size: sample * 1024 * 1024 });
+    });
+    attempt = { samples: [449, 385, 449, 385, 385], sampleCount: 0, complete: true };
+    assert.equal(await promptly(db.get('articles')), '[{"link":"article"}]');
+    assert.ok(attempt.sampleCount >= 5);
+    assert.ok(!warn.mock.calls.some(call => /\[SQLITE READER EXIT\]/.test(call.arguments[0])));
+
+    attempt = { samples: [449, 449], sampleCount: 0 };
+    await assert.rejects(promptly(db.get('articles')), {
+        code: 'SQLITE_READER_EXIT', message: /exceeded the 448 MiB reader threshold in two consecutive samples/
+    });
+    assert.equal(attempt.sampleCount, 2);
+    attempt = undefined;
+    assert.equal(await db.get('articles'), '[{"link":"article"}]');
+    assert.ok(warn.mock.calls.some(call => /snapshot.*exceeded the 448 MiB reader threshold/.test(call.arguments[0])));
+});
+
+test('an active article trace sends bulk materialization to the snapshot reader', async t => {
+    const { root, open } = await fixture(t, { feeds: '[]', articles: '[{"link":"article"}]', smartClusters: '[{"link":"cluster"}]' });
+    const db = open();
+    const writer = createTraceWriter(path.join(root, 'diagnostics', 'article-traces.jsonl'));
+    const tracer = createArticleTracer(root, { writer, log() {} });
+    const trace = tracer.start('https://example.test/article', { lane: 'p0' });
+    let snapshot, interactive;
+    const postMessage = Worker.prototype.postMessage;
+    t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+        if (message.action === 'cacheList') snapshot = this;
+        if (message.action === 'info' && message.args.key === 'feeds') interactive = this;
+        if (message.action === 'get' && ['articles', 'smartClusters'].includes(message.args.key)) assert.equal(this, snapshot);
+        return postMessage.call(this, message, transfer);
+    });
+    await db.get('feeds');
+    await db.cacheList('');
+    assert.notEqual(interactive, snapshot);
+    assert.equal(snapshot.resourceLimits.maxOldGenerationSizeMb, 384);
+    assert.ok(interactive.resourceLimits.maxOldGenerationSizeMb >= 128);
+    await trace.run(async () => {
+        assert.equal(await db.get('articles'), '[{"link":"article"}]');
+        assert.equal(await db.get('smartClusters'), '[{"link":"cluster"}]');
+    });
+    trace.finish({ outcome: 'ok' });
+    await writer.flush();
+});
+
+function setStreamTimeouts(t, idle, total) {
+    for (const [name, value] of [['RSS_SQLITE_STREAM_IDLE_TIMEOUT_MS', idle], ['RSS_SQLITE_STREAM_TIMEOUT_MS', total]]) {
+        const previous = process.env[name];
+        process.env[name] = String(value);
+        t.after(() => {
+            if (previous === undefined) delete process.env[name];
+            else process.env[name] = previous;
+        });
+    }
+}
+
+for (const total of [4000, 800]) {
+    test(total === 4000 ? 'acknowledgements keep a snapshot stream alive beyond its idle timeout'
+        : 'the absolute snapshot stream timeout still applies while acknowledgements arrive', async t => {
+        setStreamTimeouts(t, 700, total);
+        const rows = Array.from({ length: 1537 }, (_, i) => ({ link: 'story-' + i }));
+        const { open } = await fixture(t, { feeds: '[]', articles: '[]', smartClusters: JSON.stringify(rows) });
+        const db = open();
+        const postMessage = MessagePort.prototype.postMessage;
+        const ackTimers = [];
+        t.after(() => ackTimers.forEach(clearTimeout));
+        t.mock.method(MessagePort.prototype, 'postMessage', function (message, ...args) {
+            if (message === null) {
+                ackTimers.push(setTimeout(() => postMessage.call(this, message, ...args), 240));
+                return;
+            }
+            return postMessage.call(this, message, ...args);
+        });
+        const read = db.get('smartClusters', { type: 'json', chunked: true });
+        if (total === 4000) {
+            assert.deepEqual(await read, rows);
+            assert.equal(ackTimers.length, 4);
+        } else {
+            await assert.rejects(read, { code: 'SQLITE_STREAM_TIMEOUT', message: /smartClusters exceeded 800 ms total/ });
+        }
+    });
+}
+
+test('a stalled snapshot stream times out, releases its WAL transaction and allows the next read', async t => {
+    setStreamTimeouts(t, 300, 4000);
+    const { root, open } = await fixture(t, { feeds: '[]', articles: '[]', smartClusters: '[{"link":"old"}]' });
+    const db = open();
+    const ack = Promise.withResolvers();
+    const postMessage = MessagePort.prototype.postMessage;
+    t.mock.method(MessagePort.prototype, 'postMessage', function (message, ...args) {
+        if (message === null) { ack.resolve(); return; }
+        return postMessage.call(this, message, ...args);
+    });
+    const timeout = assert.rejects(db.get('smartClusters', { type: 'json', chunked: true }),
+        { code: 'SQLITE_STREAM_TIMEOUT', message: /smartClusters exceeded 300 ms without an acknowledgement/ });
+    await ack.promise;
+    await timeout;
+    // The sole reader connection can start a new read transaction afterward.
+    assert.equal(await db.get('smartClusters'), '[{"link":"old"}]');
+    const check = new DatabaseSync(path.join(root, 'database_state/reader.sqlite'));
+    try {
+        await db.put('smartClusters', '[{"link":"new"}]');
+        assert.equal(check.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get().busy, 0);
+    } finally { check.close(); }
+});
+
+test('a toggle applies after the queued publication and preserves its alias and pruning changes', async t => {
+    const { open } = await fixture(t, { feeds: '[]', articles: '[]',
+        hiddenStates: '["https://example.test/pruned"]' });
+    const db = open();
+    await db.get('hiddenStates');
+    const commitHeld = Promise.withResolvers();
+    let release, attempted;
+    const postMessage = Worker.prototype.postMessage;
+    t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+        if (message.action === 'commit' && !release) {
+            release = () => postMessage.call(this, message, transfer);
+            commitHeld.resolve();
+            return;
+        }
+        return postMessage.call(this, message, transfer);
+    });
+    let toggle;
+    const routeStarted = Promise.withResolvers();
+    registerSettingsRoutes({
+        app: { get() {}, post(path, _auth, handler) { if (path === '/api/toggle') toggle = handler; } },
+        env: { RSS_DATA: {
+            ...db,
+            updateMany(...args) {
+                routeStarted.resolve();
+                return db.updateMany(...args);
+            },
+            put(...args) {
+                routeStarted.resolve();
+                return db.put(...args);
+            }
+        } }
+    });
+    const queuedPublication = db.put('hiddenStates', '["https://example.test/repaired"]');
+    const res = { status(code) { assert.equal(code, 200); return this; }, send(value) { assert.equal(value, 'Toggled'); } };
+    try {
+        await commitHeld.promise;
+        attempted = toggle({ body: { list: 'hiddenStates', link: 'https://example.test/new', forceAdd: true } }, res);
+        await promptly(routeStarted.promise);
+    } finally {
+        release?.();
+        await Promise.all([queuedPublication, attempted]);
+    }
+    assert.deepEqual(await db.get('hiddenStates', { type: 'json' }),
+        ['https://example.test/repaired', 'https://example.test/new']);
+});
+
+test('an exact no-op article update omits the write and keeps collection fingerprints', async t => {
+    const rows = [{ link: 'one', relatedArticles: [] }, { link: 'two' }];
+    const json = JSON.stringify(rows);
+    const { open } = await fixture(t, { feeds: '[]', articles: json, smartClusters: json });
+    const db = open(), keys = ['smartClusters', 'articles'];
+    const before = await Promise.all(keys.map(key => db.get(key, { fingerprint: true })));
+    const sent = [];
+    const postMessage = Worker.prototype.postMessage;
+    t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+        if (message.action === 'commit') sent.push(Object.keys(message.args.changes));
+        return postMessage.call(this, message, transfer);
+    });
+    const result = await db.updateMany(keys, data => Object.fromEntries(keys.map(key => [key, JSON.stringify(data[key])])));
+    assert.deepEqual(sent, [[]]);
+    assert.deepEqual(result.changed, []);
+    assert.deepEqual(await Promise.all(before.map(fingerprint => fingerprint.readAsync())), [json, json]);
+    rows[1].title = 'changed';
+    await db.updateMany(keys, data => ({ articles: JSON.stringify([data.articles[0], rows[1]]) }));
+    assert.deepEqual(sent[1], ['articles']);
+    assert.deepEqual(await db.get('articles', { type: 'json', chunked: true }), rows);
+    assert.equal(await before[0].readAsync(), json);
+    await assert.rejects(before[1].readAsync(), { code: 'SQLITE_SNAPSHOT_CHANGED' });
 });
 
 test('SQLite slow execution warnings report the three longest collections even within the wait warning interval', async t => {
@@ -188,7 +553,7 @@ test('SQLite slow execution warnings report the three longest collections even w
     for (const [i, call] of warn.mock.calls.entries()) {
         const line = call.arguments[0];
         const [, workerMs, mainMs, keys] = line.match(
-            /runMs=2006 .* workerMs=(\d+) mainMs=(\d+) postMs=6 phases=begin=\d+,read=\d+,commit=\d+,commitSql=\d+,stats=\d+ keys=(\S+)$/);
+            /runMs=2006 .* workerMs=(\d+) mainMs=(\d+) postMs=6 phases=begin=\d+,read=\d+,commit=\d+,commitSql=\d+,stats=\d+ keys=(\S+) lane=writer commitCpuMs=\d+ commitSqlCpuMs=\d+ walBytes=\d+$/);
         assert.ok(Math.abs(Number(workerMs) + Number(mainMs) - 2006) <= 1);
         const entries = keys.split(';');
         assert.equal(entries.length, 3);
@@ -255,12 +620,18 @@ test('SQLite worker reports transaction phases and collection work alongside nor
     assertPhases(commit.timing, ['commit', 'commitSql']);
     const [articles, published, child] = commit.timing.keys;
     assert.equal(commit.timing.keys.length, 3);
-    assertKey(articles, { key: 'articles', rows: 3, changed: 2, deleted: 1, sideWrites: 5,
+    assertKey(articles, { key: 'articles', rows: 3, changed: 2, deleted: 1, sideWrites: 3,
         bytes: next.reduce((sum, row) => sum + JSON.stringify(row).length, 0) }, commit.timing.phases.commit);
     assert.equal(published.key, 'topStoriesPublished');
     assertKey(child, { key: '$topStoriesPublished.articles', rows: 1, changed: 1, deleted: 0, sideWrites: 0,
         bytes: JSON.stringify(unchanged).length }, commit.timing.phases.commit);
     assert.ok(articles.ms + published.ms + child.ms <= commit.timing.phases.commit);
+
+    const identicalBegin = await request('begin', { keys: [] });
+    const identical = await request('commit', { token: identicalBegin.result.token, changes: { articles: JSON.stringify(next) } });
+    assert.deepEqual(identical.result.changed, []);
+    assertKey(identical.timing.keys[0], { key: 'articles', rows: 0, changed: 0, deleted: 0, sideWrites: 0, bytes: 0 },
+        identical.timing.phases.commit);
 
     const stats = await request('stats');
     assertPhases(stats.timing, ['stats']);

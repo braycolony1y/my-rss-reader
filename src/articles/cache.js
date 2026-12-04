@@ -53,7 +53,7 @@ export function createArticleCache({
     }
 
     const getCachedThreadCreationTime = createCachedThreadCreationLookup({
-        filename: articleCacheFilename, readCached: readLastKnownCachedArticle
+        filename: articleCacheFilename, stat: fs.stat, readCached: readLastKnownCachedArticle
     });
 
     async function _initArticleCacheIndex() {

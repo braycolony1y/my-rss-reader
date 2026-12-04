@@ -1,15 +1,49 @@
-import { applyGoogleNewsDestinations, googleNewsRepairDestination } from '../../articles/google-news-repair.js';
+import { createRequire } from 'node:module';
 import { isExactGoogleNewsDecode } from '../../google-news-destination.js';
 import { boundCacheObject, CACHE_RETENTION } from './cache-retention.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { hash, describe, tableFor, rowIdentity, CRITICAL_ARRAYS, CHILD_FIELDS } from './codec.js';
+import { hash, describe, tableFor, rowIdentity, CRITICAL_ARRAYS, CHILD_FIELDS, ARTICLE_KEYS } from './codec.js';
 import { normalizeStateUrl } from '../../utils/state-url.js';
 import { ARTICLE_ORIGINAL_LINK_INDEX, MEMBER_ORIGINAL_LINK_INDEX, ORIGINAL_LINK_LOOKUP,
     ORIGINAL_LINK_VALUE, MEMBER_NESTED_INDEX, MEMBER_NESTED_VALUE, CACHE_PENDING_INDEX, CACHE_PENDING_ROWS,
     CACHE_DISMISSAL_EXPIRY_INDEX, CACHE_DISMISSAL_EXPIRY, CACHE_DISMISSAL_ROWS } from './schema.js';
 
 const ENTRY_BATCH_SIZE = 500;
+const MEMBER_READ_BYTES = 1024 * 1024;
+const PROJECTION_CACHE_BYTES = 8 * 1024 * 1024;
 const PATCH_DIGEST_PREFIX = 'row-patch:';
+const RETAIN_SMART_DESTINATIONS = new Set(['smartRawArticles', 'smartClusters', 'smartClusteringInputs']);
+// The publisher registry is needed only for writes. Keep it out of read workers
+// and retain a synchronous repository API for offline callers.
+const require = createRequire(import.meta.url);
+
+function serializedArticle(row, relatedRows) {
+    const json = row.payload;
+    if (!row.related) return json;
+    const field = '"relatedArticles":[' + (relatedRows.get(row.row_key) || []).map(member => member.payload).join(',') + ']';
+    if (json === '{}') return '{' + field + '}';
+    if (row.related === 1) return '{' + field + ',' + json.slice(1);
+
+    // Split at the original property position. Copy the stored member JSON
+    // directly, preserving its spelling and the root object's key order.
+    const tokens = /["\[\]{},]/g, escapes = /["\\]/g;
+    let depth = 0, remaining = row.related - 1;
+    for (let token; (token = tokens.exec(json));) {
+        if (token[0] === '"') {
+            escapes.lastIndex = tokens.lastIndex;
+            for (let end; (end = escapes.exec(json));) {
+                if (end[0] === '"') break;
+                escapes.lastIndex++;
+            }
+            tokens.lastIndex = escapes.lastIndex;
+        } else if (token[0] === '{' || token[0] === '[') depth++;
+        else if (token[0] === '}' || token[0] === ']') depth--;
+        else if (depth === 1 && --remaining === 0) {
+            return json.slice(0, tokens.lastIndex) + field + ',' + json.slice(tokens.lastIndex);
+        }
+    }
+    return json.slice(0, -1) + ',' + field + '}';
+}
 
 export function measureCollection(timings, key, operation, parentTiming) {
     if (!timings) return operation();
@@ -26,10 +60,20 @@ export function measureCollection(timings, key, operation, parentTiming) {
     }
 }
 
-export function createRepository(db) {
+export function createRepository(db, { trackInput = true } = {}) {
     const prepared = new Map();
     const sql = text => { if (!prepared.has(text)) prepared.set(text, db.prepare(text)); return prepared.get(text); };
     let writes = 0, unchanged = 0;
+    const inputFingerprints = new Map();
+    const projectionCache = new Map();
+    let projectionBytes = 0;
+    function rememberInput(key, prior, inputDigest) {
+        inputFingerprints.set(key, { revision: prior.revision, digest: prior.digest, inputDigest });
+    }
+    function sameInput(key, prior, inputDigest) {
+        const known = inputFingerprints.get(key);
+        return known && known.revision === prior?.revision && known.digest === prior.digest && known.inputDigest === inputDigest;
+    }
     const info = key => sql('SELECT * FROM collections WHERE name=?').get(key);
     const source = (url, timing) => {
         if (!url) return null;
@@ -37,22 +81,24 @@ export function createRepository(db) {
         if (timing) timing.sideWrites += Number(inserted.changes);
         return sql('SELECT id FROM sources WHERE url=?').get(String(url)).id;
     };
-    function record(key, id, position, value, timing, timings) {
+    function record(key, id, position, value, timing, timings, articleRows) {
         if(CHILD_FIELDS[key]?.has(id) && value && typeof value==='object') {
             const child=`$${key}.${id}`;
             write(child,value,{allowLargeReduction:true},timings,timing);
             value={$sqliteCollection:child};
         }
-        return writeRow(key, id, position, value, timing);
+        return writeRow(key, id, position, value, timing, articleRows);
     }
-    function writeRow(key, id, position, value, timing) {
+    function writeRow(key, id, position, value, timing, articleRows) {
         const table = tableFor(key), serialized = JSON.stringify(value), digest = hash(serialized);
         if (timing) {
             timing.rows++;
             // Existing string length is a cheap byte estimate for mostly ASCII JSON.
             timing.bytes += serialized.length;
         }
-        const prior = sql(`SELECT digest,position FROM ${table} WHERE collection=? AND row_key=?`).get(key,id);
+        const prior = articleRows ? articleRows.previous.get(id)
+            : sql(`SELECT digest,position${table === 'articles' ? ',related' : ''} FROM ${table} WHERE collection=? AND row_key=?`).get(key,id);
+        articleRows?.previous.delete(id);
         if (prior?.digest === digest) {
             if (prior.position !== position) { sql(`UPDATE ${table} SET position=? WHERE collection=? AND row_key=?`).run(position,key,id); writes++; }
             else unchanged++;
@@ -63,22 +109,34 @@ export function createRepository(db) {
             const related = Array.isArray(article.relatedArticles), payload = related ? { ...article } : value;
             if (related) delete payload.relatedArticles;
             const date = Date.parse(article.pubDate || '');
+            let sourceId = articleRows?.sources.get(article.feedUrl);
+            if (sourceId === undefined) {
+                sourceId = source(article.feedUrl, timing);
+                articleRows?.sources.set(article.feedUrl, sourceId);
+            }
             sql(`INSERT INTO articles(collection,row_key,position,source_id,link,normalized_link,article_id,cluster_id,title,category,region,published_at,hotness,payload,related,digest)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(collection,row_key) DO UPDATE SET
                 position=excluded.position,source_id=excluded.source_id,link=excluded.link,normalized_link=excluded.normalized_link,article_id=excluded.article_id,
                 cluster_id=excluded.cluster_id,title=excluded.title,category=excluded.category,region=excluded.region,
                 published_at=excluded.published_at,hotness=excluded.hotness,payload=excluded.payload,related=excluded.related,digest=excluded.digest`)
-                .run(key,id,position,source(article.feedUrl,timing),article.link == null ? null : String(article.link),normalizeStateUrl(article.link),
+                .run(key,id,position,sourceId,article.link == null ? null : String(article.link),normalizeStateUrl(article.link),
                     article.articleKey == null ? null : String(article.articleKey),article.clusterId == null ? null : String(article.clusterId),
                     article.title == null ? null : String(article.title),article.smartCategory ?? article.feedCategory ?? null,
                     article.region ?? null,Number.isFinite(date) ? date : null,Number.isFinite(article.hotness) ? article.hotness : null,
-                    JSON.stringify(payload),related ? Object.keys(article).indexOf('relatedArticles') + 1 : 0,digest);
-            const removedMembers = sql('DELETE FROM cluster_members WHERE collection=? AND cluster_key=?').run(key,id);
-            if (timing) timing.sideWrites += Number(removedMembers.changes);
+                    related ? JSON.stringify(payload) : serialized,related ? Object.keys(article).indexOf('relatedArticles') + 1 : 0,digest);
+            if (prior?.related) {
+                const removedMembers = sql('DELETE FROM cluster_members WHERE collection=? AND cluster_key=? AND position>=?')
+                    .run(key, id, related ? article.relatedArticles.length : 0);
+                if (timing) timing.sideWrites += Number(removedMembers.changes);
+            }
             if (related) {
-                for (const [i, member] of article.relatedArticles.entries())
-                    sql('INSERT INTO cluster_members VALUES(?,?,?,?,?)').run(key,id,i,member?.link ?? null,JSON.stringify(member));
-                if (timing) timing.sideWrites += article.relatedArticles.length;
+                const upsertMember = sql(`INSERT INTO cluster_members VALUES(?,?,?,?,?)
+                    ON CONFLICT(collection,cluster_key,position) DO UPDATE SET link=excluded.link,payload=excluded.payload
+                    WHERE cluster_members.payload<>excluded.payload OR cluster_members.link IS NOT excluded.link`);
+                for (const [i, member] of article.relatedArticles.entries()) {
+                    const result = upsertMember.run(key,id,i,member?.link ?? null,JSON.stringify(member));
+                    if (timing) timing.sideWrites += Number(result.changes);
+                }
             }
             const removedRankings = sql('DELETE FROM rankings WHERE collection=? AND article_key=?').run(key,id);
             if (timing) timing.sideWrites += Number(removedRankings.changes);
@@ -117,35 +175,137 @@ export function createRepository(db) {
         }
         return value;
     }
+    function* rowBatches(key, table) {
+        // A child collection can recursively open the same query shape.
+        const cursor = db.prepare(`SELECT * FROM ${table} WHERE collection=? ORDER BY position`).iterate(key);
+        let rows = [], bytes = 0;
+        for (const row of cursor) {
+            row.bytes = Buffer.byteLength(row.payload ?? row.value);
+            if (rows.length && (rows.length === ENTRY_BATCH_SIZE || bytes + row.bytes > MEMBER_READ_BYTES)) {
+                yield rows;
+                rows = [];
+                bytes = 0;
+            }
+            bytes += row.bytes;
+            rows.push(row);
+        }
+        if (rows.length) yield rows;
+    }
     function* entries(key) {
         const table = tableFor(key);
-        // A child collection can recursively open the same query shape. Its
-        // iterator must have its own statement rather than reset a cached one.
-        for (const row of db.prepare(`SELECT * FROM ${table} WHERE collection=? ORDER BY position`).iterate(key))
-            yield { key:row.row_key, value:materialize(row,key), digest:row.digest };
+        for (const rows of rowBatches(key, table)) {
+            const related = table === 'articles' ? membersFor(key, rows) : undefined;
+            for (const row of rows) {
+                // Size from stored text, including split member payloads.
+                const members = related?.get(row.row_key);
+                let bytes = row.bytes;
+                if (members) {
+                    bytes += 24;
+                    for (const member of members) bytes += Buffer.byteLength(member.payload) + 1;
+                }
+                yield { key: row.row_key, value: materialize(row, key, related), digest: row.digest, bytes };
+            }
+        }
     }
-    function read(key, timing) {
+    function arrayField(key, field) {
+        const table = tableFor(key);
+        if (table === 'articles' || table === 'feeds') return null;
+        const rows = sql(`SELECT row_key,
+            CASE WHEN row_key=? AND substr(value,1,1)='[' THEN '[]' ELSE value END AS value,
+            row_key=? AND substr(value,1,1)='[' AS streamed
+            FROM ${table} WHERE collection=? ORDER BY position`).all(field,field,key);
+        if (!rows.some(row => row.streamed)) return null;
+        let bytes = 0;
+        const value = Object.fromEntries(rows.map(row => {
+            bytes += Buffer.byteLength(row.row_key) + Buffer.byteLength(row.value) + 4;
+            return [row.row_key, materialize(row,key)];
+        }));
+        const items = db.prepare(`SELECT item.key AS position, type,
+            CASE WHEN type='integer' THEN CAST(item.value AS REAL) ELSE item.value END AS value
+            FROM json_each((SELECT value FROM ${table} WHERE collection=? AND row_key=?)) AS item`);
+        function* elements() {
+            for (const row of items.iterate(key,field)) {
+                let value = row.value;
+                // SQLite's text value is unquoted. Structured clone needs the
+                // decoded string, so its UTF-8 length is enough for sizing.
+                const bytes = typeof value === 'string' ? Buffer.byteLength(value) + 2 : 32;
+                if (row.type === 'true' || row.type === 'false') value = row.type === 'true';
+                if (row.type === 'object' || row.type === 'array') value = JSON.parse(value);
+                // JSON string escapes can encode lone surrogates. Use their
+                // JSON spelling when SQLite's UTF-8 text conversion is lossy.
+                if (row.type === 'text' && value.includes('\uFFFD')) {
+                    value = JSON.parse(sql(`SELECT value -> CAST(? AS INTEGER) AS json
+                        FROM ${table} WHERE collection=? AND row_key=?`).get(row.position,key,field).json);
+                }
+                yield { value, bytes };
+            }
+        }
+        return { value, bytes, elements: elements() };
+    }
+    function read(key, timing, describeInput) {
         const descriptor = info(key);
         if (!descriptor) return null;
         const serialized = serializeCollection(key, descriptor, timing);
         if (timing) timing.bytes = serialized.length;
+        if (trackInput && descriptor.shape !== 'scalar' && descriptor.encoding === 'json' && ARTICLE_KEYS.has(key) && canRememberInput(key, serialized)) {
+            rememberInput(key, descriptor, hash(serialized));
+            if (describeInput) describeInput.sameInputSafe = true;
+        }
         return descriptor.shape === 'scalar' || descriptor.encoding !== 'json' ? JSON.parse(serialized) : serialized;
     }
-    function serializeCollection(key,descriptor=info(key),timing){
-        if(!descriptor)return 'null';
-        if(descriptor.shape==='scalar')return descriptor.scalar;
-        const array=descriptor.shape==='array',parts=[array?'[':'{'];let first=true;
-        const relatedRows = tableFor(key)==='articles' ? membersFor(key) : undefined;
-        for(const row of db.prepare(`SELECT * FROM ${tableFor(key)} WHERE collection=? ORDER BY position`).iterate(key)){
-            let json=row.payload??row.value;
-            if(CHILD_FIELDS[key]?.has(row.row_key)){
-                const marker=JSON.parse(json);
-                if(marker?.$sqliteCollection===`$${key}.${row.row_key}`)json=serializeCollection(marker.$sqliteCollection);
-            }else if(tableFor(key)==='articles'&&row.related)json=JSON.stringify(materialize(row,key,relatedRows));
-            parts.push((first?'':',')+(array?'':JSON.stringify(row.row_key)+':')+json);first=false;
-            if (timing) timing.rows++;
+    function serializeCollection(key, descriptor = info(key), timing) {
+        let serialized = '';
+        for (const part of serializedParts(key, descriptor, timing)) serialized += part;
+        return serialized;
+    }
+    function* serializedParts(key, descriptor, timing) {
+        if (!descriptor || descriptor.shape === 'scalar') {
+            yield descriptor ? descriptor.scalar : 'null';
+            return;
         }
-        parts.push(array?']':'}');return parts.join('');
+        const table = tableFor(key), array = descriptor.shape === 'array';
+        yield array ? '[' : '{';
+        let first = true;
+        for (const rows of rowBatches(key, table)) {
+            const related = table === 'articles' ? membersFor(key, rows) : undefined;
+            for (const row of rows) {
+                let json = row.payload ?? row.value;
+                if (CHILD_FIELDS[key]?.has(row.row_key)) {
+                    const marker = JSON.parse(json);
+                    if (marker?.$sqliteCollection === `$${key}.${row.row_key}`) {
+                        yield (first ? '' : ',') + (array ? '' : JSON.stringify(row.row_key) + ':');
+                        yield* serializedParts(marker.$sqliteCollection, info(marker.$sqliteCollection));
+                        first = false;
+                        if (timing) timing.rows++;
+                        continue;
+                    }
+                } else if (table === 'articles' && row.related) json = serializedArticle(row, related);
+                yield (first ? '' : ',') + (array ? '' : JSON.stringify(row.row_key) + ':') + json;
+                first = false;
+                if (timing) timing.rows++;
+            }
+        }
+        yield array ? ']' : '}';
+    }
+    function transferCollection(key, descriptor, timing, transfer) {
+        const jsonChunks = [];
+        let chunk = '', bytes = 0;
+        const flush = () => {
+            // Dedicated backing stores can be transferred to the main thread.
+            const buffer = Buffer.allocUnsafeSlow(Buffer.byteLength(chunk));
+            buffer.write(chunk);
+            chunk = '';
+            jsonChunks.push(buffer);
+            transfer.push(buffer.buffer);
+            bytes += buffer.length;
+        };
+        for (const part of serializedParts(key, descriptor, timing)) {
+            chunk += part;
+            timing.bytes += part.length;
+            if (chunk.length >= 256 * 1024) flush();
+        }
+        if (chunk) flush();
+        return { jsonChunks, bytes };
     }
     function beginCollection(key, encoding, shape, timing) {
         const previous = info(key);
@@ -162,43 +322,78 @@ export function createRepository(db) {
             .run(encoding,shape,digest,count,scalar,key);
         return changed;
     }
-    function write(key, value, options = {}, timings, parentTiming) {
-        return measureCollection(timings, key, timing => writeCollection(key, value, options, timing, timings), parentTiming);
+    function canRememberInput(key, json) {
+        // Stored/canonical JSON cannot hide a wrapper hostname in escapes.
+        // An input with a wrapper may need to preserve a newly resolved URL.
+        return !RETAIN_SMART_DESTINATIONS.has(key) || !json.includes('news.google.com/');
     }
-    function writeCollection(key, value, options, timing, timings) {
+    function write(key, value, options = {}, timings, parentTiming, transferred = false) {
+        return measureCollection(timings, key, timing => writeCollection(key, value, options, timing, timings, transferred), parentTiming);
+    }
+    function writeCollection(key, value, options, timing, timings, transferred) {
         if (value === undefined) throw Error(`Undefined database value: ${key}`);
-        const described = describe(key,value), {encoding,shape}=described;
         const prior = info(key);
-        const decoded = prior && Array.isArray(described.decoded) && ['smartRawArticles', 'smartClusters', 'smartClusteringInputs'].includes(key)
-            ? retainSmartDestinations(key, described.decoded) : boundCacheObject(key, described.decoded);
+        const articleKey = ARTICLE_KEYS.has(key);
+        // UTF-8 hashing replaces lone UTF-16 surrogates. Keep the normal
+        // parse path for a raw string where replacement would change it.
+        const inputDigest = articleKey && (transferred || (typeof value === 'string' && value.isWellFormed()))
+            ? hash(value) : undefined;
+        if (inputDigest && sameInput(key, prior, inputDigest)) {
+            unchanged += prior.item_count;
+            return false;
+        }
+        if (transferred) value = Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('utf8');
+        const described = describe(key,value), {encoding,shape}=described;
+        const retain = prior && shape === 'array' && RETAIN_SMART_DESTINATIONS.has(key);
+        let hasWrappers = false;
+        const decoded = retain
+            ? retainSmartDestinations(key, described.decoded, () => { hasWrappers = true; })
+            : boundCacheObject(key, described.decoded);
         const count = shape === 'array' ? decoded.length : shape === 'object' ? Object.keys(decoded).length : 0;
         if (prior && CRITICAL_ARRAYS.has(key)) {
             if (prior.item_count > 0 && !count && !(key === 'blockedArticleKeywords' && options.allowLargeReduction)) throw Error(`[DB SAFETY] Refusing to wipe ${prior.item_count} ${key}`);
             const minimum = key === 'feeds' && prior.item_count >= 3 ? .5 : prior.item_count >= 20 ? .1 : 0;
             if (minimum && count < Math.ceil(prior.item_count * minimum) && !options.allowLargeReduction) throw Error(`[DB SAFETY] Refusing unexpected ${key} reduction`);
         }
-        const previous = beginCollection(key,encoding,shape,timing);
+        const previous = prior?.encoding === encoding && prior.shape === shape ? prior : beginCollection(key,encoding,shape,timing);
         if (shape === 'scalar') {
             const scalarDigest = hash(JSON.stringify(value)), scalar = JSON.stringify(value);
             if (timing) timing.bytes = scalar.length;
             return finishCollection(key,previous,encoding,shape,scalarDigest,0,scalar);
         }
-        const seen = new Map(), keep = new Set(), digest = [];
+        const table = tableFor(key);
+        // Read unchanged article fingerprints in one scan. Only changed
+        // payloads touch relational columns, member rows or source indexes.
+        const articleRows = articleKey ? {
+            previous: new Map(sql('SELECT row_key,digest,position,related FROM articles WHERE collection=?').all(key)
+                .map(row => [row.row_key, row])),
+            sources: new Map()
+        } : undefined;
+        const seen = new Map(), keep = articleRows ? null : new Set(), digest = createHash('sha256');
+        digest.update('[');
         const iterable = shape === 'array' ? decoded.entries() : Object.entries(decoded);
         let position = 0;
         for (const [index,item] of iterable) {
             const id = shape === 'array' ? rowIdentity(item,index,seen) : index;
-            keep.add(id); const rowDigest=record(key,id,position++,item,timing,timings);
-            digest.push([id,CHILD_FIELDS[key]?.has(id) && item && typeof item==='object' ? info(`$${key}.${id}`).digest : rowDigest]);
+            keep?.add(id);
+            const rowDigest = record(key, id, position++, item, timing, timings, articleRows);
+            const effective = CHILD_FIELDS[key]?.has(id) && item && typeof item === 'object' ? info(`$${key}.${id}`).digest : rowDigest;
+            digest.update((position > 1 ? ',' : '') + JSON.stringify([id, effective]));
         }
-        for (const row of sql(`SELECT row_key FROM ${tableFor(key)} WHERE collection=?`).all(key)) {
-            if (!keep.has(row.row_key)) {
-                const deleted = sql(`DELETE FROM ${tableFor(key)} WHERE collection=? AND row_key=?`).run(key,row.row_key);
-                if (timing) timing.deleted += Number(deleted.changes);
-                writes++;
-            }
+        const missing = articleRows ? articleRows.previous.values()
+            : sql(`SELECT row_key FROM ${table} WHERE collection=?`).all(key).filter(row => !keep.has(row.row_key));
+        for (const row of missing) {
+            const deleted = sql(`DELETE FROM ${table} WHERE collection=? AND row_key=?`).run(key,row.row_key);
+            if (timing) timing.deleted += Number(deleted.changes);
+            writes++;
         }
-        return finishCollection(key,previous,encoding,shape,hash(JSON.stringify(digest)),count);
+        const changed = finishCollection(key, previous, encoding, shape, digest.update(']').digest('hex'), count);
+        // Remember only inputs that bypassed destination repair. For the
+        // first Smart write, keep the conservative raw check (no prior to scan).
+        const mayIntroduceAliases = inputDigest && RETAIN_SMART_DESTINATIONS.has(key) && !retain
+            && (value.includes('\u005c') || !canRememberInput(key, value));
+        if (inputDigest && (!changed || (!hasWrappers && !mayIntroduceAliases))) rememberInput(key, info(key), inputDigest);
+        return changed;
     }
     // One indexed child query per page/corpus instead of one query per cluster.
     function membersFor(key, rows) {
@@ -248,9 +443,9 @@ export function createRepository(db) {
         const rows=sql(query).all(...params),members=membersFor(key,rows);
         return rows.map(row => materialize(row,key,members));
     }
-    function linkProjection(key) {
+    function linkProjection(key, descriptor = info(key)) {
         if (tableFor(key) !== 'articles') throw Error('Link projection requires article collection');
-        if (!info(key)) return null;
+        if (!descriptor) return null;
         // Read sparse expression values directly from their indexes. The ordered
         // collection reads below only need relational columns.
         const indexedValues = (table, index, value, lookup = value) => new Map(sql(`SELECT rowid,${value} AS value
@@ -272,6 +467,29 @@ export function createRepository(db) {
         return sql('SELECT rowid,row_key,link,related FROM articles WHERE collection=? ORDER BY position').all(key)
             .map(row => ({...projected(row.link, articleOriginals.get(row.rowid)),
                 ...(row.related ? { relatedArticles: related.get(row.row_key) || [] } : {})}));
+    }
+    function serializedLinkProjection(key, descriptor, timing) {
+        if (!descriptor) return null;
+        const cached = projectionCache.get(key);
+        if (cached?.revision === descriptor.revision && cached.digest === descriptor.digest) return cached.value.toString('utf8');
+        if (cached) {
+            projectionCache.delete(key);
+            projectionBytes -= cached.bytes;
+        }
+        const projectedRows = linkProjection(key, descriptor);
+        if (timing) timing.rows = projectedRows.length;
+        const value = JSON.stringify(projectedRows);
+        const bytes = Buffer.byteLength(value);
+        if (bytes <= PROJECTION_CACHE_BYTES) {
+            while (projectionBytes + bytes > PROJECTION_CACHE_BYTES) {
+                const oldest = projectionCache.keys().next().value;
+                projectionBytes -= projectionCache.get(oldest).bytes;
+                projectionCache.delete(oldest);
+            }
+            projectionCache.set(key, { revision: descriptor.revision, digest: descriptor.digest, value: Buffer.from(value), bytes });
+            projectionBytes += bytes;
+        }
+        return value;
     }
     function mapEntries(key,ids,timing){
         if(!info(key))return {};
@@ -438,7 +656,7 @@ export function createRepository(db) {
         return key === 'cacheIdentityLedger' && descriptor.shape === 'object'
             ? mapDigest(key, { canonical: true }).digest : descriptor.digest;
     }
-    function retainSmartDestinations(key, articles) {
+    function retainSmartDestinations(key, articles, onWrappers) {
         const wrappers = new Map();
         const collect = article => {
             if (typeof article?.link === 'string' && article.link.includes('news.google.com/')) {
@@ -450,6 +668,7 @@ export function createRepository(db) {
         };
         for (const article of articles) collect(article);
         if (!wrappers.size) return articles;
+        onWrappers();
 
         const links = JSON.stringify([...wrappers.keys()]);
         const originalMatch = `collection=? AND ${ORIGINAL_LINK_LOOKUP} IS NOT NULL
@@ -457,6 +676,8 @@ export function createRepository(db) {
         const originals = sql(`SELECT link,payload FROM articles INDEXED BY ${ARTICLE_ORIGINAL_LINK_INDEX} WHERE ${originalMatch}
             UNION ALL SELECT link,payload FROM cluster_members INDEXED BY ${MEMBER_ORIGINAL_LINK_INDEX} WHERE ${originalMatch}`)
             .all(key, links, key, links);
+        if (!originals.length) return articles;
+        const { applyGoogleNewsDestinations, googleNewsRepairDestination } = require('../../articles/google-news-repair.js');
         const destinations = Object.create(null);
         for (const row of originals) {
             const article = JSON.parse(row.payload);
@@ -472,6 +693,7 @@ export function createRepository(db) {
     }
 
     function repairGoogleNewsUrls(destinations, timings) {
+        const { applyGoogleNewsDestinations, googleNewsRepairDestination } = require('../../articles/google-news-repair.js');
         const acceptedAliases = new Map();
         for (const [wrapper, mapping] of Object.entries(destinations)) {
             if (!isExactGoogleNewsDecode(mapping?.source)) continue;
@@ -535,7 +757,7 @@ export function createRepository(db) {
         }
         return { changed: [...changed] };
     }
-    return { info, read, write, record, entries, beginCollection, finishCollection, findArticles,linkProjection,mapEntries,patchMap,refreshDigest,repairGoogleNewsUrls,
+    return { info, read, transferCollection, write, record, entries, arrayField, beginCollection, finishCollection, findArticles,linkProjection,serializedLinkProjection,mapEntries,patchMap,refreshDigest,repairGoogleNewsUrls,
         getChildEntries, patchChildEntries, cacheLedgerPending, expiredCacheDismissals, exportDigest,
         keys: ({internal=false}={}) => sql(internal?'SELECT name FROM collections ORDER BY name':"SELECT name FROM collections WHERE name NOT LIKE '$%' ORDER BY name").all().map(row=>row.name),
         stats: () => ({writes,unchanged,statements:prepared.size}),

@@ -23,22 +23,30 @@ function* prepareReviewGroups(groups, automatic) {
     }
   }
 
-  const uniqueArticles = articles =>
-    [...new Map(
-      (articles || []).map(article => [getArticleId(article), article])
-    ).values()];
+  function* indexArticles(articles) {
+    const unique = new Map();
+    for (const article of articles || []) {
+      unique.set(getArticleId(article), article);
+      yield 'indexReviewComponent';
+    }
+    return unique;
+  }
 
-  const dedupeComponents = components => {
+  function* dedupeComponents(components) {
     const result = [];
     const seen = new Set();
     for (const component of components || []) {
-      const articles = uniqueArticles(component).sort((left, right) =>
-        getArticleId(left).localeCompare(getArticleId(right))
-      );
-      if (!articles.length) continue;
-      const key = articles.map(getArticleId).join('|');
+      const indexed = yield* indexArticles(component);
+      if (!indexed.size) continue;
+      const ids = [...indexed.keys()].sort((left, right) => left.localeCompare(right));
+      const key = ids.join('|');
       if (seen.has(key)) continue;
       seen.add(key);
+      const articles = [];
+      for (const id of ids) {
+        articles.push(indexed.get(id));
+        yield 'orderReviewComponent';
+      }
       result.push(articles);
     }
     return result;
@@ -46,14 +54,19 @@ function* prepareReviewGroups(groups, automatic) {
 
   const result = [];
   for (const group of groups) {
-    const originalArticles = uniqueArticles(group.articles || []);
-    const storedComponents = Array.isArray(group.deterministicComponents)
-      ? group.deterministicComponents.map(componentIds =>
-        (componentIds || [])
-          .map(articleId => articleById.get(articleId))
-          .filter(Boolean)
-      )
-      : [];
+    const originalArticles = [...(yield* indexArticles(group.articles)).values()];
+    const storedComponents = [];
+    if (Array.isArray(group.deterministicComponents)) {
+      for (const componentIds of group.deterministicComponents) {
+        const component = [];
+        for (const id of componentIds || []) {
+          const article = articleById.get(id);
+          if (article) component.push(article);
+          yield 'restoreReviewComponents';
+        }
+        storedComponents.push(component);
+      }
+    }
     const affected = [...new Set(originalArticles.map(article => owner.get(getArticleId(article))))]
       .filter(index => index !== undefined);
     const affectedComponents = affected.map(index => automatic[index].articles);
@@ -77,18 +90,18 @@ function* prepareReviewGroups(groups, automatic) {
       if (!established.includes(index)) return component.articles;
       return [component.articles.slice().sort((a, b) => getArticleId(a).localeCompare(getArticleId(b)))[0]];
     });
-    const deferredComponents = dedupeComponents([
+    const deferredComponents = yield* dedupeComponents([
       ...storedComponents,
       ...affectedComponents
     ]);
-    const reviewUniverse = uniqueArticles([
+    const reviewUniverse = [...(yield* indexArticles([
       ...originalArticles,
       ...deferredComponents.flat()
-    ]);
+    ])).values()];
 
     result.push({
       ...group,
-      articles: articles.length ? uniqueArticles(articles) : originalArticles,
+      articles: articles.length ? [...(yield* indexArticles(articles)).values()] : originalArticles,
       fullRepartition,
       deferredComponents:
         deferredComponents.length
@@ -105,28 +118,28 @@ function* prepareReviewGroups(groups, automatic) {
       yield 'combineReviewGroups';
       const ids = new Set(result[i].articles.map(getArticleId));
       if ((result[i].fullRepartition || result[j].fullRepartition) && result[j].articles.some(a => ids.has(getArticleId(a)))) {
-        const merged = new Map([...result[i].articles, ...result[j].articles].map(a => [getArticleId(a), a]));
+        const merged = yield* indexArticles([...result[i].articles, ...result[j].articles]);
         const touched = new Set(
           [...merged.keys()]
             .map(id => owner.get(id))
             .filter(index => index !== undefined)
         );
         const touchedArticles = [...touched].flatMap(index => automatic[index].articles);
-        const deferredComponents = dedupeComponents([
+        const deferredComponents = yield* dedupeComponents([
           ...(result[i].deferredComponents || []),
           ...(result[j].deferredComponents || []),
           ...[...touched].map(index => automatic[index].articles)
         ]);
-        const reviewUniverse = uniqueArticles([
+        const reviewUniverse = [...(yield* indexArticles([
           ...(result[i].reviewUniverse || []),
           ...(result[j].reviewUniverse || []),
           ...touchedArticles,
           ...deferredComponents.flat()
-        ]);
+        ])).values()];
         result[i] = {
           ...result[i],
           fullRepartition: true,
-          articles: touchedArticles.length ? uniqueArticles(touchedArticles) : uniqueArticles([...merged.values()]),
+          articles: touchedArticles.length ? [...(yield* indexArticles(touchedArticles)).values()] : [...merged.values()],
           deferredComponents,
           reviewUniverse
         };

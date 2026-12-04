@@ -7,9 +7,13 @@ export function createSmartRefreshMetrics() { return { articlesChecked: 0, newAr
 
 export async function recordSmartRefreshMetrics(db, metrics) {
 try {
-        const cumulative = (await db.get('smartClusteringCounters', { type: 'json' })) || {};
-        for (const [key, value] of Object.entries(metrics)) if (typeof value === 'number') cumulative[key] = (Number(cumulative[key]) || 0) + value;
-        await db.put('smartClusteringCounters', JSON.stringify(cumulative));
+        await db.updateMany(['smartClusteringCounters'], ({ smartClusteringCounters }) => {
+          const cumulative = smartClusteringCounters || {};
+          for (const [key, value] of Object.entries(metrics)) {
+            if (typeof value === 'number') cumulative[key] = (Number(cumulative[key]) || 0) + value;
+          }
+          return { smartClusteringCounters: JSON.stringify(cumulative) };
+        });
         console.log('[SMART SYNC METRICS]', JSON.stringify(metrics));
       } catch (error) { console.warn('[SMART METRICS]', error.message); }
 }

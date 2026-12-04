@@ -47,33 +47,34 @@ export function createArticlePresentation({
         return digest;
     };
 
-    let unavailableSourceMutation = Promise.resolve();
-
     function markUnavailableSourceUrl(url) {
         const normalizedUrl = normalizeStateUrl(url);
         if (!normalizedUrl) return Promise.resolve();
-        unavailableSourceMutation = unavailableSourceMutation.catch(() => {}).then(async () => {
-            const urls = await env.RSS_DATA.get('unavailableSourceUrls', { type: 'json' }) || [];
+        let changed = false;
+        return env.RSS_DATA.updateMany(['unavailableSourceUrls'], ({ unavailableSourceUrls }) => {
+            const urls = unavailableSourceUrls || [];
             const unavailable = new NormalizedSet(urls);
-            if (unavailable.has(normalizedUrl)) return;
-            urls.push(normalizedUrl);
-            await env.RSS_DATA.put('unavailableSourceUrls', JSON.stringify(urls));
-            smartApiViewCache.clear();
+            if (unavailable.has(normalizedUrl)) return {};
+            changed = true;
+            return { unavailableSourceUrls: JSON.stringify([...urls, normalizedUrl]) };
+        }).then(() => {
+            if (changed) smartApiViewCache.clear();
         });
-        return unavailableSourceMutation;
     }
 
     function clearUnavailableSourceUrl(url) {
         const normalizedUrl = normalizeStateUrl(url);
         if (!normalizedUrl) return Promise.resolve();
-        unavailableSourceMutation = unavailableSourceMutation.catch(() => {}).then(async () => {
-            const urls = await env.RSS_DATA.get('unavailableSourceUrls', { type: 'json' }) || [];
+        let changed = false;
+        return env.RSS_DATA.updateMany(['unavailableSourceUrls'], ({ unavailableSourceUrls }) => {
+            const urls = unavailableSourceUrls || [];
             const nextUrls = urls.filter(value => normalizeStateUrl(value) !== normalizedUrl);
-            if (nextUrls.length === urls.length) return;
-            await env.RSS_DATA.put('unavailableSourceUrls', JSON.stringify(nextUrls));
-            smartApiViewCache.clear();
+            if (nextUrls.length === urls.length) return {};
+            changed = true;
+            return { unavailableSourceUrls: JSON.stringify(nextUrls) };
+        }).then(() => {
+            if (changed) smartApiViewCache.clear();
         });
-        return unavailableSourceMutation;
     }
 
     function isInvestingSmartArticle(article) {

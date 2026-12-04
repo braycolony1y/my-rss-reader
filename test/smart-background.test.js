@@ -88,7 +88,11 @@ function memoryDb(initial) {
   return {
     store,
     get: async key => (store.has(key) ? JSON.parse(store.get(key)) : null),
-    put: async (key, value) => { store.set(key, value); }
+    put: async (key, value) => { store.set(key, value); },
+    updateMany: async (keys, update) => {
+      const current = Object.fromEntries(keys.map(key => [key, JSON.parse(store.get(key) ?? 'null')]));
+      for (const [key, value] of Object.entries(update(current))) store.set(key, value);
+    }
   };
 }
 

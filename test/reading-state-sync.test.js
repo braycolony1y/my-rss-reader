@@ -2,7 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { registerSettingsRoutes } from '../src/routes/settings-routes.js';
+import { createSqliteDatabaseStore } from '../src/database/sqlite/store.js';
+import { addMemoryUpdates } from './helpers/memory-updates.js';
+
+async function sqliteStates(t, state) {
+    const root = await fs.mkdtemp('/tmp/rss-state-sync-');
+    const store = createSqliteDatabaseStore({ root });
+    t.after(async () => { await store.close(); await fs.rm(root, { recursive: true, force: true }); });
+    await fs.writeFile(path.join(root, 'database.json'), JSON.stringify(Object.fromEntries(
+        Object.entries({ feeds: [], articles: [], ...state }).map(([key, value]) => [key, JSON.stringify(value)])
+    )));
+    return store.env;
+}
 
 function loadClientModule(context, path) {
     vm.runInContext(readFileSync(new URL(`../public/js/${path}.js`, import.meta.url), 'utf8'), context);
@@ -20,10 +34,13 @@ test('two devices retain concurrent read writes and receive VOZ positions and re
     const state = { userPreferences: { voz_last_read_post_123456: '{"index":"42","absId":"789"}' }, readStates: [], savedStates: ['https://example.com/saved'] };
     registerSettingsRoutes({
         app: { get: (url, ...args) => handlers[url] = args.at(-1), post: (url, ...args) => handlers[url] = args.at(-1) },
-        env: { RSS_DATA: {
+        env: { RSS_DATA: addMemoryUpdates({
             get: async key => structuredClone(state[key]),
-            put: async (key, value) => { await new Promise(resolve => setTimeout(resolve, 5)); state[key] = JSON.parse(value); }
-        } },
+            putMany: async writes => {
+                await new Promise(resolve => setTimeout(resolve, 5));
+                for (const [key, value] of Object.entries(writes)) state[key] = JSON.parse(value);
+            }
+        }, state) },
         normalizeClusteringModel: value => value
     });
     const response = () => ({ setHeader() {}, status() { return this; }, send() {}, json(value) { this.data = value; } });
@@ -58,49 +75,41 @@ test('decoded cards mark the publisher URL and can clear both read aliases', asy
     assert.equal(app.unreadCounts.total, 1);
 });
 
-test('batch state updates preserve existing entries above the legacy cap after repair', async () => {
+test('batch state updates preserve existing entries above the legacy cap after repair', async t => {
     const handlers = {};
     const originalLink = 'https://news.google.com/read/example';
     const destination = 'https://example.com/decoded';
     const original = [originalLink, destination, ...Array.from({ length: 2000 }, (_, i) => `https://example.com/${i}`)];
-    const state = { readStates: original, googleNewsUrlCache: { [originalLink]: { resolvedUrl: destination } } };
+    const env = await sqliteStates(t, { readStates: original, googleNewsUrlCache: { [originalLink]: { resolvedUrl: destination } } });
     registerSettingsRoutes({
         app: { get() {}, post: (url, ...args) => handlers[url] = args.at(-1) },
-        env: { RSS_DATA: {
-            get: async key => structuredClone(state[key]),
-            put: async (key, value) => { state[key] = JSON.parse(value); }
-        } }
+        env
     });
     const res = { status() { return this; }, send() {} };
     await handlers['/api/toggle-batch']({ body: { links: [original.at(-1)], list: 'readStates', forceRemove: true } }, res);
-    assert.deepEqual(state.readStates, original.slice(0, -1));
+    assert.deepEqual(await env.RSS_DATA.get('readStates', { type: 'json' }), original.slice(0, -1));
 });
 
-test('single and batch state updates cap distinct identities and keep both aliases', async () => {
+test('single and batch state updates cap distinct identities and keep both aliases', async t => {
     const handlers = {};
     const originalLink = 'https://news.google.com/read/example';
     const destination = 'https://example.com/decoded';
     const legacy = Array.from({ length: 2500 }, (_, i) => 'https://example.com/' + i);
-    const state = { hiddenStates: [...legacy, originalLink, destination] };
+    const env = await sqliteStates(t, {
+        hiddenStates: [...legacy, originalLink, destination],
+        googleNewsUrlCache: { [originalLink]: { resolvedUrl: destination } }
+    });
     registerSettingsRoutes({
         app: { get() {}, post: (url, ...args) => handlers[url] = args.at(-1) },
-        env: { RSS_DATA: {
-            get: async key => structuredClone(state[key]),
-            getEntries: async (key, keys) => {
-                assert.equal(key, 'googleNewsUrlCache');
-                assert.deepEqual(keys, [originalLink]);
-                return { [originalLink]: { resolvedUrl: destination } };
-            },
-            put: async (key, value) => { state[key] = JSON.parse(value); }
-        } }
+        env
     });
     const res = { status() { return this; }, send() {} };
     const single = 'https://example.com/new';
     await handlers['/api/toggle']({ body: { link: single, list: 'hiddenStates', forceAdd: true } }, res);
-    assert.deepEqual(state.hiddenStates, [...legacy.slice(-1998), originalLink, destination, single]);
+    assert.deepEqual(await env.RSS_DATA.get('hiddenStates', { type: 'json' }), [...legacy.slice(-1998), originalLink, destination, single]);
     const batch = ['https://example.com/batch1', 'https://example.com/batch2'];
     await handlers['/api/toggle-batch']({ body: { links: batch, list: 'hiddenStates', forceAdd: true } }, res);
-    assert.deepEqual(state.hiddenStates, [...legacy.slice(-1996), originalLink, destination, single, ...batch]);
+    assert.deepEqual(await env.RSS_DATA.get('hiddenStates', { type: 'json' }), [...legacy.slice(-1996), originalLink, destination, single, ...batch]);
 });
 
 test('hidden badge counts normalized aliases once and keeps unmatched entries', () => {

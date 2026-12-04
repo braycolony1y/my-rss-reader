@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { canonicalIdentity, extractThreadSnapshot, reconcilePosts, contentHash, extractLegacyPosts } from '../src/board/thread-model.js';
+import { canonicalIdentity, canonicalUrl, extractThreadSnapshot, reconcilePosts, contentHash, extractLegacyPosts } from '../src/board/thread-model.js';
 import { createBoardCache } from '../src/board/cache-service.js';
 import { createSqliteDatabaseStore } from '../src/database/sqlite/store.js';
 import { renderArchive } from '../src/board/presentation.js';
 import { addMemoryBoardLedger } from './helpers/memory-board-ledger.js';
+import { addMemoryUpdates } from './helpers/memory-updates.js';
 const url = 'https://voz.vn/t/sample.123/';
 const id = canonicalIdentity(url);
 const post = (post_id, content = 'Original', position = 1, page = 1) => ({ thread_id: id, post_id: String(post_id), author_id: '8', author_name: 'Alice', current_content: `<p>${content}</p>`, created_at: '2026-09-06T00:01:00Z', edited_at: null, current_page: page, current_position: position, current_visible_number: position, permalink: `https://voz.vn/p/${post_id}` });
@@ -19,6 +20,7 @@ async function fixture(t, extra = {}) {
     const values = { articles: [], boardStates: [], userPreferences: { boardFolders: ['cache'], boardFolderMappings: {} }, ...extra.values };
     const db = { get: async key => structuredClone(values[key]), put: async (key, value) => { values[key] = JSON.parse(value); }, putMany: async pairs => { for (const [key, value] of Object.entries(pairs)) values[key] = JSON.parse(value); } };
     addMemoryBoardLedger(db, values);
+    addMemoryUpdates(db, values);
     let time = Date.parse('2026-09-06T00:00:00Z');
     const service = createBoardCache({ env: { RSS_DATA: db }, directory, now: () => time,
         writeJson: (file, data) => fs.writeFile(file, JSON.stringify(data)), fetchPage: extra.fetchPage || (async () => snapshot(1, 1, [post(10)])), ...extra.options });
@@ -274,6 +276,26 @@ test('persisted pending rows are indexed and resolved by membership, folder move
     assert.equal(fields.initialized_at, time);
     assert.ok(ids.every(entryId => !Object.hasOwn(children.articles[entryId], 'pending')));
     assert.deepEqual(ids.map(entryId => children.articles[entryId].auto_added), [true, false, false]);
+});
+
+test('a Board move retries against the pins written immediately before its ledger patch', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rss-board-pin-test-'));
+    const store = createSqliteDatabaseStore({ root });
+    t.after(async () => { await store.close(); await fs.rm(root, { recursive: true, force: true }); });
+    await fs.writeFile(path.join(root, 'database.json'), JSON.stringify({ feeds: '[]', articles: '[]' }));
+    const db = store.env.RSS_DATA;
+    const service = createBoardCache({ env: store.env, directory: path.join(root, 'threads') });
+    await service.initialize();
+    const otherPin = 'https://example.test/repaired-elsewhere';
+    const patch = db.patchChildEntries;
+    let attempts = 0;
+    t.mock.method(db, 'patchChildEntries', async (...args) => {
+        if (args[2].expectedDigests && ++attempts === 1) await db.put('boardStates', JSON.stringify([otherPin]));
+        return patch(...args);
+    });
+    await service.setFolder({ link: url, title: 'VOZ' }, 'Reading');
+    assert.equal(attempts, 2);
+    assert.deepEqual(await db.get('boardStates', { type: 'json' }), [otherPin, canonicalUrl(url)]);
 });
 
 test('an explicit folder move cancels an auto-cache candidate during its fetch', async t => {

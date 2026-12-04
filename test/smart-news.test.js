@@ -55,6 +55,10 @@ test('fetch methods are shared by publisher across Smart categories', async () =
     const db = {
         get: async key => store.get(key) ?? null,
         put: async (key, value) => store.set(key, JSON.parse(value)),
+        updateMany: async (keys, update) => {
+            const current = Object.fromEntries(keys.map(key => [key, structuredClone(store.get(key))]));
+            for (const [key, value] of Object.entries(update(current))) store.set(key, JSON.parse(value));
+        },
         putMany: async () => {}
     };
     const engine = createSmartNewsEngine({ db, helpers: {} });

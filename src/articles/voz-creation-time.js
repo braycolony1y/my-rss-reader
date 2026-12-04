@@ -15,17 +15,17 @@ export function vozThreadCreationTime(url, result) {
     return absoluteTimestamp(created) || absoluteTimestamp(result.date);
 }
 
-// Memoize only the date and file fingerprint, never thread bodies. Reads use
+// Memoize only the date and cache fingerprint, never thread bodies. Reads use
 // the cache owner's page/safety/retention checks without normalizing post HTML.
-export function createCachedThreadCreationLookup({ filename, readCached }) {
+export function createCachedThreadCreationLookup({ filename, stat = fs.stat, readCached }) {
     const dates = new Map();
     return async url => {
         if (!isVozThreadUrl(url)) return null;
         const firstPage = vozCreationTimeUrl(url);
         const file = filename(firstPage);
         try {
-            const stat = await fs.stat(file);
-            const fingerprint = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+            const metadata = await stat(file);
+            const fingerprint = `${metadata.mtimeMs}:${metadata.ctimeMs}:${metadata.size}`;
             const prior = dates.get(file);
             if (prior?.fingerprint === fingerprint && !prior.sourceDeleted) return prior.date;
             const cached = await readCached(firstPage);

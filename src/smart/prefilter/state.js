@@ -2,7 +2,8 @@ import { systemLogMetadata } from './log-metadata.js';
 import { articleIdentity } from './identity.js';
 import { retiredReason, retireSavedReasons } from './retired-reasons.js';
 import { FILTER_VERSION, FILTER_STATE_KEY, SECTIONS, prefilterEnabled, evaluatePolicy } from './policy.js';
-import { stringifyArrayChunked } from '../persistence/stringify-chunked.js';
+import { stringifyArrayParts } from '../persistence/stringify-chunked.js';
+import { createYielder } from '../../utils/yield-budget.js';
 
 const stores = new WeakMap();
 const loadingStores = new WeakMap();
@@ -51,66 +52,79 @@ export function stampDecisions(article, records) {
   return article;
 }
 
-export async function getPrefilterStore(db, metrics = null) {
+export async function getPrefilterStore(db, metrics = null, yielder = createYielder()) {
   if (!stores.has(db)) {
-    if (!loadingStores.has(db)) loadingStores.set(db, loadPrefilterStore(db));
+    if (!loadingStores.has(db)) loadingStores.set(db, loadPrefilterStore(db, yielder));
     try { await loadingStores.get(db); } finally { loadingStores.delete(db); }
   }
   const store = stores.get(db);
-  if (metrics) store.metrics = metrics;
-  return store;
+  return metrics ? { store, metrics, persist: store.persist } : store;
 }
 
-async function loadPrefilterStore(db, metrics = null) {
-  if (stores.has(db)) {
-    const store = stores.get(db);
-    if (metrics) store.metrics = metrics;
-    return store;
-  }
-  let stored = await db.get(FILTER_STATE_KEY, { type: 'json' });
+async function loadPrefilterStore(db, yielder) {
+  let stored = await db.get(FILTER_STATE_KEY, { type: 'json', chunked: 'records' });
+  yielder.reset();
   if (typeof stored === 'string') { try { stored = JSON.parse(stored); } catch { stored = {}; } }
   const records = new Map();
   const index = new Map();
-  const store = { records, index, metrics, dirty: false, revision: 0, pendingWrite: Promise.resolve(), persist: () => {
+  const store = { records, index, dirty: false, revision: 0, pendingWrite: Promise.resolve(), persist: (budget = createYielder()) => {
     const write = store.pendingWrite.then(async () => {
       if (!store.dirty) return;
-      let revision, recordsJson;
+      budget.reset();
+      let revision, parts;
       // Record objects can change while serialization yields. Retry before writing a mixed revision.
       do {
         revision = store.revision;
-        recordsJson = await stringifyArrayChunked([...records.values()].slice(-MAX_RECORDS));
+        parts = await stringifyArrayParts([...records.values()].slice(-MAX_RECORDS), budget);
       } while (store.revision !== revision);
-      await db.put(FILTER_STATE_KEY, `{"filterVersion":${JSON.stringify(FILTER_VERSION)},"records":${recordsJson}}`);
+      parts.unshift(`{"filterVersion":${JSON.stringify(FILTER_VERSION)},"records":`);
+      parts.push('}');
+      budget.observe('encodePrefilterState');
+      try {
+        if (db.putJsonParts) await db.putJsonParts(FILTER_STATE_KEY, parts);
+        else await db.put(FILTER_STATE_KEY, parts.join(''));
+      } finally {
+        budget.reset();
+      }
       if (store.revision === revision) store.dirty = false;
     });
     store.pendingWrite = write.catch(() => {});
     return write;
   } };
-  const addIndex = record => {
+  const addIndex = (record, publish = true) => {
     for (const [, key] of record.identity.keys) {
       for (const section of SECTIONS) {
         const decision = record.decisions[section];
         if (valid(decision) && decision.status === 'exclude' && decision.final) index.set(`${section}:${key}:${record.identity.revision}`, record);
       }
     }
-    live.set(record.identity.key, record.decisions);
+    if (publish) live.set(record.identity.key, record.decisions);
   };
   store.addIndex = addIndex;
   if (stored?.filterVersion === FILTER_VERSION) {
     if ((stored.records || []).length > MAX_RECORDS) { store.dirty = true; store.revision++; }
     for (const record of (stored.records || []).slice(-MAX_RECORDS)) {
-      if (!record?.identity?.key || Date.now() - record.updatedAt > MAX_AGE) { store.dirty = true; store.revision++; continue; }
-      if (retireSavedReasons(record)) { store.dirty = true; store.revision++; }
-      records.set(record.identity.key, record);
-      addIndex(record);
+      if (!record?.identity?.key || Date.now() - record.updatedAt > MAX_AGE) {
+        store.dirty = true;
+        store.revision++;
+      } else {
+        if (retireSavedReasons(record)) { store.dirty = true; store.revision++; }
+        records.set(record.identity.key, record);
+        addIndex(record, false);
+      }
+      const pause = yielder.maybeYield('indexPrefilterRecords');
+      if (pause) await pause;
     }
   }
+  // Publish the fully loaded decision index together.
+  for (const [key, record] of records) live.set(key, record.decisions);
+  yielder.observe('indexPrefilterRecords');
   stores.set(db, store);
-  await store.persist();
+  await store.persist(yielder);
   return store;
 }
-const count = (store, key) => { if (store.metrics) store.metrics[key] = (store.metrics[key] || 0) + 1; };
-function saveDecision(store, article, identity, section, result, source, stage, reusedFrom = null) {
+const count = (metrics, key) => { if (metrics) metrics[key] = (metrics[key] || 0) + 1; };
+function saveDecision(store, metrics, article, identity, section, result, source, stage, reusedFrom = null) {
   let record = store.records.get(identity.key);
   if (!record) {
     record = { identity, decisions: {}, updatedAt: Date.now() };
@@ -128,10 +142,10 @@ function saveDecision(store, article, identity, section, result, source, stage, 
   store.dirty = true;
   store.revision++;
   if (decision.status === 'exclude' && decision.final) {
-    count(store, `${section}_${source.startsWith('reused_') ? 'reused' : source}_exclusions`);
-    if (store.metrics) {
-      store.metrics.prefilterExcludedByReason ||= {};
-      store.metrics.prefilterExcludedByReason[decision.reasonCode] = (store.metrics.prefilterExcludedByReason[decision.reasonCode] || 0) + 1;
+    count(metrics, `${section}_${source.startsWith('reused_') ? 'reused' : source}_exclusions`);
+    if (metrics) {
+      metrics.prefilterExcludedByReason ||= {};
+      metrics.prefilterExcludedByReason[decision.reasonCode] = (metrics.prefilterExcludedByReason[decision.reasonCode] || 0) + 1;
     }
     console.log('[smart-top-filter]', JSON.stringify({ event: 'smart_top_prefilter', timestamp: decision.evaluatedAt,
       articleId: article.articleKey || article.guid || article.id || null, url: identity.url, title: article.title,
@@ -142,7 +156,8 @@ function saveDecision(store, article, identity, section, result, source, stage, 
   return decision;
 }
 
-export function evaluateCandidate(store, article, sections, evaluator = evaluatePolicy, stage = 'pre_embedding') {
+export function evaluateCandidate(run, article, sections, evaluator = evaluatePolicy, stage = 'pre_embedding') {
+  const { store = run, metrics } = run;
   if (!prefilterEnabled()) return article;
   const applicable = sections.filter(section => SECTIONS.includes(section));
   if (!applicable.length) return article;
@@ -154,29 +169,29 @@ export function evaluateCandidate(store, article, sections, evaluator = evaluate
   live.set(identity.key, article.smartTopPrefilter);
   for (const section of applicable) {
     let firstEncounter = true;
-    if (store.metrics) {
-      let seen = metricSeen.get(store.metrics);
-      if (!seen) { seen = new Set(); metricSeen.set(store.metrics, seen); }
+    if (metrics) {
+      let seen = metricSeen.get(metrics);
+      if (!seen) { seen = new Set(); metricSeen.set(metrics, seen); }
       const key = `${identity.key}:${section}`;
       firstEncounter = !seen.has(key);
       seen.add(key);
-      if (firstEncounter) count(store, `${section}_candidates_seen`);
+      if (firstEncounter) count(metrics, `${section}_candidates_seen`);
     }
     const existing = decisionsFor(article)[section];
     if (valid(existing) && (existing.final || existing.deterministicChecked)) {
-      if (firstEncounter && existing.final && existing.status === 'exclude') count(store, `${section}_reused_exclusions`);
+      if (firstEncounter && existing.final && existing.status === 'exclude') count(metrics, `${section}_reused_exclusions`);
       continue;
     }
     let reused;
     for (const [method, key] of identity.keys) {
       const prior = store.index.get(`${section}:${key}:${identity.revision}`);
       if (!prior) continue;
-      reused = saveDecision(store, article, identity, section, prior.decisions[section], method, stage, prior.decisions[section].decisionId);
+      reused = saveDecision(store, metrics, article, identity, section, prior.decisions[section], method, stage, prior.decisions[section].decisionId);
       break;
     }
     if (reused) continue;
-    count(store, `${section}_deterministic_evaluations`);
-    saveDecision(store, article, identity, section, { ...evaluator(article, section), deterministicChecked: true }, 'deterministic', stage);
+    count(metrics, `${section}_deterministic_evaluations`);
+    saveDecision(store, metrics, article, identity, section, { ...evaluator(article, section), deterministicChecked: true }, 'deterministic', stage);
   }
   // Bound in-memory history as well as the persisted cache. Evicted decisions
   // are simply unknown next time; no unbounded permanent KEEP whitelist.

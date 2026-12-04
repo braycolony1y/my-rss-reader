@@ -13,8 +13,9 @@ parentPort.on('message', async message => {
   }
   try {
     await loadIncrementalEmbeddingSubset(message.file, message.keys, async entries => {
-      for (const entry of Object.entries(entries)) {
-        batch.push(entry);
+      for (const key of Object.keys(entries)) {
+        batch.push([key, entries[key]]);
+        delete entries[key];
         if (batch.length === 128) await sendBatch();
       }
     });

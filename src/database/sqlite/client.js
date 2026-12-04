@@ -1,36 +1,69 @@
-import { Worker } from 'node:worker_threads';
+import { MessageChannel, Worker } from 'node:worker_threads';
+import { statSync } from 'node:fs';
 import { createDatabaseTransactionQueue } from '../transaction-queue.js';
 import { createRevisionCache } from './revision-cache.js';
 import { runStorageMaintenance } from './background-maintenance.js';
 import { traceEvent } from '../../diagnostics/article-trace.js';
 import { createYielder } from '../../utils/yield-budget.js';
+import { ARTICLE_KEYS } from './codec.js';
+
+const BULK_READ_KEYS = new Set([...ARTICLE_KEYS, 'smartTopPrefilterState', 'smartDeferredReviewGroups',
+    'topStoriesPublished', 'smartProgressivePublication', 'storyBriefings', 'cacheIdentityLedger',
+    '$cacheIdentityLedger.articles', '$cacheIdentityLedger.dismissals', 'cacheMembers', 'googleNewsUrlCache',
+    'smartClusteringFailedAttempt', 'smartEditorialAssessmentCache', 'smartEventVerificationCache',
+    'smartVerificationFailures']);
 
 const TRACE_WAIT_MS = 50;
 const SLOW_QUEUE_MS = 1000;
 const SLOW_LOG_INTERVAL_MS = 10_000;
+const READER_HEAP_SAMPLE_MS = 100;
+const READER_HEAP_HEADROOM_MIB = 64;
 
 const logKey = key => encodeURIComponent(String(key).toWellFormed());
 
 // Keep surrogate pairs together when encoding each chunk to UTF-8.
-async function prepareJsonTransfer(changes, keys) {
+async function prepareJsonTransfer(changes, keys, multipart = false) {
     const values = { ...changes }, transfer = [], encoder = new TextEncoder();
     const yielder = createYielder();
     for (const key of keys) {
-        if (typeof values[key] !== 'string' || !Object.hasOwn(changes, key)) throw TypeError('Expected serialized JSON for worker transfer');
-        const json = values[key], chunks = [];
-        let offset = 0;
-        while (offset < json.length) {
-            let end = Math.min(offset + 256 * 1024, json.length);
-            const last = json.charCodeAt(end - 1);
-            if (end < json.length && last >= 0xD800 && last <= 0xDBFF) end--;
-            const chunk = encoder.encode(json.slice(offset, end));
-            chunks.push(chunk);
-            transfer.push(chunk.buffer);
-            offset = end;
+        const parts = multipart ? values[key] : [values[key]];
+        const slices = [];
+        let size = 0;
+        let carry = '';
+        for (const part of parts) {
+            if (typeof part !== 'string') throw TypeError('Expected serialized JSON for worker transfer');
+            if (!part.length) continue;
+            const json = carry + part;
+            const last = json.charCodeAt(json.length - 1);
+            const hasTrailingSurrogate = last >= 0xD800 && last <= 0xDBFF;
+            const length = json.length - Number(hasTrailingSurrogate);
+            carry = hasTrailingSurrogate ? json.slice(-1) : '';
+            for (let offset = 0; offset < length;) {
+                let end = Math.min(offset + 256 * 1024, length);
+                const last = json.charCodeAt(end - 1);
+                if (end < length && last >= 0xD800 && last <= 0xDBFF) end--;
+                const slice = json.slice(offset, end);
+                size += Buffer.byteLength(slice);
+                slices.push(slice);
+                offset = end;
+                const pause = yielder.maybeYield('sizeSqliteJson');
+                if (pause) await pause;
+            }
+        }
+        if (carry) {
+            size += Buffer.byteLength(carry);
+            slices.push(carry);
+        }
+        // Use one transferable allocation so the worker can decode in place.
+        const bytes = new Uint8Array(size);
+        let written = 0;
+        for (const slice of slices) {
+            written += encoder.encodeInto(slice, bytes.subarray(written)).written;
             const pause = yielder.maybeYield('encodeSqliteJson');
             if (pause) await pause;
         }
-        values[key] = chunks;
+        values[key] = bytes;
+        transfer.push(bytes.buffer);
     }
     return { values, keys, transfer };
 }
@@ -40,6 +73,9 @@ function collectTiming(diagnostics, timing) {
     diagnostics.workerMs += timing.workerMs;
     for (const [phase, ms] of Object.entries(timing.phases)) {
         diagnostics.phases[phase] = (diagnostics.phases[phase] ?? 0) + ms;
+    }
+    for (const [phase, ms] of Object.entries(timing.cpu ?? {})) {
+        diagnostics.cpu[phase] = (diagnostics.cpu[phase] ?? 0) + ms;
     }
     for (const entry of timing.keys) {
         const total = diagnostics.keys.get(entry.key);
@@ -56,10 +92,9 @@ function collectTiming(diagnostics, timing) {
     }
 }
 
-export function createSqliteClient(options) {
-    const cache=createRevisionCache({maxBytes:(Number(process.env.RSS_SQLITE_CACHE_MB)||48)*1024*1024});
+function createLaneQueue(lane, walPath) {
     let nextSlowLogAt = -Infinity;
-    const queue = createDatabaseTransactionQueue({ onSettled(timing, diagnostics, holderDiagnostics) {
+    return createDatabaseTransactionQueue({ onSettled(timing, diagnostics, holderDiagnostics) {
         const { action, waitMs, runMs, depthAtEnqueue, holderAction, holderElapsedMs } = timing;
         let slowestHolderKey;
         if (waitMs >= TRACE_WAIT_MS && holderDiagnostics) {
@@ -67,9 +102,10 @@ export function createSqliteClient(options) {
                 if (!slowestHolderKey || entry.ms > slowestHolderKey.ms) slowestHolderKey = entry;
             }
         }
-        const holderKey = slowestHolderKey && logKey(slowestHolderKey.key);
+        const key = slowestHolderKey?.key ?? holderDiagnostics?.collectionKeys?.[0];
+        const holderKey = key === undefined ? undefined : logKey(key);
         if (waitMs >= TRACE_WAIT_MS) traceEvent('db.queue', {
-            action, waitMs: Math.round(waitMs), runMs: Math.round(runMs), depthAtEnqueue, holderAction,
+            action, dbLane: lane, waitMs: Math.round(waitMs), runMs: Math.round(runMs), depthAtEnqueue, holderAction,
             holderElapsedMs: holderElapsedMs === undefined ? undefined : Math.round(holderElapsedMs), holderKey
         });
         if (waitMs < SLOW_QUEUE_MS && runMs < SLOW_QUEUE_MS) return;
@@ -84,49 +120,151 @@ export function createSqliteClient(options) {
         const keys = [...(diagnostics?.keys.values() ?? [])].sort((a, b) => b.ms - a.ms).slice(0, 3)
             .map(({ key, ms, rows, changed, deleted, sideWrites, bytes }) =>
                 `${logKey(key)}:${Math.round(ms)}ms/${rows}r/${changed}c/${deleted}d/${sideWrites}s/${bytes}b`).join(';') || '-';
+        const encode = diagnostics?.encodeMs === undefined ? '' : ' encodeMs=' + Math.round(diagnostics.encodeMs);
+        const cpu = Object.entries(diagnostics?.cpu ?? {})
+            .map(([phase, ms]) => ' ' + phase + 'CpuMs=' + Math.round(ms)).join('');
         const prefix = `[DB QUEUE SLOW] action=${action} waitMs=${Math.round(waitMs)} runMs=${Math.round(runMs)} depth=${depthAtEnqueue} holder=${holderAction || '-'} holderElapsedMs=${holderElapsedMs === undefined ? '-' : Math.round(holderElapsedMs)}`;
-        console.warn(`${prefix} workerMs=${Math.round(workerMs)} mainMs=${Math.round(mainMs)} postMs=${Math.round(diagnostics?.postMs ?? 0)} phases=${phases} keys=${keys}${holderKey ? ` holderKey=${holderKey}` : ''}`);
+        let walBytes;
+        try { walBytes = statSync(walPath, { throwIfNoEntry: false })?.size ?? 0; }
+        catch { walBytes = '-'; }
+        console.warn(`${prefix} workerMs=${Math.round(workerMs)} mainMs=${Math.round(mainMs)} postMs=${Math.round(diagnostics?.postMs ?? 0)} phases=${phases} keys=${keys}${holderKey ? ` holderKey=${holderKey}` : ''} lane=${lane}${encode}${cpu} walBytes=${walBytes}`);
     } });
-    let worker,ready,sequence=0,failure,closed=false,closeAcknowledged=false,onFatal;
-    const pending=new Map();
-    let upgrade,closing=false;
-    const maintenanceAbort=new AbortController(),maintenanceTasks=new Set();
-    function maintenanceRequest(action,settings={}){
-        if(closing)return Promise.reject(Error('SQLite storage closing'));
-        const task=runStorageMaintenance(options,action,settings,maintenanceAbort.signal);
-        maintenanceTasks.add(task);
-        task.then(()=>maintenanceTasks.delete(task),()=>maintenanceTasks.delete(task));
-        return task;
+}
+
+function createWorkerLane(options, lane, onFailure, beforeStart) {
+    const queue = createLaneQueue(lane, `${options.filename}-wal`);
+    const readOnly = lane !== 'writer';
+    const heapLimitMiB = lane === 'interactive' ? 128 : 384;
+    const heapThresholdMiB = heapLimitMiB + READER_HEAP_HEADROOM_MIB;
+    const heapThresholdBytes = heapThresholdMiB * 1024 * 1024;
+    let monitorHeap = false;
+    let worker, ready, sequence = 0, failure, closeAcknowledged = false, closed = false, stopping = false;
+    let exitReason, restartTimer, finishBackoff, retryAt = 0, restartDelay = 100;
+    const pending = new Map();
+    function fail(error) {
+        if (failure) return;
+        failure = error;
+        for (const callback of pending.values()) {
+            clearTimeout(callback.heapTimer);
+            callback.reject(error);
+        }
+        pending.clear();
+        onFailure?.(error);
     }
-    let statistics={storage:'sqlite',writes:0,unchanged:0};
-    function fail(error){const first=!failure;failure=error;cache.clear();for(const callback of pending.values())callback.reject(error);pending.clear();if(first)onFatal?.(error);}
-    function start(){
-        if(ready)return ready;
-        ready=new Promise((resolve,reject)=>{
-            const environment={...process.env};delete environment.NODE_TEST_CONTEXT;
-            worker=new Worker(new URL('./worker.js',import.meta.url),{workerData:options,env:environment,
-                execArgv:[],resourceLimits:{maxOldGenerationSizeMb:384}});
-            worker.on('message',message=>{
-                if(message.ready){if(!pending.size)worker.unref();resolve();return;}
-                if(message.fatal){const error=Object.assign(Error(message.fatal.message),message.fatal);fail(error);reject(error);return;}
-                const callback=pending.get(message.id);if(!callback)return;
-                if(callback.action==='close'&&!message.error)closeAcknowledged=true;
-                pending.delete(message.id);if(!pending.size)worker.unref();
-                collectTiming(callback.diagnostics,message.timing);
-                if(message.error)callback.reject(Object.assign(Error(message.error.message),message.error));else callback.resolve(message.result);
+    function recoverReader(error, started) {
+        failure = ready = worker = undefined;
+        if (performance.now() - started >= 30_000) restartDelay = 100;
+        console.warn(`[SQLITE READER EXIT] ${error.message}${stopping ? '' : ` (restart in ${restartDelay} ms)`}`);
+        if (stopping) return;
+        retryAt = performance.now() + restartDelay;
+        restartTimer = setTimeout(() => { void start().catch(() => {}); }, restartDelay);
+        restartTimer.unref();
+        restartDelay = Math.min(restartDelay * 2, 5000);
+    }
+    function start() {
+        clearTimeout(restartTimer);
+        return ready ??= (async () => {
+            if (beforeStart) await beforeStart();
+            const wait = retryAt - performance.now();
+            if (wait > 0 && !stopping) {
+                await new Promise(resolve => {
+                    const timer = setTimeout(resolve, wait);
+                    finishBackoff = () => { clearTimeout(timer); resolve(); };
+                });
+                finishBackoff = undefined;
+            }
+            if (readOnly && stopping) {
+                throw Object.assign(Error(`SQLite ${lane} reader worker stopped before restart`),
+                    { code: 'SQLITE_READER_EXIT' });
+            }
+            return new Promise((resolve, reject) => {
+                const env = { ...process.env };
+                delete env.NODE_TEST_CONTEXT;
+                const started = performance.now();
+                let instance;
+                exitReason = undefined;
+                try {
+                    instance = worker = new Worker(new URL('./worker.js', import.meta.url), {
+                        workerData: { ...options, lane }, env, execArgv: [],
+                        resourceLimits: { maxOldGenerationSizeMb: heapLimitMiB }
+                    });
+                } catch (cause) {
+                    if (!readOnly) { fail(cause); reject(cause); return; }
+                    const error = Error(`SQLite ${lane} reader worker could not start: ${cause.message}`, { cause });
+                    error.code = 'SQLITE_READER_EXIT';
+                    recoverReader(error, started);
+                    reject(error);
+                    return;
+                }
+                const fatal = error => {
+                    if (readOnly) exitReason ??= error;
+                    else { fail(error); reject(error); }
+                };
+                instance.on('message', message => {
+                    if (message.ready) {
+                        monitorHeap = readOnly && message.heapSizeLimit > heapThresholdBytes;
+                        instance.unref();
+                        resolve();
+                        return;
+                    }
+                    if (message.fatal) { fatal(Object.assign(Error(message.fatal.message), message.fatal)); return; }
+                    const callback = pending.get(message.id);
+                    if (!callback) return;
+                    if (callback.action === 'close' && !message.error) closeAcknowledged = true;
+                    clearTimeout(callback.heapTimer);
+                    pending.delete(message.id);
+                    if (!pending.size) instance.unref();
+                    collectTiming(callback.diagnostics, message.timing);
+                    if (message.error) callback.reject(Object.assign(Error(message.error.message), message.error));
+                    else callback.resolve(message.result);
+                });
+                instance.on('error', fatal);
+                instance.on('exit', code => {
+                    if (pending.size || (!closed && !closeAcknowledged)) {
+                        if (!readOnly) {
+                            const error = Error(`SQLite writer worker exited (${code}); a pending commit may be uncertain. It was not replayed.`);
+                            error.code = 'SQLITE_WORKER_EXIT';
+                            fatal(error);
+                            return;
+                        }
+                        const reason = exitReason ? `: ${exitReason.message}` : '';
+                        const error = Error(`SQLite ${lane} reader worker exited (${code})${reason}`, { cause: exitReason });
+                        error.code = 'SQLITE_READER_EXIT';
+                        fail(error);
+                        reject(error);
+                        recoverReader(error, started);
+                    }
+                });
             });
-            worker.on('error',error=>{fail(error);reject(error);});
-            worker.on('exit',code=>{if(pending.size||(!closed&&!closeAcknowledged)){const error=Error(`SQLite worker exited (${code}); a pending commit may be uncertain. It was not replayed.`);error.code='SQLITE_WORKER_EXIT';fail(error);reject(error);}});
-        });return ready;
+        })();
     }
-    async function sendRequest(diagnostics,action,args={},transfer) {
-        if(failure)throw failure;if(closed)throw Error('SQLite storage closed');await start();if(failure)throw failure;
-        return new Promise((resolve,reject)=>{
-            const id=++sequence;
-            pending.set(id,{resolve,reject,action,diagnostics});worker.ref();
+    function sampleReaderHeap(instance, id, callback, overBudget = false) {
+        callback.heapTimer = setTimeout(async () => {
+            const heap = await instance.getHeapStatistics().catch(() => null);
+            if (!heap || !pending.has(id)) return;
+            const aboveThreshold = heap.used_heap_size > heapThresholdBytes;
+            if (aboveThreshold && overBudget) {
+                exitReason = Error(`used heap ${heap.used_heap_size} bytes exceeded the ${heapThresholdMiB} MiB reader threshold in two consecutive samples`);
+                void instance.terminate().catch(() => {});
+                return;
+            }
+            sampleReaderHeap(instance, id, callback, aboveThreshold);
+        }, READER_HEAP_SAMPLE_MS).unref();
+    }
+    async function sendRequest(diagnostics, action, args = {}, transfer) {
+        if (closed) throw Error('SQLite storage closed');
+        await start();
+        if (failure) throw failure;
+        if (!worker) throw Error(`SQLite ${lane} worker is unavailable`);
+        return new Promise((resolve, reject) => {
+            const id = ++sequence;
+            const callback = { resolve, reject, action, diagnostics };
+            pending.set(id, callback);
+            worker.ref();
             const started = performance.now();
             try {
-                worker.postMessage({id,action,args},transfer);
+                worker.postMessage({ id, action, args }, transfer);
+                if (monitorHeap && action !== 'close') sampleReaderHeap(worker, id, callback);
             } catch (error) {
                 pending.delete(id);
                 if (!pending.size) worker.unref();
@@ -136,37 +274,124 @@ export function createSqliteClient(options) {
             }
         });
     }
-    function runQueued(action, operation, keys) {
-        const diagnostics = { workerMs: 0, postMs: 0, phases: {}, keys: new Map() };
-        return queue.run(() => operation((...args) => sendRequest(diagnostics, ...args), diagnostics.phases), { action, keys, diagnostics });
+    function run(action, operation, keys, encodeMs) {
+        const diagnostics = { workerMs: 0, postMs: 0, phases: {}, keys: new Map(), cpu: {}, encodeMs, collectionKeys: keys };
+        return queue.run(() => operation((...args) => sendRequest(diagnostics, ...args)), { action, keys, diagnostics });
     }
-    const runRequest = (action, args) => runQueued(action, request => request(action, args));
-    const rawValue=result=>result?.value ?? null;
-    function decoded(result){const value=rawValue(result);return typeof value==='string' && result?.info?.encoding!=='native'?JSON.parse(value):value;}
+    const request = (action, args, keys = args?.key ? [args.key] : undefined) =>
+        run(action, send => send(action, args), keys);
+    return { start, queue, run, request, async close() {
+        stopping = true;
+        clearTimeout(restartTimer);
+        finishBackoff?.();
+        // Also acts as a barrier for requests queued before the worker starts.
+        try {
+            await queue.run(() => ready && !failure
+                ? sendRequest({ workerMs: 0, postMs: 0, phases: {}, keys: new Map(), cpu: {} }, 'close') : undefined, { action: 'close' });
+        } catch (error) {
+            if (error.code !== 'SQLITE_READER_EXIT') throw error;
+        } finally {
+            closed = true;
+            if (worker) await worker.terminate();
+        }
+    } };
+}
+
+export function createSqliteClient(options) {
+    const cache = createRevisionCache({ maxBytes: (Number(process.env.RSS_SQLITE_CACHE_MB) || 48) * 1024 * 1024 });
+    let failure, onFatal, upgrade, closing;
+    function fail(error) {
+        if (failure) return;
+        failure = error;
+        cache.clear();
+        onFatal?.(error);
+    }
+    const writer = createWorkerLane(options, 'writer', fail);
+    const interactive = createWorkerLane(options, 'interactive', undefined, writer.start);
+    const snapshot = createWorkerLane(options, 'snapshot', undefined, writer.start);
+    const start = writer.start;
+    const queue = writer.queue;
+    const maintenanceAbort = new AbortController(), maintenanceTasks = new Set();
+    function maintenanceRequest(action, settings = {}) {
+        if (closing) return Promise.reject(Error('SQLite storage closing'));
+        const task = runStorageMaintenance(options, action, settings, maintenanceAbort.signal);
+        maintenanceTasks.add(task);
+        task.then(() => maintenanceTasks.delete(task), () => maintenanceTasks.delete(task));
+        return task;
+    }
+    let statistics = { storage: 'sqlite', writes: 0, unchanged: 0 };
+    function readOperation(lane, action, operation, keys) {
+        if (failure || closing) return Promise.reject(failure || Error('SQLite storage closing'));
+        return lane.run(action, operation, keys);
+    }
+    const readRequest = (lane, action, args, keys) => readOperation(lane, action, request => request(action, args), keys);
+    function rawValue(result) {
+        if (result?.jsonChunks) {
+            let value = '';
+            for (const chunk of result.jsonChunks) {
+                value += Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString('utf8');
+            }
+            result.value = value;
+            delete result.jsonChunks;
+        }
+        return result?.value ?? null;
+    }
+    function decoded(result){const value=rawValue(result);return typeof value==='string' && (result.projection || result?.info?.encoding!=='native')?JSON.parse(value):value;}
+    async function readArrayBatches(request, key, arrayField) {
+        const { port1, port2 } = new MessageChannel();
+        const rows = [];
+        port1.on('message', batch => {
+            rows.push(...batch);
+            port1.postMessage(null);
+        });
+        try {
+            const result = await request('get', { key, batchPort: port2, arrayField }, [port2]);
+            if (result.streamed) {
+                if (result.arrayField) result.value[result.arrayField] = rows;
+                else result.value = rows;
+            }
+            return result;
+        } finally {
+            port1.close();
+        }
+    }
     async function read(key,opts={}) {
-        return runQueued('get',async request=>{
-            const info=await request('info',{key});if(!info)return null;
+        const lane = opts.chunked || BULK_READ_KEYS.has(key) ? snapshot : interactive;
+        const withInfo = async (info, get, stream) => {
+            if(!info)return null;
             if(opts.fingerprint)return Object.freeze({digest:info.digest,
-                readAsync:async()=>rawValue(await runRequest('get',{key,revision:info.revision})),
+                readAsync:async()=>rawValue(await readRequest(lane, 'get', {key,revision:info.revision}, [key])),
                 read(){throw Error('SQLite fingerprint materialization must be awaited');}});
             if(opts.type==='json'){
                 const cached=cache.get(key,info.revision);
                 if(cached!==undefined)return opts.shared?cached:structuredClone(cached);
             }
-            const result=await request('get',{key}),raw=rawValue(result);
+            const batchArray = opts.chunked === true && info.shape === 'array';
+            const batchField = typeof opts.chunked === 'string' && info.shape === 'object' && info.encoding === 'json';
+            const result=opts.type==='json' && (batchArray || batchField)
+                ? await stream(batchField ? opts.chunked : undefined) : await get();
+            const raw=rawValue(result);
             if(!raw)return null;
             if(opts.type!=='json')return raw;
             const value=decoded(result);
-            if(opts.shared)cache.set(key,result.info.revision,value,(typeof raw==='string'?Buffer.byteLength(raw):JSON.stringify(raw).length)*2);
+            if(opts.shared)cache.set(key,result.info.revision,value,
+                (result.bytes ?? (typeof raw==='string'?Buffer.byteLength(raw):JSON.stringify(raw).length))*2);
             return value;
-        });
+        };
+        if (lane === interactive) return readOperation(lane, 'get', async request =>
+            withInfo(await request('info', { key }), () => request('get', { key })), [key]);
+        const info = await readRequest(interactive, 'info', { key });
+        return withInfo(info, () => readRequest(lane, 'get', { key }),
+            field => readOperation(lane, 'get', request => readArrayBatches(request, key, field), [key]));
     }
     async function readMany(keys,{shared=false}={}) {
-        return runQueued('getMany',async request=>{
-            const held=Object.fromEntries(keys.map(key=>[key,cache.peek(key)]));
-            const revisions=Object.fromEntries(keys.filter(key=>held[key]).map(key=>[key,held[key].revision]));
-            const results=await request('getMany',{keys,revisions});
-            return Object.fromEntries(keys.map(key=>{
+        const held=Object.fromEntries(keys.map(key=>[key,cache.peek(key)]));
+        const revisions=Object.fromEntries(keys.filter(key=>held[key]).map(key=>[key,held[key].revision]));
+        const deferKeys = keys.filter(key => BULK_READ_KEYS.has(key));
+        // Keep the whole multi-key result in one WAL snapshot, even when the
+        // interactive worker has to defer a bulk cache miss.
+        const decodeResults = results =>
+            Object.fromEntries(keys.map(key=>{
                 // Same contract as get(key,{type:'json'}): absent or empty is null.
                 const result=results[key];if(!result?.info||(!result.cached&&!rawValue(result)))return [key,null];
                 let value;
@@ -174,47 +399,63 @@ export function createSqliteClient(options) {
                 else{
                     value=decoded(result);
                     if(value && typeof value==='object')cache.set(key,result.info.revision,value,
-                        (typeof result.value==='string'?Buffer.byteLength(result.value):JSON.stringify(value).length)*2);
+                        (result.bytes ?? (typeof result.value==='string'?Buffer.byteLength(result.value):JSON.stringify(value).length))*2);
                 }
                 return [key,shared?value:structuredClone(value)];
             }));
-        });
+        const results = await readRequest(interactive, 'getMany', { keys, revisions, deferKeys }, keys);
+        return decodeResults(results ?? await readRequest(snapshot, 'getMany', { keys, revisions }, keys));
     }
-    async function mutate(action,keys,updater,writeOptions={},readCurrent=true,prepareChanges) {
-        return runQueued(action,async (request,phases)=>{
-            let encoded;
-            if (prepareChanges) {
-                const started = performance.now();
-                try {
-                    encoded = await prepareChanges();
-                } finally {
-                    phases.encode = performance.now() - started;
-                }
-            }
-            const transaction=await request('begin',{keys:readCurrent?keys:[],projections:writeOptions.readProjections});
+    async function mutate(action,keys,updater,writeOptions={},readCurrent=true,encoded) {
+        return writer.run(action,async request=>{
+            const readKeys = readCurrent ? writeOptions.readKeys ?? keys : [];
+            const transaction=await request('begin',{keys:readKeys,projections:writeOptions.readProjections});
             try{
-                const current=readCurrent?Object.fromEntries(keys.map(key=>[key,decoded(transaction.values[key])])):{};
+                const current=Object.fromEntries(readKeys.map(key=>[key,decoded(transaction.values[key])]));
                 const changes=encoded ? encoded.values : updater(current)||{};
                 if(changes?.then){Promise.resolve(changes).catch(()=>{});throw TypeError('Database updater must be synchronous');}
                 for(const key of Object.keys(changes))if(!keys.includes(key))throw Error(`Database updater wrote undeclared key: ${key}`);
                 for(const key of Object.keys(changes))if(writeOptions.readProjections?.[key])throw Error(`Cannot replace projected collection: ${key}`);
+                const writes = { ...changes };
+                for (const [key, value] of Object.entries(writes)) {
+                    const original = transaction.values[key];
+                    if (original?.sameInputSafe && value === original.value) delete writes[key];
+                }
                 const result=await request('commit',{
-                    token:transaction.token,changes,options:writeOptions,transferJsonKeys:encoded?.keys
+                    token:transaction.token,changes:writes,options:writeOptions,transferJsonKeys:encoded?.keys
                 },encoded?.transfer);
                 for(const key of result.changed)cache.invalidate(key);
                 statistics={...statistics,...await request('stats')};
                 return result;
             }catch(error){await request('rollback',{token:transaction.token}).catch(()=>{});throw error;}
-        },keys);
+        }, keys, encoded?.encodeMs);
     }
     // Maintenance writes through a second connection (WAL: one writer, many
     // readers). While it runs, new writes wait here, before entering the FIFO
     // queue, so no save races that writer's lock/busy_timeout; reads keep
     // flowing through the queue against their WAL snapshot.
-    let writeGate=null;
-    const gated=operation=>(...args)=>{
-        if(!writeGate)return operation(...args);
-        return (async()=>{while(writeGate)await writeGate;return operation(...args);})();
+    let writeGate = null, admissionTail;
+    const gated = (operation, prepare) => (...args) => {
+        if (failure || closing) return Promise.reject(failure || Error('SQLite storage closing'));
+        if (!prepare && !admissionTail && !writeGate) return operation(...args);
+        const previous = admissionTail;
+        const { promise, resolve } = Promise.withResolvers();
+        admissionTail = promise;
+        return (async () => {
+            try {
+                await previous;
+                const started = performance.now();
+                const encoded = prepare && await prepare(...args);
+                if (encoded) encoded.encodeMs = performance.now() - started;
+                while (writeGate) await writeGate;
+                // Hold write admission only until enqueue, including when encoding
+                // yields. Preserve call order without occupying the writer's FIFO.
+                return prepare ? operation(...args, encoded) : operation(...args);
+            } finally {
+                if (admissionTail === promise) admissionTail = undefined;
+                resolve();
+            }
+        })();
     };
     async function withWritesHeld(operation){
         while(writeGate)await writeGate;
@@ -225,34 +466,41 @@ export function createSqliteClient(options) {
             return await operation();
         }finally{writeGate=null;release();}
     }
+    const putJsonParts = gated((key, parts, opts, encoded) => mutate('put', [key], null, opts, false, encoded),
+        (key, parts) => prepareJsonTransfer({ [key]: parts }, [key], true));
+    const putMany = gated((changes, { transferJsonKeys, ...opts }, encoded) =>
+        mutate('putMany', Object.keys(changes), () => changes, opts, false, encoded),
+        (changes, { transferJsonKeys }) => transferJsonKeys?.length ? prepareJsonTransfer(changes, transferJsonKeys) : undefined);
     const api={
         get:read,
         getMany:readMany,
         put:gated((key,value,opts={})=>mutate('put',[key],()=>({[key]:value}),opts,false)),
-        putMany:gated((changes,{transferJsonKeys,...opts}={})=>mutate('putMany',Object.keys(changes),()=>changes,opts,false,
-            transferJsonKeys?.length ? ()=>prepareJsonTransfer(changes,transferJsonKeys) : undefined)),
+        putJsonParts(key, parts, opts = {}) { return putJsonParts(key, parts, opts); },
+        putMany(changes, options = {}) { return putMany(changes, options); },
         updateMany:gated((...args)=>mutate('updateMany',...args)),
-        findArticles:(key,query={})=>runRequest('findArticles',{key,options:query}),
-        getEntries:(key,ids)=>runRequest('getEntries',{key,ids}),
-        getChildEntries:(key,ids,selection={})=>runRequest('getChildEntries',{key,ids,selection}),
-        getCacheLedgerPending:()=>runRequest('getCacheLedgerPending'),
-        getExpiredCacheDismissals:now=>runRequest('getExpiredCacheDismissals',{now}),
-        patchChildEntries:gated((key,patches,{fields={},writes={},...options}={})=>runQueued('patchChildEntries',async request=>{
+        findArticles:(key,query={})=>readRequest(
+            query.links || query.normalizedLinks || query.limit != null ? interactive : snapshot,
+            'findArticles', {key,options:query}, [key]),
+        getEntries:(key,ids)=>readRequest(interactive, 'getEntries', {key,ids}, [key]),
+        getChildEntries:(key,ids,selection={})=>readRequest(interactive, 'getChildEntries', {key,ids,selection}, [key]),
+        getCacheLedgerPending:()=>readRequest(snapshot, 'getCacheLedgerPending'),
+        getExpiredCacheDismissals:now=>readRequest(snapshot, 'getExpiredCacheDismissals', {now}),
+        patchChildEntries:gated((key,patches,{fields={},writes={},...options}={})=>writer.run('patchChildEntries',async request=>{
             const result=await request('patchChildEntries',{key,patches,fields,writes,options});
             for(const changed of result.changed)cache.invalidate(changed);
             return result;
         },[key,...Object.keys(writes)])),
-        patchEntries:gated((key,values,remove=[])=>runQueued('patchEntries',async request=>{
+        patchEntries:gated((key,values,remove=[])=>writer.run('patchEntries',async request=>{
             const result=await request('patchEntries',{key,values,remove});
             if(result.changed)cache.invalidate(key);
             return result;
         })),
-        repairGoogleNewsUrls:gated(destinations=>runQueued('repairGoogleNewsUrls',async request=>{
+        repairGoogleNewsUrls:gated(destinations=>writer.run('repairGoogleNewsUrls',async request=>{
             const result=await request('repairGoogleNewsUrls',{destinations});
             for(const key of result.changed)cache.invalidate(key);
             return result;
         })),
-        keys:()=>runRequest('keys'),
+        keys:()=>readRequest(interactive, 'keys'),
         async backup(opts={}){await start();return maintenanceRequest('backup',opts);},
         // compact=false stops after the row phase; the VACUUM phase (which
         // holds writes for up to about a minute on a 1 GB file) runs later.
@@ -285,16 +533,32 @@ export function createSqliteClient(options) {
             // integrity: the backup's full integrity_check of the same database.
             return {...result,integrity:'ok',backup};
         },
-        cacheGet:path=>runRequest('cacheGet',{path}),
-        cacheInfo:path=>runRequest('cacheInfo',{path}),
-        cacheList:prefix=>runRequest('cacheList',{prefix}),
-        cachePut:gated((path,json)=>runRequest('cachePut',{path,json})),
-        cacheRemove:gated(path=>runRequest('cacheRemove',{path})),
-        async close(){if(closed)return;closing=true;maintenanceAbort.abort(Error('SQLite storage closing'));await Promise.allSettled([...maintenanceTasks]);
-            // Writes released by an aborted maintenance enqueue before close.
-            while(writeGate)await writeGate;
-            try{if(ready&&!failure)await runRequest('close');}finally{closed=true;cache.clear();if(worker)await worker.terminate();}},
+        cacheGet:path=>readRequest(interactive, 'cacheGet', {path}),
+        cacheInfo:path=>readRequest(interactive, 'cacheInfo', {path}),
+        cacheList:prefix=>readRequest(snapshot, 'cacheList', {prefix}),
+        cachePut:gated((path,json)=>writer.request('cachePut',{path,json})),
+        cacheRemove:gated(path=>writer.request('cacheRemove',{path})),
+        close() {
+            return closing ??= (async () => {
+                maintenanceAbort.abort(Error('SQLite storage closing'));
+                await Promise.allSettled([...maintenanceTasks]);
+                await admissionTail;
+                while (writeGate) await writeGate;
+                try {
+                    // Release any read snapshots before the writer's final checkpoint.
+                    const readers = await Promise.allSettled([interactive.close(), snapshot.close()]);
+                    await writer.close();
+                    const error = readers.find(result => result.status === 'rejected');
+                    if (error) throw error.reason;
+                } finally { cache.clear(); }
+            })();
+        },
     };
-    return {api,initialize:start,onFatal:handler=>{onFatal=handler;},releaseParsedCache:()=>cache.clear(),
-        resourceState:()=>({...cache.state(),...statistics,persistentValues:{entries:statistics.collections||0,bufferedEntries:0,utf8Bytes:0,unbufferedStringChars:0},transactions:queue.state()})};
+    async function initialize() {
+        await start();
+        try { await interactive.start(); }
+        catch (error) { if (error.code !== 'SQLITE_READER_EXIT') throw error; }
+    }
+    return {api,initialize,onFatal:handler=>{onFatal=handler;},releaseParsedCache:()=>cache.clear(),
+        resourceState:()=>({...cache.state(),...statistics,persistentValues:{entries:statistics.collections||0,bufferedEntries:0,utf8Bytes:0,unbufferedStringChars:0},transactions:queue.state(),readTransactions:{interactive:interactive.queue.state(),snapshot:snapshot.queue.state()}})};
 }

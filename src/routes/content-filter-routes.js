@@ -73,9 +73,14 @@ export function registerContentFilterRoutes({
 
     app.get('/api/content-filter-settings', authMiddleware, async (req, res) => {
         const stored = await env.RSS_DATA.get('blockedArticleKeywords', { type: 'json' }) || [];
-        const keywords = normalizeBlockedKeywordEntries(stored).map(entry => entry.keyword);
+        let keywords = normalizeBlockedKeywordEntries(stored).map(entry => entry.keyword);
         if (JSON.stringify(stored) !== JSON.stringify(keywords)) {
-            await env.RSS_DATA.put('blockedArticleKeywords', JSON.stringify(keywords));
+            await env.RSS_DATA.updateMany(['blockedArticleKeywords'], ({ blockedArticleKeywords }) => {
+                const current = blockedArticleKeywords || [];
+                keywords = normalizeBlockedKeywordEntries(current).map(entry => entry.keyword);
+                const json = JSON.stringify(keywords);
+                return JSON.stringify(current) === json ? {} : { blockedArticleKeywords: json };
+            });
         }
         res.json({ keywords });
     });

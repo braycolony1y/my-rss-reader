@@ -3,19 +3,16 @@ import { rawAllowedDestinations } from '../../ranking/destinations.js';
 import { FILTER_VERSION, prefilterEnabled } from './policy.js';
 import { FILTER_POLICY_REVISION } from './retired-reasons.js';
 import { getPrefilterStore, evaluateCandidate, fullyExcluded, stampDecisions } from './state.js';
-import { runYielding } from '../../utils/yield-budget.js';
+import { createYielder, runYielding } from '../../utils/yield-budget.js';
 
 export const prefilterConfiguration = () => prefilterEnabled() ? [FILTER_VERSION, FILTER_POLICY_REVISION] : [];
-export async function preparePrefilterCandidates({ db, articles, sources, metrics }) {
+export async function preparePrefilterCandidates({ db, articles, sources, metrics }, yielder = createYielder()) {
   if (!prefilterEnabled()) return articles;
-  const store = await getPrefilterStore(db, metrics);
+  yielder.observe('loadPrefilterStore');
+  const store = await getPrefilterStore(db, metrics, yielder);
+  yielder.reset();
   const kept = [];
-  for (let index = 0; index < articles.length; index++) {
-    if (index > 0 && index % 200 === 0) {
-      await new Promise(resolve => setImmediate(resolve));
-      if (metrics) store.metrics = metrics;
-    }
-    const original = articles[index];
+  for (const original of articles) {
     const article = { ...original };
     evaluateCandidate(store, article, rawAllowedDestinations(article, sources));
     if (!fullyExcluded(article)) kept.push(article);
@@ -23,8 +20,12 @@ export async function preparePrefilterCandidates({ db, articles, sources, metric
       metrics.prefilterEmbeddingsAvoided = (metrics.prefilterEmbeddingsAvoided || 0) + 1;
       metrics.prefilterClusterInputsAvoided = (metrics.prefilterClusterInputsAvoided || 0) + 1;
     }
+    const pause = yielder.maybeYield('prefilterCandidates');
+    if (pause) await pause;
   }
-  await store.persist();
+  yielder.observe('prefilterCandidates');
+  await store.persist(yielder);
+  yielder.reset();
   return kept;
 }
 export function survivingArticles(articles, decisions) {
@@ -77,19 +78,38 @@ export function pruneReviewGroup(group) {
   return group;
 }
 
-export async function hydrateStoredClusters(db, clusters, sources) {
+export async function hydrateStoredClusters(db, clusters, sources, yielder = createYielder()) {
   if (!prefilterEnabled()) return clusters;
-  const store = await getPrefilterStore(db);
-  for (const cluster of clusters) {
-    for (const article of [cluster, ...(cluster.relatedArticles || [])]) {
+  yielder.observe('loadStoredClusterDecisions');
+  const store = await getPrefilterStore(db, null, yielder);
+  yielder.reset();
+  const hydrated = [];
+  for (const stored of clusters) {
+    const cluster = { ...stored };
+    const articles = [cluster];
+    if (Array.isArray(stored.relatedArticles)) {
+      cluster.relatedArticles = [];
+      for (const member of stored.relatedArticles) {
+        const article = { ...member };
+        cluster.relatedArticles.push(article);
+        articles.push(article);
+        const pause = yielder.maybeYield('copyStoredClusterMembers');
+        if (pause) await pause;
+      }
+    }
+    for (const article of articles) {
       // Binding only; no rule evaluation or reusable-title search at a later boundary.
       const identity = articleIdentity(article);
       const record = store.records.get(identity.key);
-      if (!record) continue;
-      article.smartTopPrefilterKey = identity.key;
-      article.smartTopPrefilterSections = rawAllowedDestinations(article, sources);
-      article.smartTopPrefilter = record.decisions;
+      if (record) {
+        article.smartTopPrefilterKey = identity.key;
+        article.smartTopPrefilterSections = rawAllowedDestinations(article, sources);
+        article.smartTopPrefilter = { ...record.decisions };
+      }
+      const pause = yielder.maybeYield('hydrateStoredClusters');
+      if (pause) await pause;
     }
+    hydrated.push(cluster);
   }
-  return clusters;
+  return hydrated;
 }

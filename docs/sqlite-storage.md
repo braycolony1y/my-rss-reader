@@ -1,7 +1,7 @@
 # SQLite storage
 
 The default owner is `src/database/sqlite/store.js`. Node 24's built-in SQLite
-runs in a dedicated worker without another database service. The legacy JSON
+runs in worker threads without another database service. The legacy JSON
 implementation remains for comparisons and explicit rollback, never silent
 recovery from stale files.
 
@@ -32,16 +32,52 @@ weights and derived embedding/image caches remain files. Credentials/provider
 operational state stay in their protected configuration locations. Browser
 navigation caches remain local.
 
-Connections use WAL, FULL synchronous durability, foreign keys, a 10-second busy
-timeout and an 8 MiB page cache. Migration temporarily allows 64 MiB. Decoded
-caching defaults to 48 MiB (`RSS_SQLITE_CACHE_MB`) plus weak references to graphs
-still owned by presentation views. Large serialized corpus buffers are not kept.
+One writer FIFO owns transactions. The interactive read-only worker handles
+article cache lookups, keyed reads and user state. A separate read-only worker
+handles bulk and chunked snapshots. The interactive worker checks revisions
+for cached bulk values before admitting a cache miss to the snapshot queue.
+Each FIFO reports slow work with its lane, queue holder and current WAL size
+in bytes. WAL lets both readers see committed data while a Smart
+transaction is open. A read issued during a write may see the previous commit.
+Callers that need the new revision await the write first. Multi-key reads and
+streamed snapshots stay in one read transaction.
 
-updateMany holds BEGIN IMMEDIATE through its synchronous updater and commit.
-Callbacks are never replayed. Errors/expired transactions roll back. Worker death
-rejects uncertain operations, invalidates caches and causes the main owner to
-exit, allowing systemd/WAL recovery. Ranking fingerprints verify revision and
-materialize within the same read transaction.
+SQLite page-cache targets are 32 MiB for the writer, 2 MiB for the interactive
+reader and 4 MiB for the snapshot reader. Migration temporarily allows 64 MiB.
+The two readers add 6 MiB in page-cache targets plus worker runtime, statement
+and transient result memory. Starting both readers added about 23 MiB of
+process RSS in an empty-database fixture. Their V8 old-generation limits
+are 128 MiB and 384 MiB, respectively, and represent ceilings. A reader exit
+rejects that lane's active request and restarts the worker with a logged
+backoff of 100 ms to 5 s. A parent `--max-old-space-size` overrides the native
+worker limits. If a reader reports a V8 heap limit more than 64 MiB above its
+old-generation budget, the client samples used heap every 100 ms during active
+requests. It terminates the reader after two consecutive samples above the
+budget plus 64 MiB.
+The writer can retain up to
+8 MiB of UTF-8 link projections across revisions. The main process continues
+to share one 48 MiB decoded cache (`RSS_SQLITE_CACHE_MB`) across all reads.
+Non-chunked bulk reads transfer encoded buffers and assemble the JSON string
+on the caller side. Streamed rows use a single acknowledged batch of about
+1 MiB or 512 rows. One oversized row travels alone. The inactivity timer resets
+on each acknowledgement and defaults to 30 seconds
+(`RSS_SQLITE_STREAM_IDLE_TIMEOUT_MS`). An absolute cap of 600 seconds
+(`RSS_SQLITE_STREAM_TIMEOUT_MS`) bounds delays to WAL checkpoint reclamation.
+
+Run `nice -n 19 node tools/sqlite-reader-memory.mjs` to sample the snapshot
+worker's heap during a non-chunked 50 MiB synthetic Smart cluster read.
+
+`updateMany` holds `BEGIN IMMEDIATE` through its synchronous updater and commit.
+Callbacks are never replayed. Errors and expired transactions roll back. The
+writer uses FULL synchronous durability and connections use a 10-second busy
+timeout. Ranking fingerprints pin their revision when materialized. Worker
+failure rejects pending work and invalidates decoded caches.
+
+Slow writer logs report the pre-queue encode separately as `encodeMs`. The
+`commit` phase includes transfer decoding, row comparisons and SQL statements
+that change rows. `commitSql` measures SQLite's COMMIT call, including its
+durability and automatic checkpoint work. The `commitCpuMs` and
+`commitSqlCpuMs` fields give writer-thread CPU time for those phases.
 
 Smart processing uses indexed personal/feedback lookups, link-only feed cleanup
 projections, revision fingerprints, and entry-level editorial/verification caches.

@@ -4,38 +4,65 @@ import { normalizeStateUrl } from '../utils/article-utils.js';
 import { publishAppEvent } from '../events.js';
 import { cleanGoogleNewsDestination, googleNewsArticleId } from '../articles/google-news-decode.js';
 
+const ARTICLE_STATE_LIMIT = 2000;
+
 async function articleStateAliases(db, links) {
+    const wrappers = links.map(normalizeStateUrl).filter(link => googleNewsArticleId(link));
+    if (!wrappers.length) return new Map();
+    const mappings = db.getEntries
+        ? await db.getEntries('googleNewsUrlCache', [...new Set(wrappers)])
+        : await db.get('googleNewsUrlCache', { type: 'json' });
+    return aliasesFromMappings(links, mappings);
+}
+
+function aliasesFromMappings(links, mappings) {
     const stateLinks = new Set(links.map(normalizeStateUrl));
-    const wrappers = [...stateLinks].filter(link => googleNewsArticleId(link));
     const aliases = new Map();
-    if (wrappers.length) {
-        const mappings = db.getEntries
-            ? await db.getEntries('googleNewsUrlCache', wrappers)
-            : await db.get('googleNewsUrlCache', { type: 'json' });
-        for (const wrapper of wrappers) {
-            const mapping = mappings?.[wrapper];
-            if (mapping?.permanentFailure) continue;
-            const stored = mapping?.resolvedUrl;
-            const canonical = cleanGoogleNewsDestination(stored);
-            if (!canonical) continue;
-            const destination = [stored, canonical].map(normalizeStateUrl).find(link => stateLinks.has(link));
-            if (destination) aliases.set(wrapper, destination);
-        }
+    for (const wrapper of stateLinks) {
+        if (!googleNewsArticleId(wrapper)) continue;
+        const mapping = mappings?.[wrapper];
+        if (mapping?.permanentFailure) continue;
+        const stored = mapping?.resolvedUrl;
+        const canonical = cleanGoogleNewsDestination(stored);
+        if (!canonical) continue;
+        const destination = [stored, canonical].map(normalizeStateUrl).find(link => stateLinks.has(link));
+        if (destination) aliases.set(wrapper, destination);
     }
     return aliases;
 }
 
-async function capArticleStates(db, links) {
-    const limit = 2000;
-    if (links.length <= limit) return links;
-    const aliases = await articleStateAliases(db, links);
+function capArticleStates(links, mappings) {
+    if (links.length <= ARTICLE_STATE_LIMIT) return links;
+    const aliases = aliasesFromMappings(links, mappings);
     const identity = value => {
         const link = normalizeStateUrl(value);
         return aliases.get(link) || link;
     };
     const keep = new Set();
-    for (let i = links.length - 1; i >= 0 && keep.size < limit; i--) keep.add(identity(links[i]));
+    for (let i = links.length - 1; i >= 0 && keep.size < ARTICLE_STATE_LIMIT; i--) keep.add(identity(links[i]));
     return links.filter(link => keep.has(identity(link)));
+}
+
+async function updateArticleStates(db, list, links, bumpLinks, bumpDuplicates, change) {
+    const bumps = bumpLinks ? ['savedStates', 'boardStates'] : [];
+    const keys = [list, ...bumps, 'googleNewsUrlCache'];
+    let state;
+    await db.updateMany(keys, current => {
+        state = capArticleStates(change(current[list] || []), current.googleNewsUrlCache);
+        const writes = { [list]: JSON.stringify(state) };
+        for (const key of bumps) {
+            const items = current[key] || [];
+            const matches = items.filter(link => bumpLinks.has(link));
+            if (matches.length) writes[key] = JSON.stringify([
+                ...items.filter(link => !bumpLinks.has(link)),
+                ...(bumpDuplicates ? matches : matches.slice(0, 1))
+            ]);
+        }
+        return writes;
+    }, {
+        readProjections: { googleNewsUrlCache: { stateList: list, links, limit: ARTICLE_STATE_LIMIT } }
+    });
+    return state;
 }
 
 function parseVozReadCursor(value) {
@@ -101,13 +128,8 @@ export function registerSettingsRoutes({
         try {
             const { key, value } = req.body;
             if (!key) return res.status(400).json({ error: 'Missing key' });
-            let requestedValue = value;
-            if (key.startsWith('voz_last_read_post_')) {
-                const currentPrefs = await env.RSS_DATA.get('userPreferences', { type: 'json' }) || {};
-                requestedValue = newerVozReadCursor(currentPrefs[key], value);
-            }
-
-            const updatedPreferences = await boardCache.updatePreference(key, requestedValue);
+            const merge = key.startsWith('voz_last_read_post_') ? newerVozReadCursor : undefined;
+            const updatedPreferences = await boardCache.updatePreference(key, value, merge);
             const storedValue = updatedPreferences?.[key];
             if (key === 'boardFolderMappings') {
                 await boardCache?.reconcileMembership();
@@ -133,61 +155,40 @@ export function registerSettingsRoutes({
         const normLink = normalizeStateUrl(req.body?.link);
         if (!normLink) return res.status(400).json({ error: 'Missing link' });
 
-        const recentReadAt = await env.RSS_DATA.get('recentReadAt', { type: 'json' }) || {};
         const at = Date.now();
-        recentReadAt[normLink] = Math.max(Number(recentReadAt[normLink]) || 0, at);
-
-        // Bound durable history independently of read/unread state. The view
-        // itself uses a seven-day window, while retaining extra entries makes
-        // brief clock/offline gaps harmless.
-        const entries = Object.entries(recentReadAt)
-            .filter(([, value]) => Number.isFinite(Number(value)) && Number(value) > 0)
-            .sort((a, b) => Number(b[1]) - Number(a[1]))
-            .slice(0, 4000);
-        const bounded = Object.fromEntries(entries);
-        await env.RSS_DATA.put('recentReadAt', JSON.stringify(bounded));
+        let storedAt;
+        await env.RSS_DATA.updateMany(['recentReadAt'], ({ recentReadAt = {} }) => {
+            const history = recentReadAt || {};
+            history[normLink] = Math.max(Number(history[normLink]) || 0, at);
+            // Keep extra history beyond the view's seven-day window.
+            const bounded = Object.fromEntries(Object.entries(history)
+                .filter(([, value]) => Number.isFinite(Number(value)) && Number(value) > 0)
+                .sort((a, b) => Number(b[1]) - Number(a[1]))
+                .slice(0, 4000));
+            storedAt = bounded[normLink] || at;
+            return { recentReadAt: JSON.stringify(bounded) };
+        });
 
         publishAppEvent('user-state-changed', {
             kind: 'recent-read',
             link: normLink,
-            at: bounded[normLink] || at
+            at: storedAt
         });
 
-        res.json({ success: true, link: normLink, at: bounded[normLink] || at });
+        res.json({ success: true, link: normLink, at: storedAt });
     }));
 
     app.post('/api/toggle', authMiddleware, serializeStateWrite(async (req, res) => {
         const { link, list, forceAdd, forceRemove } = req.body;
         if (!['readStates', 'savedStates', 'boardStates', 'hiddenStates'].includes(list)) return res.status(400).send('Invalid List');
 
-        let stateArray = await env.RSS_DATA.get(list, { type: 'json' }) || [];
         const normLink = normalizeStateUrl(link);
-
-        if (forceRemove) {
-            stateArray = stateArray.filter(item => normalizeStateUrl(item) !== normLink);
-        } else if (forceAdd) {
-            stateArray = stateArray.filter(item => normalizeStateUrl(item) !== normLink);
-            stateArray.push(normLink);
-        } else {
-            if (stateArray.some(item => normalizeStateUrl(item) === normLink)) {
-                stateArray = stateArray.filter(item => normalizeStateUrl(item) !== normLink);
-            } else {
-                stateArray.push(normLink);
-            }
-        }
-        stateArray = await capArticleStates(env.RSS_DATA, stateArray);
-        await env.RSS_DATA.put(list, JSON.stringify(stateArray));
-
-        if (list === 'readStates' && forceAdd) {
-            for (const bumpList of ['savedStates', 'boardStates']) {
-                let bArray = await env.RSS_DATA.get(bumpList, { type: 'json' }) || [];
-                if (bArray.includes(link)) {
-                    bArray = bArray.filter(l => l !== link);
-                    bArray.push(link);
-                    await env.RSS_DATA.put(bumpList, JSON.stringify(bArray));
-                }
-            }
-        }
+        const bumpLinks = list === 'readStates' && forceAdd ? new Set([link]) : null;
+        const stateArray = await updateArticleStates(env.RSS_DATA, list, [normLink], bumpLinks, false, items => {
+            const remaining = items.filter(item => normalizeStateUrl(item) !== normLink);
+            if (!forceRemove && (forceAdd || remaining.length === items.length)) remaining.push(normLink);
+            return remaining;
+        });
 
         if (list === 'boardStates' || list === 'savedStates') await boardCache?.reconcileMembership();
         publishAppEvent(
@@ -216,32 +217,15 @@ export function registerSettingsRoutes({
         if (!['readStates', 'savedStates', 'boardStates', 'hiddenStates'].includes(list)) return res.status(400).send('Invalid List');
         if (!Array.isArray(links)) return res.status(400).send('links must be an array');
 
-        let stateArray = await env.RSS_DATA.get(list, { type: 'json' }) || [];
-        let stateSet = new Set(stateArray.map(normalizeStateUrl));
-
-        if (forceRemove) {
-            links.forEach(link => stateSet.delete(normalizeStateUrl(link)));
-        } else if (forceAdd) {
-            links.forEach(link => stateSet.add(normalizeStateUrl(link)));
-        }
-
-        stateArray = await capArticleStates(env.RSS_DATA, Array.from(stateSet));
-        stateSet = new Set(stateArray);
-
-        await env.RSS_DATA.put(list, JSON.stringify(stateArray));
-
-        if (list === 'readStates' && forceAdd) {
-            const linkSet = new Set(links);
-            for (const bumpList of ['savedStates', 'boardStates']) {
-                let bArray = await env.RSS_DATA.get(bumpList, { type: 'json' }) || [];
-                const commonLinks = bArray.filter(l => linkSet.has(l));
-                if (commonLinks.length > 0) {
-                    bArray = bArray.filter(l => !linkSet.has(l));
-                    bArray.push(...commonLinks);
-                    await env.RSS_DATA.put(bumpList, JSON.stringify(bArray));
-                }
-            }
-        }
+        const normalizedLinks = links.map(normalizeStateUrl);
+        const bumpLinks = list === 'readStates' && forceAdd ? new Set(links) : null;
+        const stateArray = await updateArticleStates(env.RSS_DATA, list, normalizedLinks, bumpLinks, true, items => {
+            const state = new Set(items.map(normalizeStateUrl));
+            if (forceRemove) normalizedLinks.forEach(link => state.delete(link));
+            else if (forceAdd) normalizedLinks.forEach(link => state.add(link));
+            return [...state];
+        });
+        const stateSet = new Set(stateArray);
 
         if (list === 'boardStates' || list === 'savedStates') await boardCache?.reconcileMembership();
         publishAppEvent(

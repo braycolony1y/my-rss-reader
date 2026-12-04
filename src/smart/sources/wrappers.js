@@ -1,4 +1,5 @@
 import { normalizeText, cleanTitleForScoring } from '../text/normalize.js';
+import { runSynchronously } from '../../utils/yield-budget.js';
 
 function isGoogleNewsWrapperUrl(value) {
   try {
@@ -26,52 +27,31 @@ function headlineFingerprint(title) {
   );
 }
 
-function dedupeGoogleNewsWrappers(
-  articles
-) {
-  const input =
-    Array.isArray(articles)
-      ? articles
-      : [];
-
-  const directHeadlines =
-    new Set(
-      input
-        .filter(article =>
-          article?.link &&
-          !isGoogleNewsWrapperUrl(
-            article.link
-          )
-        )
-        .map(article =>
-          headlineFingerprint(
-            article.title
-          )
-        )
-        .filter(Boolean)
-    );
-
-  return input.filter(article => {
-    if (
-      !isGoogleNewsWrapperUrl(
-        article?.link
-      )
-    ) {
-      return true;
+export function* dedupeGoogleNewsWrapperSteps(articles) {
+  const input = Array.isArray(articles) ? articles : [];
+  const directHeadlines = new Set();
+  for (let index = 0; index < input.length; index++) {
+    const article = input[index];
+    if (article?.link && !isGoogleNewsWrapperUrl(article.link)) {
+      const fingerprint = headlineFingerprint(article.title);
+      if (fingerprint) directHeadlines.add(fingerprint);
     }
+    yield 'indexDirectHeadlines';
+  }
 
-    const fingerprint =
-      headlineFingerprint(
-        article?.title
-      );
+  const kept = [];
+  for (let index = 0; index < input.length; index++) {
+    if (!(index in input)) continue;
+    const article = input[index];
+    const fingerprint = isGoogleNewsWrapperUrl(article?.link) && headlineFingerprint(article?.title);
+    if (!fingerprint || !directHeadlines.has(fingerprint)) kept.push(article);
+    yield 'dedupeGoogleNewsWrappers';
+  }
+  return kept;
+}
 
-    return (
-      !fingerprint ||
-      !directHeadlines.has(
-        fingerprint
-      )
-    );
-  });
+function dedupeGoogleNewsWrappers(articles) {
+  return runSynchronously(dedupeGoogleNewsWrapperSteps(articles));
 }
 
 export { dedupeGoogleNewsWrappers };

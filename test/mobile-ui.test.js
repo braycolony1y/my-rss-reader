@@ -82,7 +82,6 @@ test('Smart News API bypasses the regular article database path', () => {
     assert.match(server, /app\.get\('\/script\.js'[\s\S]{0,350}no-cache, must-revalidate/);
     assert.match(server, /no-cache, must-revalidate/);
     assert.match(server, /await waitForHttpIdle\(\);[\s\S]{0,240}const cycleStart/);
-    assert.match(smartNews, /'articles',[\s\S]{0,240}type: 'json',[\s\S]{0,80}shared: true/);
     assert.match(smartNews, /typeof helpers\.waitForHttpIdle === 'function'/);
 });
 

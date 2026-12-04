@@ -94,7 +94,7 @@ function timedEvent(event) {
 
 function eventText(event) {
     if (event.name === 'db.queue') {
-        return `SQLite queue · ${event.action}${dbQueueHolder(event)} · ${event.depthAtEnqueue} ahead at enqueue · ran ${duration(event.runMs)}`;
+        return `SQLite queue${event.dbLane ? ` (${event.dbLane})` : ''} · ${event.action}${dbQueueHolder(event)} · ${event.depthAtEnqueue} ahead at enqueue · ran ${duration(event.runMs)}`;
     }
     const name = {
         'queue.wait': `${event.queue} queue`, 'browser.queue.join': 'joined shared browser fetch',
@@ -118,7 +118,7 @@ export function articleTimeline(trace) {
         const event = timedEvent(recorded);
         if (event.durationMs == null) points.push({ at: event.atMs, text: eventText(event) });
         else {
-            const start = event.name === 'db.queue' ? `SQLite queue · ${event.action}`
+            const start = event.name === 'db.queue' ? `SQLite queue${event.dbLane ? ` (${event.dbLane})` : ''} · ${event.action}`
                 : eventText({ ...event, outcome: undefined, error: undefined, status: undefined });
             points.push({ at: event.atMs, text: `start ${start}`, change: 1 });
             points.push({ at: event.atMs + event.durationMs, text: `${event.disposition === 'incomplete' ? 'interrupted' : 'end'} ${eventText(event)} (${duration(event.durationMs)})`, change: -1 });

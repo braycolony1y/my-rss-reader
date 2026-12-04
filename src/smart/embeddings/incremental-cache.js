@@ -55,9 +55,10 @@ export async function loadIncrementalEmbeddingSubset(filename,keys,importEntries
             }
         } catch(error) {if(error.code==='ENOENT'&&attempt<2)continue;throw error;}
         const expected=[...groups.values()].reduce((sum,group)=>sum+group.size,0);
-        if(Object.keys(selected).length!==expected)throw Error('Embedding part is missing indexed vectors');
+        const matched=Object.keys(selected).length;
+        if(matched!==expected)throw Error('Embedding part is missing indexed vectors');
         await importEntries(selected);
-        return {entries:Object.keys(manifest.owners).length,matched:Object.keys(selected).length};
+        return {entries:Object.keys(manifest.owners).length,matched};
     }
 }
 

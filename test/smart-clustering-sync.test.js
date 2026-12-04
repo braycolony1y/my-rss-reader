@@ -1,8 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { Worker } from 'node:worker_threads';
 import { createSmartNewsEngine } from '../smart-news.js';
 import { NormalizedSet, hasArticleState } from '../src/utils/article-utils.js';
+import { getArticleId } from '../src/smart/articles/identity.js';
+import { embeddingCacheKey } from '../src/smart/embeddings/index.js';
+import { normalizeArticle } from '../src/smart/articles/normalize.js';
+import { requestClusterWorker } from '../src/smart/clustering/worker-request.js';
 
 test('missing article links never match URL state', () => {
   const state = new NormalizedSet(['https://a/x', undefined]);
@@ -11,6 +17,22 @@ test('missing article links never match URL state', () => {
   assert.equal(hasArticleState(state, { articleKey: 'k' }), false);
   assert.equal(hasArticleState(new Set([undefined, '']), { articleKey: 'k' }), false);
   assert.equal(hasArticleState(state, { originalLink: 'https://a/x/' }), true);
+});
+
+test('clustering worker returns the same groups with article IDs in place of copied articles', async t => {
+  const worker = new Worker(new URL('../smart-cluster-worker.js', import.meta.url));
+  t.after(() => worker.terminate());
+  const fixture = JSON.parse(await readFile(new URL('./fixtures/smart-refactor/input.json', import.meta.url), 'utf8'));
+  const articles = fixture.articles.map(({ vector, ...item }) => ({ ...normalizeArticle(item), _status: 'NEW' }));
+  const embeddingCache = Object.fromEntries(articles.map((article, index) => [
+    embeddingCacheKey(article), Buffer.from(Float32Array.from(fixture.articles[index].vector).buffer).toString('base64')
+  ]));
+  const input = { type: 'cluster', mode: 'incremental-hnsw', articles, existingClusters: [], embeddingCache };
+  const legacy = await requestClusterWorker(worker, input, () => {});
+  const compact = await requestClusterWorker(worker, { ...input, compactResult: true }, () => {});
+  for (const key of ['autoMergedClusters', 'ambiguousGroups']) {
+    assert.deepEqual(compact[key], legacy[key].map(group => ({ ...group, articles: group.articles.map(getArticleId) })));
+  }
 });
 
 test('A/B/P/Q/R/S refresh, deterministic resolution, failure retention and explicit rebuild', async t => {
@@ -24,15 +46,20 @@ test('A/B/P/Q/R/S refresh, deterministic resolution, failure retention and expli
   const db = {
     get: async (key, options) => values[key] === undefined ? null : options?.type === 'json' ? JSON.parse(values[key]) : values[key],
     put: async (key, value) => {values[key]=value;},
+    updateMany: async (keys, update) => {
+      const current = Object.fromEntries(keys.map(key => [key, JSON.parse(values[key] ?? 'null')]));
+      Object.assign(values, update(current));
+    },
     putMany: async changes => { if (failPersistence && changes.smartClusters) throw new Error('fixture persistence failure'); commits.push(changes); Object.assign(values,changes); }
   };
   const worker = new EventEmitter();
   worker.postMessage = message => {
+    assert.equal(message.compactResult, true);
     workerCalls++;
     workerLinks = message.articles.map(article => article.link);
     queueMicrotask(()=>worker.emit('message',{type:'result',result:{
-      autoMergedClusters:message.articles.map((article,index)=>({id:String(index),articles:[article],established:article._status==='UNCHANGED'})),
-      ambiguousGroups:ambiguity ? [{articles:message.articles}] : [],
+      autoMergedClusters:message.articles.map((article,index)=>({id:String(index),articles:[getArticleId(article)],established:article._status==='UNCHANGED'})),
+      ambiguousGroups:ambiguity ? [{articles:message.articles.map(getArticleId)}] : [],
       metrics:{embeddingsGenerated:message.articles.filter(a=>a._status!=='UNCHANGED').length}
     }}));
   };
@@ -48,6 +75,7 @@ test('A/B/P/Q/R/S refresh, deterministic resolution, failure retention and expli
     const progress=p=>stages.push(p.stage);
     let result=await engine.sync(progress,category);
     assert.equal(result.ok,true,result.error); assert.equal(commits.length,1);
+    assert.equal(JSON.parse(values.smartClusteringCounters).embeddingsGenerated, result.metrics.embeddingsGenerated);
 
     assert.equal(aiCalls,0,'no model is ever called');
 

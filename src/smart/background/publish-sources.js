@@ -18,7 +18,7 @@ export async function publishBackgroundSources({db, results, configuredSources, 
         if (!current()) return {};
         committed = true;
         return {smartRawArticles: JSON.stringify(articles)};
-    });
+    }, { readKeys: [] });
     if (committed && current()) {
         void prefetchOpenCliOnlySmartArticles(sourceWork, helpers)
             .catch(error => console.warn('[SMART PREFETCH]', error.message));

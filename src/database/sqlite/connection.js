@@ -3,7 +3,7 @@ import { mkdirSync, chmodSync } from 'node:fs';
 import path from 'node:path';
 import { SCHEMA, SCHEMA_VERSION } from './schema.js';
 
-export function openSqlite(filename, { readOnly = false } = {}) {
+export function openSqlite(filename, { readOnly = false, cacheKiB = 32768 } = {}) {
     if (!readOnly) mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(filename, { readOnly, enableForeignKeyConstraints: true });
     try {
@@ -13,7 +13,7 @@ export function openSqlite(filename, { readOnly = false } = {}) {
         // Temporary b-trees stay on disk: VACUUM/large sorts would otherwise
         // allocate a database-sized anonymous copy. No mmap: mapped pages count
         // as process RSS, which the memory budget uses to defer worker jobs.
-        db.exec('PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON; PRAGMA cache_size=-32768; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;');
+        db.exec(`PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON; PRAGMA cache_size=-${cacheKiB}; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;`);
         if (!readOnly) {
             const version = db.prepare('PRAGMA user_version').get().user_version;
             if (version > SCHEMA_VERSION) throw Error('SQLite schema is newer than this application; refusing to downgrade');

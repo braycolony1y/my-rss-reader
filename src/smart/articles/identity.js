@@ -1,13 +1,23 @@
-function stableId(value) {
-  const text = String(value || '');
-
-  let hash = 2166136261;
-
+function hashText(hash, text) {
   for (let index = 0; index < text.length; index++) {
     hash ^= text.charCodeAt(index);
     hash = Math.imul(hash, 16777619);
   }
+  return hash;
+}
 
+function stableId(value) {
+  const hash = hashText(2166136261, String(value || ''));
+  return (hash >>> 0).toString(36);
+}
+
+export function* stableIdPartSteps(parts, separator) {
+  let hash = 2166136261;
+  for (let index = 0; index < parts.length; index++) {
+    if (index) hash = hashText(hash, separator);
+    hash = hashText(hash, parts[index]);
+    yield 'hashSignature';
+  }
   return (hash >>> 0).toString(36);
 }
 

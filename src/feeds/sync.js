@@ -19,6 +19,44 @@ import { isGoogleNewsArticleUrl } from '../articles/search-destination.js';
 import { decodeGoogleNewsIndividually, isExactGoogleNewsDecode, matchesGoogleNewsPublisher } from '../google-news-destination.js';
 import { cleanGoogleNewsDestination } from '../articles/google-news-decode.js';
 
+function feedArticleHistory(articles) {
+    const history = new Map();
+    const aliases = new Map();
+    for (const article of articles) {
+        const previous = history.get(article.link) || {};
+        let image = article.image;
+        if (image && !image.includes('/api/og-image') && !isInvalidImage(image)) {
+            try {
+                if (sourceRegistry.getHandler(article.link)?.isInvalidFeedImage?.(image)) image = null;
+            } catch {}
+            if (image) previous.image = image;
+        }
+        if (article.pubDate) previous.pubDate = article.pubDate;
+        previous.replyCount = article.replyCount || 0;
+        previous.viewCount = article.viewCount || 0;
+        previous.createDate = article.createDate || null;
+        history.set(article.link, previous);
+        if (isGoogleNewsArticleUrl(article.originalLink)) {
+            aliases.set(normalizeStateUrl(article.originalLink), article.link);
+        }
+    }
+    for (const [wrapper, destination] of aliases) if (!history.has(wrapper)) history.set(wrapper, history.get(destination));
+    return history;
+}
+
+function articleWithHistory(article, fresh, previous) {
+    const previousDate = previous?.pubDate;
+    const pubDate = fresh.dateOverride || (
+        previousDate && !(fresh.isVoz && fresh.fetchedDate > previousDate)
+            ? previousDate : fresh.fetchedDate || fresh.defaultDate
+    );
+    return { ...article, pubDate,
+        image: fresh.rssImage || previous?.image || fresh.eagerImage || null,
+        replyCount: fresh.replyCount || previous?.replyCount || 0,
+        viewCount: fresh.viewCount || previous?.viewCount || 0,
+        createDate: fresh.createDate || previous?.createDate || null };
+}
+
 export function createFeedSync({
     observeCacheArticles = async () => {},
     CF_PROXY_BASE,
@@ -97,26 +135,8 @@ export function createFeedSync({
             feeds.push(feedObj);
         }
 
-        let existingArticles = await env.RSS_DATA.get('articles', { type: 'json' }) || [];
-        const historyImageMap = new Map();
-        const historyDateMap = new Map();
-        const historyStatsMap = new Map();
-        for (const article of existingArticles) {
-            let historicalImage = article.image;
-            if (historicalImage && !historicalImage.includes('/api/og-image') && !isInvalidImage(historicalImage)) {
-                try {
-                    const articleSource = sourceRegistry.getHandler(article.link);
-                    if (articleSource?.isInvalidFeedImage?.(historicalImage)) historicalImage = null;
-                } catch (error) { }
-                if (historicalImage) historyImageMap.set(article.link, historicalImage);
-            }
-            if (article.pubDate) historyDateMap.set(article.link, article.pubDate);
-            historyStatsMap.set(article.link, {
-                replyCount: article.replyCount || 0,
-                viewCount: article.viewCount || 0,
-                createDate: article.createDate || null
-            });
-        }
+        const openingHistory = feedArticleHistory(await env.RSS_DATA.get('articles', { type: 'json' }) || []);
+        const fetchedFields = new WeakMap();
 
         let newArticles = [];
         const cacheObservations = createCacheObservationBatch(observeCacheArticles);
@@ -535,17 +555,13 @@ export function createFeedSync({
                                 if (articleSource?.isInvalidFeedImage?.(rssImageUrl)) rssImageUrl = null;
                             } catch (error) { }
                         }
-                        let finalImage = null;
-                        if (!isVoz && rssImageUrl) finalImage = rssImageUrl;
-                        if (!finalImage && historyImageMap.has(safeLink)) finalImage = historyImageMap.get(safeLink);
-
                         let finalTitle = item.customPublisher || feed.title;
                         if (finalTitle && finalTitle.startsWith('http')) {
                             finalTitle = feedData.feedTitle || new URL(feed.url).hostname;
                         }
                         let finalIcon = item.customIcon || feed.icon;
 
-                        let normalizedPubDate = new Date().toISOString();
+                        const defaultDate = new Date().toISOString();
                         let parsedNewDate = null;
                         if (item.pubDate) {
                             let parsedDate = new Date(item.pubDate);
@@ -561,27 +577,18 @@ export function createFeedSync({
                             }
                         }
 
-                        if (historyDateMap.has(safeLink)) {
-                            normalizedPubDate = historyDateMap.get(safeLink);
-                            // For forums like Voz, bump the thread if there's a new reply (pubDate is newer)
-                            if (isVoz && parsedNewDate && parsedNewDate > normalizedPubDate) {
-                                normalizedPubDate = parsedNewDate;
-                            }
-                        } else if (parsedNewDate) {
-                            normalizedPubDate = parsedNewDate;
-                        }
-
+                        let dateOverride;
                         // Backup: Use title as timeline for Macroeconomics
                         if (feed.category === 'Macroeconomics') {
                             let pdfDate = await fetchPdfCreationDate(safeLink);
                             if (pdfDate) {
-                                normalizedPubDate = pdfDate;
+                                dateOverride = pdfDate;
                             } else {
                                 let dateMatch = item.title.match(/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{4})/i);
                                 if (dateMatch) {
                                     try {
                                         let extDate = new Date(`${dateMatch[1]} 1, ${dateMatch[2]}`);
-                                        if (!isNaN(extDate.getTime())) normalizedPubDate = extDate.toISOString();
+                                        if (!isNaN(extDate.getTime())) dateOverride = extDate.toISOString();
                                     } catch(e) {}
                                 } else {
                                     dateMatch = item.title.match(/(1H|2H|Q1|Q2|Q3|Q4)\s+(\d{4})/i);
@@ -593,26 +600,19 @@ export function createFeedSync({
                                             else if (q === 'Q2') month = 4;
                                             else if (q === 'Q4') month = 10;
                                             let extDate = new Date(`${dateMatch[2]}-${month.toString().padStart(2, '0')}-01`);
-                                            if (!isNaN(extDate.getTime())) normalizedPubDate = extDate.toISOString();
+                                            if (!isNaN(extDate.getTime())) dateOverride = extDate.toISOString();
                                         } catch(e) {}
                                     }
                                 }
                             }
                         }
 
-                        // Restore previous stats as fallback
-                        let finalReplyCount = item.replyCount || 0;
-                        let finalViewCount = item.viewCount || 0;
-                        let finalCreateDate = item.createDate || null;
-
-                        if (historyStatsMap.has(safeLink)) {
-                            const histStats = historyStatsMap.get(safeLink);
-                            if (!finalReplyCount && histStats.replyCount) finalReplyCount = histStats.replyCount;
-                            if (!finalViewCount && histStats.viewCount) finalViewCount = histStats.viewCount;
-                            if (!finalCreateDate && histStats.createDate) finalCreateDate = histStats.createDate;
-                        }
-
-                        const articleRecord = {
+                        const fresh = {
+                            defaultDate, dateOverride, fetchedDate: parsedNewDate, isVoz,
+                            rssImage: isVoz ? null : rssImageUrl,
+                            replyCount: item.replyCount, viewCount: item.viewCount, createDate: item.createDate
+                        };
+                        const articleRecord = articleWithHistory({
                             feedUrl: feed.url,
                             feedTitle: finalTitle,
                             feedIcon: finalIcon,
@@ -621,16 +621,13 @@ export function createFeedSync({
                             link: safeLink,
                             ...(googleNewsWrapper ? { originalLink: googleNewsWrapper } : {}),
                             ...(decoded?.source ? { googleNewsDecodeSource: decoded.source } : {}),
-                            image: finalImage,
                             rssFallbackMap: rssImageUrl,
-                            pubDate: normalizedPubDate,
-                            createDate: finalCreateDate,
                             content: isRedditUrl(safeLink) ? '' : item.content,
-                            replyCount: finalReplyCount,
-                            viewCount: finalViewCount,
                             ...(item.guid ? { id: item.id || item.guid, guid: item.guid } : {}),
                             ...(item.groundNews ? { groundNews: item.groundNews, description: item.description, publishedAt: item.publishedAt, url: item.url } : {})
-                        };
+                        }, fresh, openingHistory.get(safeLink));
+                        fresh.ingestImage = articleRecord.image;
+                        fetchedFields.set(articleRecord, fresh);
                         if (googleNewsWrapper && isGoogleNewsArticleUrl(safeLink)) {
                             // No browser work on the sync's critical path.
                             resolveGoogleNewsUrl?.(googleNewsWrapper, articleRecord, { backgroundResolve: true, prefetchedCache }).catch(() => {});
@@ -642,14 +639,14 @@ export function createFeedSync({
                             openCliOnlyArticlesToPrefetch.push(articleRecord);
                         }
 
-                        if (!finalImage && articleSource?.shouldResolveImageOnIngest?.()) {
+                        if (!articleRecord.image && articleSource?.shouldResolveImageOnIngest?.()) {
                             eagerImageTasks.push(scheduleEagerArticleImage(async () => {
                                 const resolvedImage = await getBestImage(
                                     safeLink,
                                     (imageUrl, options = {}) => fetch(imageUrl, { headers: BROWSER_HEADERS, ...options }),
                                     rssImageUrl
                                 );
-                                if (resolvedImage) articleRecord.image = resolvedImage;
+                                if (resolvedImage) articleRecord.image = fresh.ingestImage = fresh.eagerImage = resolvedImage;
                             }).catch(error => {
                                 console.warn(`[IMAGE INGEST] Could not resolve ${safeLink}: ${error.message}`);
                             }));
@@ -682,7 +679,19 @@ export function createFeedSync({
         await Promise.all(activePromises);
         await cacheObservations.flush().catch(error => console.error('[RSS CACHE OBSERVATION]', error.message));
 
-        await publishFeedResults(env.RSS_DATA, newArticles, feeds, !targetFeedUrl, publicationOrder);
+        await publishFeedResults(env.RSS_DATA, newArticles, feeds, !targetFeedUrl, publicationOrder, (incoming, stored) => {
+            // The opening snapshot is useful for ingest and prefetch. Reapply
+            // fallback fields from the writer snapshot before persisting them.
+            if (!incoming.length) return incoming;
+            const latest = feedArticleHistory(stored);
+            return incoming.map(article => {
+                const fresh = fetchedFields.get(article);
+                const refreshed = articleWithHistory(article, fresh,
+                    latest.get(article.link) || latest.get(normalizeStateUrl(article.link)));
+                if (article.image !== fresh.ingestImage) refreshed.image = article.image;
+                return refreshed;
+            });
+        });
         if (!targetFeedUrl) {
             await reconcileAllConfiguredSourceFetchMethods();
         }

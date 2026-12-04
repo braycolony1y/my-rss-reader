@@ -2,6 +2,7 @@ import sourceRegistry from '../sources/index.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { publisherIcon } from '../utils/article-utils.js';
 import { sourceFetchPolicyIdentity } from '../../smart-news.js';
+import { storedSmartSources } from '../smart/sources/settings.js';
 import {manualRefreshOptions} from '../articles/manual-refresh-scopes.js';
 import {manualSyncOutcome} from '../feeds/manual-sync-outcome.js';
 
@@ -46,40 +47,26 @@ export function registerFeedRoutes({
             let { url: feedUrl, category } = req.body;
             feedUrl = feedUrl.trim();
             if (!feedUrl.startsWith('http')) feedUrl = 'https://' + feedUrl;
-            let feeds = await env.RSS_DATA.get('feeds', { type: 'json' }) || [];
-
-            if (!feeds.find(f => f.url === feedUrl)) {
+            await env.RSS_DATA.updateMany(['feeds', 'smartSources'], ({ feeds, smartSources }) => {
+                const current = feeds || [];
+                if (current.some(feed => feed.url === feedUrl)) return {};
                 let cleanHostname = new URL(feedUrl).hostname;
                 if (cleanHostname.includes('dj.com') || cleanHostname.includes('wsj')) cleanHostname = 'wsj.com';
                 if (cleanHostname.includes('bbc')) cleanHostname = 'bbc.com';
                 const source = sourceRegistry.getHandler(feedUrl);
-                let iconUrl = source?.publisherIcon?.(cleanHostname) || publisherIcon(cleanHostname);
-
-                // Inherit a publisher policy whether it was selected in a normal
-                // feed or in any Smart category.
                 const rootDomain = getRootDomain(feedUrl);
-                const existingSameDomainFeed = feeds.find(f => getRootDomain(f.url) === rootDomain && f.fetchMethods && f.fetchMethods.length > 0);
-                let existingSmartSource = null;
-                if (!existingSameDomainFeed && rootDomain) {
-                    const smartSources = await smartNews.getSourceSettings();
-                    existingSmartSource = smartSources.find(source =>
-                        sourceFetchPolicyIdentity(source) === rootDomain &&
-                        Array.isArray(source.fetchMethods) &&
-                        source.fetchMethods.length
-                    );
-                }
-                const inheritedFetchMethods = existingSameDomainFeed?.fetchMethods || existingSmartSource?.fetchMethods || [];
-
-                feeds.push({
+                const sameDomain = current.find(feed => getRootDomain(feed.url) === rootDomain && feed.fetchMethods?.length);
+                const inherited = sameDomain || (rootDomain && storedSmartSources(smartSources).find(item =>
+                    sourceFetchPolicyIdentity(item) === rootDomain && item.fetchMethods.length));
+                return { feeds: JSON.stringify([...current, {
                     url: feedUrl,
                     title: source?.feedTitle || cleanHostname,
                     category: category || 'Others',
-                    icon: iconUrl,
+                    icon: source?.publisherIcon?.(cleanHostname) || publisherIcon(cleanHostname),
                     excludeFromSmart: req.body.excludeFromSmart || false,
-                    fetchMethods: [...inheritedFetchMethods]
-                });
-                await env.RSS_DATA.put('feeds', JSON.stringify(feeds));
-            }
+                    fetchMethods: [...(inherited?.fetchMethods || [])]
+                }]) };
+            });
             res.status(200).send('Added');
         } catch (e) {
             res.status(400).send(e.message);
@@ -94,17 +81,12 @@ export function registerFeedRoutes({
             return res.status(400).send(`Unknown fetch method(s): ${[...new Set(invalidFetchMethods)].join(', ')}`);
         }
         const normalizedFetchMethods = normalizeConfiguredSourceFetchMethods(requestedFetchMethods);
-        let feeds = await env.RSS_DATA.get('feeds', { type: 'json' }) || [];
-        let feedIndex = feeds.findIndex(f => f.url === feedUrl);
-        if (feedIndex > -1) {
-            feeds[feedIndex].title = title;
-            feeds[feedIndex].category = category;
-            if (excludeFromSmart !== undefined) feeds[feedIndex].excludeFromSmart = excludeFromSmart;
-            const synchronized = await synchronizeConfiguredSourceFetchMethods(
-                feeds[feedIndex],
-                normalizedFetchMethods,
-                feeds
-            );
+        const synchronized = await synchronizeConfiguredSourceFetchMethods(
+            feedUrl, normalizedFetchMethods, {
+                title, category, ...(excludeFromSmart === undefined ? {} : { excludeFromSmart })
+            }
+        );
+        if (synchronized) {
             res.status(200).json({ ok: true, ...synchronized });
         } else {
             res.status(404).send('Not Found');
@@ -113,22 +95,30 @@ export function registerFeedRoutes({
 
     app.delete('/api/feeds', authMiddleware, async (req, res) => {
         const { url: feedUrl } = req.body;
-        let feeds = await env.RSS_DATA.get('feeds', { type: 'json' }) || [];
-        const beforeCount = feeds.length;
-        feeds = feeds.filter(f => f.url !== feedUrl);
-        if (feeds.length < beforeCount) {
-            if (feeds.length === 0) return res.status(409).send('The final feed cannot be removed because it would leave the database without a source.');
-            await env.RSS_DATA.put('feeds', JSON.stringify(feeds));
-            // Also remove articles belonging to the deleted feed
-            let articles = await env.RSS_DATA.get('articles', { type: 'json' }) || [];
-            const articlesBefore = articles.length;
-            articles = articles.filter(a => a.feedUrl !== feedUrl);
-            if (articles.length > 0 || articlesBefore === 0) {
-                await env.RSS_DATA.put('articles', JSON.stringify(articles), { allowLargeReduction: true });
-            } else {
-                console.error('[DB SAFETY] Feed removal would wipe every stored article; old articles were retained until another source syncs.');
+        let finalFeed = false, removedArticles, keptOldArticles = false;
+        await env.RSS_DATA.updateMany(['feeds', 'articles'], ({ feeds, articles }) => {
+            const currentFeeds = feeds || [];
+            const remainingFeeds = currentFeeds.filter(feed => feed.url !== feedUrl);
+            if (remainingFeeds.length === currentFeeds.length) return {};
+            if (!remainingFeeds.length) {
+                finalFeed = true;
+                return {};
             }
-            console.log(`[FEEDS] Deleted feed "${feedUrl}" and removed ${articlesBefore - articles.length} associated articles.`);
+            const currentArticles = articles || [];
+            const remainingArticles = currentArticles.filter(article => article.feedUrl !== feedUrl);
+            removedArticles = currentArticles.length - remainingArticles.length;
+            keptOldArticles = removedArticles > 0 && remainingArticles.length === 0;
+            return {
+                feeds: JSON.stringify(remainingFeeds),
+                ...(keptOldArticles ? {} : { articles: JSON.stringify(remainingArticles) })
+            };
+        }, { allowLargeReduction: true });
+        if (finalFeed) return res.status(409).send('The final feed cannot be removed because it would leave the database without a source.');
+        if (keptOldArticles) {
+            console.error('[DB SAFETY] Feed removal would wipe every stored article; old articles were retained until another source syncs.');
+        }
+        if (removedArticles !== undefined) {
+            console.log(`[FEEDS] Deleted feed "${feedUrl}" and removed ${keptOldArticles ? 0 : removedArticles} associated articles.`);
         }
         res.status(200).send('Deleted');
     });
@@ -137,13 +127,21 @@ export function registerFeedRoutes({
         try {
             const { feeds: newFeedsOrder } = req.body;
             if (!Array.isArray(newFeedsOrder)) return res.status(400).send('Invalid data format');
-            const currentFeeds = await env.RSS_DATA.get('feeds', { type: 'json' }) || [];
-            const currentUrls = currentFeeds.map(feed => feed.url).sort();
             const incomingUrls = newFeedsOrder.map(feed => feed?.url).filter(Boolean).sort();
-            if (currentUrls.length !== incomingUrls.length || currentUrls.some((url, index) => url !== incomingUrls[index])) {
+            let validOrder;
+            await env.RSS_DATA.updateMany(['feeds'], ({ feeds }) => {
+                const current = feeds || [];
+                const currentUrls = current.map(feed => feed.url).sort();
+                validOrder = currentUrls.length === incomingUrls.length && currentUrls.every((url, index) => url === incomingUrls[index]);
+                if (!validOrder) return {};
+                const feedsByUrl = new Map(current.map(feed => [feed.url, feed]));
+                return { feeds: JSON.stringify(newFeedsOrder.map(feed => ({
+                    ...feedsByUrl.get(feed.url), category: feed.category
+                }))) };
+            });
+            if (!validOrder) {
                 return res.status(400).send('Reorder must contain every existing feed exactly once.');
             }
-            await env.RSS_DATA.put('feeds', JSON.stringify(newFeedsOrder));
             res.status(200).send('Reordered');
         } catch (e) {
             res.status(500).send(e.message);

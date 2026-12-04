@@ -17,19 +17,11 @@ export function createSmartSettings({ db }) {
   async function updateSettings(
     settings
   ) {
-    const current =
-      await getSettings();
-
-    const updated = {
-      ...current,
-      ...settings
-    };
-
-    await db.put(
-      'smartSettings',
-      JSON.stringify(updated)
-    );
-
+    let updated;
+    await db.updateMany(['smartSettings'], ({ smartSettings }) => {
+      updated = { ...(smartSettings || { excludedCategories: [], excludedFeedCategories: [] }), ...settings };
+      return { smartSettings: JSON.stringify(updated) };
+    });
     return updated;
   }
 

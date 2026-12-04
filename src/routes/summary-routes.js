@@ -123,17 +123,17 @@ export function registerSummaryRoutes({
 
                 job.summary = summary;
 
-                let articles = await env.RSS_DATA.get('articles', { type: 'json' }) || [];
-                let updated = false;
-                for (let i = 0; i < articles.length; i++) {
-                    if (articles[i].link === url || articles[i].url === url || (articles[i].link && articles[i].link.split('?')[0].replace(/\/unread\/?$/, '') === url.split('?')[0].replace(/\/unread\/?$/, ''))) {
-                        articles[i].vozSummary = summary;
-                        updated = true;
+                await env.RSS_DATA.updateMany(['articles'], ({ articles }) => {
+                    let updated = false;
+                    const threadUrl = url.split('?')[0].replace(/\/unread\/?$/, '');
+                    for (const article of articles || []) {
+                        if (article.link === url || article.url === url || article.link?.split('?')[0].replace(/\/unread\/?$/, '') === threadUrl) {
+                            article.vozSummary = summary;
+                            updated = true;
+                        }
                     }
-                }
-                if (updated) {
-                    await env.RSS_DATA.put('articles', JSON.stringify(articles));
-                }
+                    return updated ? { articles: JSON.stringify(articles) } : {};
+                });
             } catch (e) {
                 if (e.name !== 'AbortError' && e.message !== 'Cancelled') {
                     job.error = e.message;

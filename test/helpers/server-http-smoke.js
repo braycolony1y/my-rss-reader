@@ -117,6 +117,10 @@ try {
     assert.equal(first.data.fetchStrategy, 'direct');
     assert.match(first.data.content, /substantive article paragraph/);
     assert.equal(publisherRequests, 1);
+    // The fresh response can finish before its deferred cache write. Wait
+    // through the cache owner before asserting a persisted HTTP cache hit.
+    const persisted = await application.cache.getCachedArticle(articleUrl);
+    assert.match(persisted?.content || '', /substantive article paragraph/);
     const second = await request(readerPath);
     assert.equal(second.data.cached, true);
     assert.equal(publisherRequests, 1, 'second request must use the same cache owner');

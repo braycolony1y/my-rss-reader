@@ -99,11 +99,10 @@ async function scheduleMonthlySourceEvaluation(
         return { status: 'failed', scored: 0, failed: pending.length };
       }
 
+      await db.updateMany(['smartSourceScores'], ({ smartSourceScores }) => ({
+        smartSourceScores: JSON.stringify({ ...(smartSourceScores || {}), ...scores })
+      }));
       for (const domain of scoredNow) cycleScored.add(domain);
-      await db.put(
-        'smartSourceScores',
-        JSON.stringify({ ...(existingScores || {}), ...scores })
-      );
 
       const coverage = cycleScored.size / domains.length;
       const failed = domains.length - cycleScored.size;

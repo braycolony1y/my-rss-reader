@@ -197,3 +197,16 @@ test('concurrent readers share one authoritative store and ordered writes preser
   assert.equal(stored.records.length,2);
 });
 
+
+test('interleaved prefilter evaluations keep metrics in their own run', async () => {
+  const db = dbFixture();
+  const leftMetrics = {}, rightMetrics = {};
+  const left = await getPrefilterStore(db, leftMetrics);
+  const right = await getPrefilterStore(db, rightMetrics);
+  evaluateCandidate(left, article('Unique left run'), [news], () => ({ status: 'keep', final: false }));
+  evaluateCandidate(right, article('Unique right run'), [tech], () => ({ status: 'keep', final: false }));
+  assert.equal(leftMetrics[news + '_deterministic_evaluations'], 1);
+  assert.equal(leftMetrics[tech + '_deterministic_evaluations'], undefined);
+  assert.equal(rightMetrics[tech + '_deterministic_evaluations'], 1);
+  assert.equal(rightMetrics[news + '_deterministic_evaluations'], undefined);
+});

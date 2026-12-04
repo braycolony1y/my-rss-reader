@@ -295,6 +295,21 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
     };
     const get = async (key, fallback) => await db.get(key, { type: 'json' }) || fallback;
     const put = (key, value) => db.put(key, JSON.stringify(value));
+    async function withCurrentBoardStates(operation) {
+        // The Board lock covers local edits, while URL repair and toggle routes
+        // can also change the pins. Check the observed revision at commit.
+        if (!db.getMany) return operation(await get('boardStates', []));
+        for (let attempt = 0; ; attempt++) {
+            try {
+                const fingerprint = await db.get('boardStates', { fingerprint: true });
+                const raw = await fingerprint?.readAsync();
+                const board = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                return await operation(board || [], { boardStates: fingerprint?.digest ?? null });
+            } catch (error) {
+                if (error.code !== 'SQLITE_SNAPSHOT_CHANGED' || attempt >= 3) throw error;
+            }
+        }
+    }
     const filename = id => path.join(directory, createHash('sha256').update(id).digest('hex') + '.json');
     const readRaw = async id => { try { return JSON.parse(await fs.readFile(filename(id), 'utf8')); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
     const protectedIds = async () => new Set([
@@ -488,7 +503,7 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
                     await clearPending(candidate.id);
                     continue;
                 }
-                const added = await locked(async () => {
+                const added = await locked(() => withCurrentBoardStates(async (board, expectedDigests) => {
                     const known = await ledger.read([candidate.id]);
                     const entry = known?.articles[candidate.id];
                     if (!entry?.pending) return false;
@@ -502,7 +517,6 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
                         return false;
                     }
                     const prefs = await get('userPreferences', {});
-                    const board = await get('boardStates', []);
                     const url = board.find(link => identity(link) === candidate.id) || canonicalUrl(candidate.article);
                     if (!board.some(link => identity(link) === candidate.id)) board.push(url);
                     prefs.boardFolders = [...new Set([...(prefs.boardFolders || []), 'cache'])];
@@ -517,10 +531,11 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
                             boardStates: JSON.stringify(board),
                             userPreferences: JSON.stringify(prefs)
                         },
-                        lightweight: true
+                        lightweight: true,
+                        expectedDigests
                     });
                     return true;
-                });
+                }));
                 if (added) await syncOne(candidate.id, firstPage);
             } catch (error) { console.warn('[AUTO CACHE]', error.message); }
         }
@@ -722,9 +737,10 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         let startSync = false;
         let id = primaryId;
         const result = await foregroundLocked(
-            async () => {
+            () => withCurrentBoardStates(async (board, expectedDigests) => {
+            id = primaryId;
+            startSync = false;
             const prefs = await get('userPreferences', {});
-            const board = await get('boardStates', []);
             const members = await get('cacheMembers', {});
 
             if (!members[id] && originalId && members[originalId]) id = originalId;
@@ -771,11 +787,12 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
                 dismissals: folder !== 'cache' && member?.auto_added && writes.cacheMembers ? { [id]: ledger.dismissal(time) } : {},
                 removeDismissals: folder === 'cache' && known?.dismissals[id] ? [id] : [],
                 writes,
-                lightweight: true
+                lightweight: true,
+                expectedDigests
             });
 
             return response();
-        },
+        }),
         'setFolder'
         );
 
@@ -808,7 +825,7 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         });
         if (active) void syncOne(id).catch(e => console.warn('[CACHE RESUME]', e.message));
     }
-    const updatePreference=createPreferenceUpdater({db,locked,get,put,identity,isCache});
+    const updatePreference=createPreferenceUpdater({db,locked,identity,isCache});
     async function saveRules(rules) {
         if (!Array.isArray(rules) || rules.length > 100) throw new Error('Use up to 100 rules');
         const cleaned = rules.map(r => {

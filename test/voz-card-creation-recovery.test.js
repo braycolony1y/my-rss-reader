@@ -9,6 +9,7 @@ import { createArticleCache } from '../src/articles/cache.js';
 import { createArticlePresentation } from '../src/articles/presentation.js';
 import { vozThreadCreationTime } from '../src/articles/voz-creation-time.js';
 import { fnv1a } from '../src/utils/article-utils.js';
+import { createSqliteDatabaseStore } from '../src/database/sqlite/store.js';
 
 const url = 'https://voz.vn/t/example.123';
 const created = '2026-10-18T10:49:36.000Z';
@@ -54,6 +55,35 @@ test('cached thread dates reach cards without repeated body reads and update on 
     } finally {
         process.chdir(previous);
         await fs.rm(directory, {recursive:true,force:true});
+    }
+});
+
+test('SQLite-only article cache recovers and invalidates the card date without a file', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'rss-card-time-sqlite-'));
+    const previous = process.cwd();
+    const owner = createSqliteDatabaseStore({ root: directory });
+    try {
+        process.chdir(directory);
+        await fs.writeFile('database.json', '{"feeds":"[]","articles":"[]"}');
+        const filename = 'article_cache/' + fnv1a(url) + '.json';
+        const db = owner.env.RSS_DATA;
+        const cache = createArticleCache({ env: owner.env, _writeJsonAtomic: owner._writeJsonAtomic });
+        assert.equal(await cache.getCachedThreadCreationTime(url), null);
+        await db.cachePut(filename, JSON.stringify({ version: 61, cachedAt: Date.now(), url,
+            result: { date: reply, content } }));
+        await assert.rejects(fs.stat(filename), { code: 'ENOENT' });
+        assert.equal(await cache.getCachedThreadCreationTime(url + '/page-2'), created);
+
+        const newer = '2026-10-18T10:50:00.000Z';
+        await db.cachePut(filename, JSON.stringify({ version: 61, cachedAt: Date.now(), url,
+            result: { date: reply, content: content.replace(created, newer) } }));
+        assert.equal(await cache.getCachedThreadCreationTime(url), newer);
+        await db.cacheRemove(filename);
+        assert.equal(await cache.getCachedThreadCreationTime(url), null);
+    } finally {
+        await owner.close();
+        process.chdir(previous);
+        await fs.rm(directory, { recursive: true, force: true });
     }
 });
 
