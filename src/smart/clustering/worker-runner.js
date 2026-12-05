@@ -44,7 +44,8 @@ export async function runClusterJob(message, send) {
         const checkpoint = async () => {
             if (cacheCheckpoint) diskCount = await cacheCheckpoint.save();
         };
-        await prepareEmbeddings(articles, progress => send({ type: 'progress', progress }), checkpoint);
+        const timing = await prepareEmbeddings(articles, progress => send({ type: 'progress', progress }), checkpoint);
+        send({ type: 'embeddingsTiming', timing });
         const grouped = message.mode === 'full-deterministic'
             ? await deterministicGroups(articles, progress => send({ type: 'progress', progress }))
             : await runIncrementalHnswClustering(articles, existingClusters, progress => send({ type: 'progress', progress }));

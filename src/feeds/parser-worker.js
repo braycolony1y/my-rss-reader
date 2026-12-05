@@ -19,6 +19,7 @@ export function createParserWorker() {
             const pending = parserRequests.get(message.id);
             if (!pending) return;
             parserRequests.delete(message.id);
+            if (!parserRequests.size) worker.unref();
             if (message.success) pending.resolve(message.data);
             else pending.reject(new Error(message.error));
         });
@@ -31,8 +32,7 @@ export function createParserWorker() {
         };
         worker.on('error', failWorker);
         worker.on('exit', code => {
-            if (code !== 0) failWorker(new Error(`Parser worker stopped with exit code ${code}`));
-            else if (parserWorker === worker) parserWorker = null;
+            failWorker(new Error(`Parser worker stopped with exit code ${code}`));
         });
         return worker;
     }
@@ -42,9 +42,12 @@ export function createParserWorker() {
             const id = ++parserRequestId;
             parserRequests.set(id, { resolve, reject });
             try {
-                ensureParserWorker().postMessage({ id, type, data });
+                const worker = ensureParserWorker();
+                worker.ref();
+                worker.postMessage({ id, type, data });
             } catch (error) {
                 parserRequests.delete(id);
+                if (!parserRequests.size) parserWorker?.unref();
                 reject(error);
             }
         });

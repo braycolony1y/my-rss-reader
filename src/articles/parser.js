@@ -7,8 +7,10 @@ import sourceRegistry from '../sources/index.js';
 import { extractBalancedElementByClass, selectBestArticleMarkup, scoreArticleMarkup, cleanArticleMarkup, isMalformedArticleMarkup } from './markup.js';
 import { isUnsafeVozThreadPayload } from '../voz-thread-state.js';
 import { normalizeArticleMediaMarkup } from '../../article-media.js';
+import { createParserWorker } from '../feeds/parser-worker.js';
 
 export function createArticleParser({
+    runParserWorker = createParserWorker().runParserWorker,
     resolveArticleSourceUrl = async url => url,
     updateArticleFetchProgress,
     fetchViaJina,
@@ -236,8 +238,17 @@ export function createArticleParser({
         sourceHandler = sourceRegistry.getHandler(url);
         if (sourceHandler && sourceHandler.parseArticleHtmlContent) {
             try {
-                const parsedContent = sourceHandler.parseArticleHtmlContent(html, url, result, { escapeHtml, extractBalancedElementByClass, fetchWithTimeout });
-                const resolvedContent = parsedContent instanceof Promise ? await parsedContent : parsedContent;
+                let resolvedContent;
+                if (sourceHandler.workerParser) {
+                    const parsed = await runParserWorker('parseForumArticle', {
+                        parser: sourceHandler.workerParser, html, url, result
+                    });
+                    Object.assign(result, parsed.result);
+                    resolvedContent = parsed.content;
+                } else {
+                    resolvedContent = await sourceHandler.parseArticleHtmlContent(html, url, result,
+                        { escapeHtml, extractBalancedElementByClass, fetchWithTimeout });
+                }
                 if (resolvedContent !== false) {
                     articleHtml = resolvedContent;
                     isCustomSource = true;

@@ -4,8 +4,9 @@ import { cleanTitleForScoring, stripHtml } from '../text/normalize.js';
 import { EMBEDDING_MODEL, EMBEDDING_CACHE_VERSION, EMBEDDING_BATCH_SIZE, EMBEDDING_CACHE_FILE } from './config.js';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile, rename, unlink } from 'node:fs/promises';
-import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
+import { createYielder } from '../../utils/yield-budget.js';
 
 let embeddingPipeline = null;
 
@@ -23,14 +24,18 @@ function buildEmbeddingText(article) {
   return `query: ${[title, description].filter(Boolean).join('. ')}`;
 }
 
-function embeddingCacheKey(article) {
+function keyForEmbeddingText(text) {
   return createHash('sha256')
     .update([
       EMBEDDING_MODEL,
       EMBEDDING_CACHE_VERSION,
-      buildEmbeddingText(article)
+    text
     ].join('\n'))
     .digest('hex');
+}
+
+function embeddingCacheKey(article) {
+  return keyForEmbeddingText(buildEmbeddingText(article));
 }
 
 let embeddingWorker = null;
@@ -128,83 +133,101 @@ async function prepareEmbeddings(
 ) {
   const perfMonitor = monitorEventLoopDelay({ resolution: 10 });
   perfMonitor.enable();
-  const startTime = Date.now();
-  const entries = [];
-  const seenKeys = new Set();
-  let prepCounter = 0;
+  const startedAt = performance.now();
+  const yielder = createYielder();
+  try {
+    const entries = [];
+    const seenKeys = new Set();
+    const keys = [];
 
-  for (const article of articles) {
-    // If the article already has a valid vector attached, we don't need to re-embed.
-    // Cache identity, rather than an attached vector, determines reuse.
+    for (const article of articles) {
+      // Cache identity, rather than an attached vector, determines reuse.
+      const text = buildEmbeddingText(article);
+      const key = keyForEmbeddingText(text);
+      keys.push(key);
 
-    const text = buildEmbeddingText(article);
-    const key = embeddingCacheKey(article);
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
 
-    if (!seenKeys.has(key)) {
-      seenKeys.add(key);
-
-      entries.push({
-        key,
-        text
-      });
-    }
-
-    prepCounter++;
-    if (prepCounter % 50 === 0) {
-      await new Promise(r => setImmediate(r));
-    }
-  }
-
-  const missing = entries.filter(
-    entry => !embeddingCache.has(entry.key)
-  );
-
-  const throttleMs = Number(process.env.SMART_PROGRESS_THROTTLE_MS) || 250;
-  let lastProgress = 0;
-
-  let lastCheckpoint = Date.now();
-  for (let start = 0; start < missing.length; start += EMBEDDING_BATCH_SIZE) {
-    const batch = missing.slice(start, start + EMBEDDING_BATCH_SIZE);
-
-    const texts = batch.map(e => e.text);
-    const vectors = await getEmbeddingVector(texts);
-
-    if (vectors && vectors.length === batch.length) {
-      for (let i = 0; i < batch.length; i++) {
-        embeddingCache.set(batch[i].key, vectors[i]);
-      }
-    }
-
-    if (checkpoint && (Date.now() - lastCheckpoint > 30000 || start + batch.length >= missing.length)) {
-      await checkpoint();
-      lastCheckpoint = Date.now();
-    }
-    // CRITICAL: Yield the event loop to prevent server lockup!
-    await new Promise(r => setTimeout(r, 50));
-
-    if (onProgress) {
-      const now = Date.now();
-      const isFinal = start + batch.length >= missing.length;
-      if (isFinal || now - lastProgress > throttleMs) {
-        lastProgress = now;
-        onProgress({
-          phase: 'embeddings',
-          current: Math.min(start + batch.length, missing.length),
-          total: missing.length
+        entries.push({
+          key,
+          text
         });
       }
+
+      const pause = yielder.maybeYield('prepareInputs');
+      if (pause) await pause;
     }
-  }
 
-  for (const article of articles) {
-    article._vec = embeddingCache.get(embeddingCacheKey(article)) || null;
-  }
+    const missing = [];
+    for (const entry of entries) {
+      if (!embeddingCache.has(entry.key)) missing.push(entry);
+      const pause = yielder.maybeYield('findMissing');
+      if (pause) await pause;
+    }
 
-  perfMonitor.disable();
-  const maxDelay = Math.round(perfMonitor.max / 1e6); // nanoseconds to ms
-  console.log(`[SMART PERFORMANCE] stage=embeddings durationMs=${Date.now() - startTime} maxEventLoopDelayMs=${maxDelay}`);
-  onProgress?.({ phase: 'embeddings', embeddingsReused: articles.length - missing.length, embeddingsGenerated: missing.length });
-  console.log(`[SMART EMBEDDINGS] candidates=${articles.length} unique=${entries.length} hits=${entries.length - missing.length} misses=${missing.length} batches=${Math.ceil(missing.length / EMBEDDING_BATCH_SIZE)} durationMs=${Date.now() - startTime}`);
+    const throttleMs = Number(process.env.SMART_PROGRESS_THROTTLE_MS) || 250;
+    let lastProgress = 0;
+
+    let lastCheckpoint = Date.now();
+    for (let start = 0; start < missing.length; start += EMBEDDING_BATCH_SIZE) {
+      const batch = missing.slice(start, start + EMBEDDING_BATCH_SIZE);
+
+      const texts = batch.map(e => e.text);
+      const embedding = getEmbeddingVector(texts);
+      yielder.observe('prepareBatch');
+      const vectors = await embedding;
+      yielder.reset();
+
+      if (vectors && vectors.length === batch.length) {
+        for (let i = 0; i < batch.length; i++) {
+          embeddingCache.set(batch[i].key, vectors[i]);
+        }
+      }
+
+      if (checkpoint && (Date.now() - lastCheckpoint > 30000 || start + batch.length >= missing.length)) {
+        const save = checkpoint();
+        yielder.observe('startCheckpoint');
+        await save;
+        yielder.reset();
+        lastCheckpoint = Date.now();
+      }
+      yielder.observe('storeBatch');
+      await new Promise(r => setTimeout(r, 50));
+      yielder.reset();
+
+      if (onProgress) {
+        const now = Date.now();
+        const isFinal = start + batch.length >= missing.length;
+        if (isFinal || now - lastProgress > throttleMs) {
+          lastProgress = now;
+          onProgress({
+            phase: 'embeddings',
+            current: Math.min(start + batch.length, missing.length),
+            total: missing.length
+          });
+        }
+      }
+    }
+
+    for (const [index, article] of articles.entries()) {
+      article._vec = embeddingCache.get(keys[index]) || null;
+      const pause = yielder.maybeYield('attachVectors');
+      if (pause) await pause;
+    }
+
+    onProgress?.({ phase: 'embeddings', embeddingsReused: articles.length - missing.length, embeddingsGenerated: missing.length });
+    yielder.observe('attachVectors');
+    const endedAt = performance.now();
+    const durationMs = Math.round(endedAt - startedAt);
+    console.log(`[SMART EMBEDDINGS] candidates=${articles.length} unique=${entries.length} hits=${entries.length - missing.length} misses=${missing.length} batches=${Math.ceil(missing.length / EMBEDDING_BATCH_SIZE)} durationMs=${durationMs}`);
+    return {
+      startedAt, endedAt, durationMs, longestSync: yielder.longest,
+      workerDelayMs: Math.round(Math.max(perfMonitor.max / 1e6, yielder.longest.ms))
+    };
+  } finally {
+    perfMonitor.disable();
+  }
 }
 
 function importEmbeddingCache(stored) {

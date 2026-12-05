@@ -1,6 +1,8 @@
 import { load } from 'cheerio';
 
 export default class TinhteSource {
+    workerParser = 'tinhte';
+
     match(hostname) {
         return hostname === 'tinhte.vn' || hostname.endsWith('.tinhte.vn');
     }

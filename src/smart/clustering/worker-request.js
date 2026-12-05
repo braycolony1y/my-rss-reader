@@ -1,13 +1,16 @@
 import { MessageChannel } from 'node:worker_threads';
+import { observeMainLoop } from './stage-loop-delay.js';
 
 // A dead worker cannot publish a result. Release its listeners and caller on
 // every terminal path so a refresh does not retain its corpus indefinitely.
 export function requestClusterWorker(worker, input, onProgress) {
     return new Promise((resolve, reject) => {
         const channel = input.compactResult ? new MessageChannel() : null;
+        const mainLoop = observeMainLoop();
         const groups = { autoMergedClusters: [], ambiguousGroups: [] };
         let settled = false;
         const cleanup = () => {
+            mainLoop.stop();
             worker.off('message', message);
             worker.off('error', error);
             worker.off('exit', exit);
@@ -25,6 +28,12 @@ export function requestClusterWorker(worker, input, onProgress) {
         const message = msg => {
             try {
                 if (msg.type === 'progress') onProgress(msg.progress);
+                else if (msg.type === 'embeddingsTiming') {
+                    const { startedAt, endedAt, durationMs, workerDelayMs, longestSync } = msg.timing;
+                    const mainGap = mainLoop.longestGap(startedAt, endedAt);
+                    mainLoop.stop();
+                    console.log(`[SMART PERFORMANCE] stage=embeddings durationMs=${durationMs} maxEventLoopDelayMs=${Math.round(mainGap.ms)} mainThreadCpuMs=${Math.round(mainGap.cpuMs)} workerMaxEventLoopDelayMs=${workerDelayMs} longestWorkerSync=${longestSync.label ?? 'n/a'}:${longestSync.ms.toFixed(1)}ms`);
+                }
                 else if (msg.type === 'result') {
                     if (msg.result?.batchedResult) {
                         const { batchedResult, ...metadata } = msg.result;

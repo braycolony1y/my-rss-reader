@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
+import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
 import { createSmartNewsEngine } from '../smart-news.js';
 import { NormalizedSet, hasArticleState } from '../src/utils/article-utils.js';
@@ -33,6 +34,29 @@ test('clustering worker returns the same groups with article IDs in place of cop
   for (const key of ['autoMergedClusters', 'ambiguousGroups']) {
     assert.deepEqual(compact[key], legacy[key].map(group => ({ ...group, articles: group.articles.map(getArticleId) })));
   }
+});
+
+test('embedding timing includes a main-loop stall spanning the worker stage end', async t => {
+  const log = t.mock.method(console, 'log', () => {});
+  const worker = new EventEmitter();
+  const result = { autoMergedClusters: [], ambiguousGroups: [] };
+  worker.postMessage = () => setImmediate(() => {
+    const beforeStall = performance.now();
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+    // A worker can finish and queue this message while the main loop is still blocked.
+    worker.emit('message', { type: 'embeddingsTiming', timing: {
+      startedAt: beforeStall + 15,
+      endedAt: beforeStall + 70,
+      durationMs: 55,
+      workerDelayMs: 10,
+      longestSync: { label: 'attachVectors', ms: 2 }
+    } });
+    worker.emit('message', { type: 'result', result });
+  });
+  assert.deepEqual(await requestClusterWorker(worker, {}, () => {}), result);
+  const line = log.mock.calls.find(call => call.arguments[0].includes('stage=embeddings'))?.arguments[0];
+  assert.match(line, /durationMs=55 maxEventLoopDelayMs=\d+ mainThreadCpuMs=\d+ workerMaxEventLoopDelayMs=10 longestWorkerSync=attachVectors:2\.0ms/);
+  assert.ok(Number(line.match(/maxEventLoopDelayMs=(\d+)/)[1]) >= 145, line);
 });
 
 test('A/B/P/Q/R/S refresh, deterministic resolution, failure retention and explicit rebuild', async t => {

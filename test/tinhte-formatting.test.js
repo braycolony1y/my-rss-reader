@@ -10,7 +10,10 @@ const body = `<span class="xf-body-paragraph">Opening text.<br><br></span>
 <span class="bdImage_attachImage" style="width:2048px"><span class="inner" style="padding-bottom:66%"><img src="https://tinhte.vn/appforo/index.php?attachments/123/data&amp;oauth_token=expired" data-permalink="https://photo2.tinhte.vn/photo.jpg" data-src="https://tinhte.vn/expired"></span></span><br>
 <h2>Gaming monitors</h2><p>${'Story text. '.repeat(30)}</p>`;
 
-test('Tinhte permanent images, video sizing and section navigation survive the full parser', async () => {
+test('Tinhte worker extraction preserves permanent images, video sizing and section navigation', async t => {
+    t.mock.method(TinhteSource.prototype, 'parseArticleHtmlContent', () => {
+        assert.fail('Tinhte source extraction ran on the main thread');
+    });
     const parser = createArticleParser({ updateArticleFetchProgress() {}, recordArticleFetchOutcome() {} });
     const html = `<html><title>Example</title><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({post:{post_body_html:body,poster_username:'Author'}})}</script></html>`;
     const result = await parser.parseArticleHtmlContent(html, 'https://tinhte.vn/thread/example.123/', 'direct');

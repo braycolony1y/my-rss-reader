@@ -245,6 +245,8 @@ export default class VozSource {
         return null;
     }
 
+    workerParser = 'voz';
+
     parseArticleHtmlContent(html, url, result, utils) {
         if (hasVozDeletedThreadMarker(html)) {
             result.isDeletedThread = true;

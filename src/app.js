@@ -173,6 +173,7 @@ export async function createApplication({ isMainModule = false, databaseStore, s
 
 
     const parser = createArticleParser({
+        runParserWorker: worker.runParserWorker,
         resolveArticleSourceUrl: googleNews.resolveArticleSourceUrl,
         updateArticleFetchProgress: progress.updateArticleFetchProgress,
         fetchViaJina: readers.fetchViaJina,

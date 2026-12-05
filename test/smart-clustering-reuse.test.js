@@ -29,9 +29,12 @@ test('I embedding identity uses normalized input and actual configured model', a
   const vector = new Float32Array([1, 0]);
   importEmbeddingCache({[embeddingCacheKey(article)]:Buffer.from(vector.buffer).toString('base64')});
   let stats;
-  await prepareEmbeddings([article], value => {stats=value;});
-  assert.equal(stats.embeddingsGenerated, 0); assert.equal(stats.embeddingsReused, 1);
+  const duplicate = { ...article, link: 'https://fixture.test/duplicate' };
+  const timing = await prepareEmbeddings([article, duplicate], value => {stats=value;});
+  assert.equal(stats.embeddingsGenerated, 0); assert.equal(stats.embeddingsReused, 2);
   assert.deepEqual([...article._vec], [1,0]); assert.match(buildEmbeddingText(article), /^query:/);
+  assert.equal(duplicate._vec, article._vec);
+  assert.ok(timing.workerDelayMs >= Math.floor(timing.longestSync.ms));
 });
 test('C/D real incremental HNSW attaches one obvious duplicate to six articles without AI review', async () => {
   const old = Array.from({length:6}, (_, i) => makeArticle(i));
