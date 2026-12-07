@@ -5,13 +5,16 @@ import { createRevisionCache } from './revision-cache.js';
 import { runStorageMaintenance } from './background-maintenance.js';
 import { traceEvent } from '../../diagnostics/article-trace.js';
 import { createYielder } from '../../utils/yield-budget.js';
-import { ARTICLE_KEYS } from './codec.js';
+import { ARTICLE_KEYS, SMART_GENERATION_ARRAYS, SMART_PREFILTER_RECORDS } from './codec.js';
+import { smartArrayBatches } from './smart-publication.js';
 
 const BULK_READ_KEYS = new Set([...ARTICLE_KEYS, 'smartTopPrefilterState', 'smartDeferredReviewGroups',
     'topStoriesPublished', 'smartProgressivePublication', 'storyBriefings', 'cacheIdentityLedger',
     '$cacheIdentityLedger.articles', '$cacheIdentityLedger.dismissals', 'cacheMembers', 'googleNewsUrlCache',
     'smartClusteringFailedAttempt', 'smartEditorialAssessmentCache', 'smartEventVerificationCache',
     'smartVerificationFailures']);
+const STREAMED_SMART_ARRAYS = new Set(['smartClusters', 'smartRawArticles']);
+const STORIES_INPUTS = new Set([...STREAMED_SMART_ARRAYS, 'smartClusterVersion']);
 
 const TRACE_WAIT_MS = 50;
 const SLOW_QUEUE_MS = 1000;
@@ -134,7 +137,7 @@ function createLaneQueue(lane, walPath) {
 function createWorkerLane(options, lane, onFailure, beforeStart) {
     const queue = createLaneQueue(lane, `${options.filename}-wal`);
     const readOnly = lane !== 'writer';
-    const heapLimitMiB = lane === 'interactive' ? 128 : 384;
+    const heapLimitMiB = ['interactive', 'article-cache'].includes(lane) ? 128 : 384;
     const heapThresholdMiB = heapLimitMiB + READER_HEAP_HEADROOM_MIB;
     const heapThresholdBytes = heapThresholdMiB * 1024 * 1024;
     let monitorHeap = false;
@@ -274,9 +277,9 @@ function createWorkerLane(options, lane, onFailure, beforeStart) {
             }
         });
     }
-    function run(action, operation, keys, encodeMs) {
+    function run(action, operation, keys, encodeMs, priority) {
         const diagnostics = { workerMs: 0, postMs: 0, phases: {}, keys: new Map(), cpu: {}, encodeMs, collectionKeys: keys };
-        return queue.run(() => operation((...args) => sendRequest(diagnostics, ...args)), { action, keys, diagnostics });
+        return queue.run(() => operation((...args) => sendRequest(diagnostics, ...args)), { action, keys, diagnostics, priority });
     }
     const request = (action, args, keys = args?.key ? [args.key] : undefined) =>
         run(action, send => send(action, args), keys);
@@ -300,15 +303,24 @@ function createWorkerLane(options, lane, onFailure, beforeStart) {
 export function createSqliteClient(options) {
     const cache = createRevisionCache({ maxBytes: (Number(process.env.RSS_SQLITE_CACHE_MB) || 48) * 1024 * 1024 });
     let failure, onFatal, upgrade, closing;
+    const storiesListeners = new Set();
+    function invalidateWrites(keys) {
+        for (const key of keys) cache.invalidate(key);
+        if (storiesListeners.size && keys.some(key => STORIES_INPUTS.has(key))) {
+            for (const listener of storiesListeners) listener();
+        }
+    }
     function fail(error) {
         if (failure) return;
         failure = error;
         cache.clear();
         onFatal?.(error);
     }
-    const writer = createWorkerLane(options, 'writer', fail);
+    const writer = createWorkerLane({ ...options, smartGenerations: true }, 'writer', fail);
     const interactive = createWorkerLane(options, 'interactive', undefined, writer.start);
     const snapshot = createWorkerLane(options, 'snapshot', undefined, writer.start);
+    const feed = createWorkerLane(options, 'feed', undefined, writer.start);
+    const articleCache = createWorkerLane(options, 'article-cache', undefined, writer.start);
     const start = writer.start;
     const queue = writer.queue;
     const maintenanceAbort = new AbortController(), maintenanceTasks = new Set();
@@ -337,7 +349,7 @@ export function createSqliteClient(options) {
         return result?.value ?? null;
     }
     function decoded(result){const value=rawValue(result);return typeof value==='string' && (result.projection || result?.info?.encoding!=='native')?JSON.parse(value):value;}
-    async function readArrayBatches(request, key, arrayField) {
+    async function readArrayBatches(request, key, arrayField, revision) {
         const { port1, port2 } = new MessageChannel();
         const rows = [];
         port1.on('message', batch => {
@@ -345,7 +357,7 @@ export function createSqliteClient(options) {
             port1.postMessage(null);
         });
         try {
-            const result = await request('get', { key, batchPort: port2, arrayField }, [port2]);
+            const result = await request('get', { key, batchPort: port2, arrayField, revision }, [port2]);
             if (result.streamed) {
                 if (result.arrayField) result.value[result.arrayField] = rows;
                 else result.value = rows;
@@ -355,8 +367,18 @@ export function createSqliteClient(options) {
             port1.close();
         }
     }
+    const sharedStreams = new Map();
+    function readSharedStream(key, revision, start) {
+        const streamKey = JSON.stringify([key, revision]);
+        const current = sharedStreams.get(streamKey);
+        if (current) return current;
+        const stream = start().finally(() => sharedStreams.delete(streamKey));
+        sharedStreams.set(streamKey, stream);
+        return stream;
+    }
+
     async function read(key,opts={}) {
-        const lane = opts.chunked || BULK_READ_KEYS.has(key) ? snapshot : interactive;
+        const lane = opts.feed ? feed : opts.chunked || BULK_READ_KEYS.has(key) ? snapshot : interactive;
         const withInfo = async (info, get, stream) => {
             if(!info)return null;
             if(opts.fingerprint)return Object.freeze({digest:info.digest,
@@ -366,36 +388,51 @@ export function createSqliteClient(options) {
                 const cached=cache.get(key,info.revision);
                 if(cached!==undefined)return opts.shared?cached:structuredClone(cached);
             }
-            const batchArray = opts.chunked === true && info.shape === 'array';
+            const batchArray = (opts.chunked === true || STREAMED_SMART_ARRAYS.has(key)) && info.shape === 'array';
             const batchField = typeof opts.chunked === 'string' && info.shape === 'object' && info.encoding === 'json';
-            const result=opts.type==='json' && (batchArray || batchField)
-                ? await stream(batchField ? opts.chunked : undefined) : await get();
-            const raw=rawValue(result);
-            if(!raw)return null;
-            if(opts.type!=='json')return raw;
-            const value=decoded(result);
-            if(opts.shared)cache.set(key,result.info.revision,value,
-                (result.bytes ?? (typeof raw==='string'?Buffer.byteLength(raw):JSON.stringify(raw).length))*2);
-            return value;
+            const sharedStream = opts.type === 'json' && opts.shared && batchArray;
+            const materialize = async () => {
+                const result=opts.type==='json' && (batchArray || batchField)
+                    ? await stream(batchField ? opts.chunked : undefined, sharedStream ? info.revision : undefined) : await get();
+                const raw=rawValue(result);
+                if(!raw)return null;
+                if(opts.type!=='json')return raw;
+                const value=decoded(result);
+                if(opts.shared)cache.set(key,result.info.revision,value,
+                    (result.bytes ?? (typeof raw==='string'?Buffer.byteLength(raw):JSON.stringify(raw).length))*2);
+                return value;
+            };
+            return sharedStream ? readSharedStream(key, info.revision, materialize) : materialize();
         };
         if (lane === interactive) return readOperation(lane, 'get', async request =>
             withInfo(await request('info', { key }), () => request('get', { key })), [key]);
-        const info = await readRequest(interactive, 'info', { key });
-        return withInfo(info, () => readRequest(lane, 'get', { key }),
-            field => readOperation(lane, 'get', request => readArrayBatches(request, key, field), [key]));
+        const maxAttempts = 4;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const info = await readRequest(interactive, 'info', { key });
+            try {
+                return await withInfo(info, () => readRequest(lane, 'get', { key }),
+                    (field, revision) => readOperation(lane, 'get', request => readArrayBatches(request, key, field, revision), [key]));
+            } catch (error) {
+                if (error.code !== 'SQLITE_SNAPSHOT_CHANGED') throw error;
+                if (attempt >= maxAttempts) throw Object.assign(
+                    Error(`SQLite snapshot for "${key}" changed during all ${maxAttempts} read attempts`, { cause: error }),
+                    { code: error.code });
+            }
+        }
     }
-    async function readMany(keys,{shared=false}={}) {
-        const held=Object.fromEntries(keys.map(key=>[key,cache.peek(key)]));
-        const revisions=Object.fromEntries(keys.filter(key=>held[key]).map(key=>[key,held[key].revision]));
+    async function readMany(keys,{shared=false,feedView=false}={}) {
+        const hold = () => Object.fromEntries(keys.map(key => [key, cache.peek(key)]));
+        const revisionsOf = held => Object.fromEntries(keys.filter(key => held[key]).map(key => [key, held[key].revision]));
+        const held = hold();
         const deferKeys = keys.filter(key => BULK_READ_KEYS.has(key));
         // Keep the whole multi-key result in one WAL snapshot, even when the
         // interactive worker has to defer a bulk cache miss.
-        const decodeResults = results =>
+        const decodeResults = (results, retained) =>
             Object.fromEntries(keys.map(key=>{
                 // Same contract as get(key,{type:'json'}): absent or empty is null.
                 const result=results[key];if(!result?.info||(!result.cached&&!rawValue(result)))return [key,null];
                 let value;
-                if(result.cached)value=held[key].value;
+                if(result.cached)value=retained[key].value;
                 else{
                     value=decoded(result);
                     if(value && typeof value==='object')cache.set(key,result.info.revision,value,
@@ -403,8 +440,15 @@ export function createSqliteClient(options) {
                 }
                 return [key,shared?value:structuredClone(value)];
             }));
-        const results = await readRequest(interactive, 'getMany', { keys, revisions, deferKeys }, keys);
-        return decodeResults(results ?? await readRequest(snapshot, 'getMany', { keys, revisions }, keys));
+        const results = await readRequest(interactive, 'getMany', { keys, revisions: revisionsOf(held), deferKeys }, keys);
+        if (results) return decodeResults(results, held);
+        // A preceding cold tab may have filled the cache while this read was
+        // queued. Materialize inside the lane so the next request can reuse it.
+        return readOperation(feedView ? feed : snapshot, 'getMany', async request => {
+            const retained = hold();
+            const result = await request('getMany', { keys, revisions: revisionsOf(retained), fastFeed: feedView });
+            return decodeResults(result, retained);
+        }, keys);
     }
     async function mutate(action,keys,updater,writeOptions={},readCurrent=true,encoded) {
         return writer.run(action,async request=>{
@@ -424,7 +468,7 @@ export function createSqliteClient(options) {
                 const result=await request('commit',{
                     token:transaction.token,changes:writes,options:writeOptions,transferJsonKeys:encoded?.keys
                 },encoded?.transfer);
-                for(const key of result.changed)cache.invalidate(key);
+                invalidateWrites(result.changed);
                 statistics={...statistics,...await request('stats')};
                 return result;
             }catch(error){await request('rollback',{token:transaction.token}).catch(()=>{});throw error;}
@@ -471,12 +515,97 @@ export function createSqliteClient(options) {
     const putMany = gated((changes, { transferJsonKeys, ...opts }, encoded) =>
         mutate('putMany', Object.keys(changes), () => changes, opts, false, encoded),
         (changes, { transferJsonKeys }) => transferJsonKeys?.length ? prepareJsonTransfer(changes, transferJsonKeys) : undefined);
+    const smartStage = gated((action, args, keys) => writer.request(action, args, keys));
+    let publicationTail = Promise.resolve(), generationSweep;
+    function scheduleGenerationSweep() {
+        if (generationSweep || closing || failure) return;
+        generationSweep = setTimeout(async () => {
+            generationSweep = undefined;
+            try {
+                if (await smartStage('sweepSmartGeneration', {})) scheduleGenerationSweep();
+            } catch (error) {
+                if (!closing) console.warn('[SMART STORAGE] Could not collect an inactive snapshot:', error.message);
+            }
+        }, 100);
+        generationSweep.unref();
+    }
+    function publishSmart(changes, options) {
+        const entries = Object.entries(changes);
+        const staged = entries.filter(([key]) => SMART_GENERATION_ARRAYS.has(key));
+        if (!staged.length) return putMany(changes, options);
+        const keys = staged.map(([key]) => key);
+        const metadata = Object.fromEntries(entries.filter(([key]) => !SMART_GENERATION_ARRAYS.has(key)));
+        const metadataKeys = Object.keys(metadata);
+        const publish = publicationTail.then(async () => {
+            let baseline;
+            for (let attempt = 1; ; attempt++) {
+                const { id, snapshot } = await smartStage('startSmartGeneration',
+                    { keys, metadataKeys, baseline }, keys);
+                baseline ??= snapshot;
+                try {
+                    for (const [key, value] of staged) {
+                        for await (const json of smartArrayBatches(value)) {
+                            await smartStage('stageSmartRows', { id, key, json }, [key]);
+                        }
+                    }
+                    return await gated(() => writer.run('publishSmartGeneration', async request => {
+                        const result = await request('publishSmartGeneration', { id, metadata, options });
+                        invalidateWrites(result.changed);
+                        return result;
+                    }, [...keys, ...metadataKeys]))();
+                } catch (error) {
+                    if (error.code !== 'SQLITE_SNAPSHOT_CHANGED' || attempt >= 4) throw error;
+                } finally {
+                    await smartStage('abandonSmartGeneration', { id }).catch(() => {});
+                    scheduleGenerationSweep();
+                }
+            }
+        });
+        publicationTail = publish.catch(() => {});
+        return publish;
+    }
+    const patchChildEntries = gated((args, keys) => writer.run('patchChildEntries', async request => {
+        const result = await request('patchChildEntries', args);
+        invalidateWrites(result.changed);
+        return result;
+    }, keys));
+    // These commands only write user-owned collections. They can enter the
+    // queue while unrelated Smart payloads are still being encoded.
+    function foregroundWrite(action, args, keys) {
+        if (failure || closing) return Promise.reject(failure || Error('SQLite storage closing'));
+        if (writeGate) return writeGate.then(() => foregroundWrite(action, args, keys));
+        return writer.run(action, async request => {
+            const result = await request(action, args);
+            if (result?.changed?.length) invalidateWrites(result.changed);
+            return result;
+        }, keys, undefined, true);
+    }
     const api={
         get:read,
+        applyArticleState: command => foregroundWrite('applyArticleState', command,
+            command.list === 'readStates' && command.forceAdd
+                ? ['readStates', 'savedStates', 'boardStates', 'googleNewsUrlCache']
+                : [command.list, 'googleNewsUrlCache']),
+        bumpRecentRead: async (link, at) => (await foregroundWrite('bumpRecentRead', { link, at }, ['recentReadAt'])).value,
+        changeBlockedKeywords: command => foregroundWrite('changeBlockedKeywords', command, ['blockedArticleKeywords']),
         getMany:readMany,
+        collectionRevisions: keys => readRequest(interactive, 'revisions', { keys }, keys),
+        storiesSourceFilename: options.filename,
+        onStoriesSourceChanged(listener) {
+            storiesListeners.add(listener);
+            return () => storiesListeners.delete(listener);
+        },
         put:gated((key,value,opts={})=>mutate('put',[key],()=>({[key]:value}),opts,false)),
-        putJsonParts(key, parts, opts = {}) { return putJsonParts(key, parts, opts); },
-        putMany(changes, options = {}) { return putMany(changes, options); },
+        putJsonParts(key, parts, opts = {}) {
+            return SMART_GENERATION_ARRAYS.has(key) ? publishSmart({ [key]: parts.join('') }, opts) : putJsonParts(key, parts, opts);
+        },
+        putSmartPrefilter(filterVersion, parts) {
+            return publishSmart({ [SMART_PREFILTER_RECORDS]: parts.join(''),
+                smartTopPrefilterState: JSON.stringify({ filterVersion, records: { $sqliteCollection: SMART_PREFILTER_RECORDS } }) }, {});
+        },
+        putMany(changes, { stageSmartSnapshot = false, ...options } = {}) {
+            return stageSmartSnapshot ? publishSmart(changes, options) : putMany(changes, options);
+        },
         updateMany:gated((...args)=>mutate('updateMany',...args)),
         findArticles:(key,query={})=>readRequest(
             query.links || query.normalizedLinks || query.limit != null ? interactive : snapshot,
@@ -484,20 +613,21 @@ export function createSqliteClient(options) {
         getEntries:(key,ids)=>readRequest(interactive, 'getEntries', {key,ids}, [key]),
         getChildEntries:(key,ids,selection={})=>readRequest(interactive, 'getChildEntries', {key,ids,selection}, [key]),
         getCacheLedgerPending:()=>readRequest(snapshot, 'getCacheLedgerPending'),
-        getExpiredCacheDismissals:now=>readRequest(snapshot, 'getExpiredCacheDismissals', {now}),
-        patchChildEntries:gated((key,patches,{fields={},writes={},...options}={})=>writer.run('patchChildEntries',async request=>{
-            const result=await request('patchChildEntries',{key,patches,fields,writes,options});
-            for(const changed of result.changed)cache.invalidate(changed);
-            return result;
-        },[key,...Object.keys(writes)])),
+        getExpiredCacheDismissals:now=>readRequest(interactive, 'getExpiredCacheDismissals', {now}),
+        patchChildEntries(key, patches, { fields = {}, writes = {}, maps = {}, arrays = {}, foreground, ...options } = {}) {
+            const args = { key, patches, fields, writes, maps, arrays, options };
+            const keys = [key, ...Object.keys(writes), ...Object.keys(maps), ...Object.keys(arrays)];
+            if (foreground) return foregroundWrite('patchChildEntries', args, keys);
+            return patchChildEntries(args, keys);
+        },
         patchEntries:gated((key,values,remove=[])=>writer.run('patchEntries',async request=>{
             const result=await request('patchEntries',{key,values,remove});
-            if(result.changed)cache.invalidate(key);
+            if(result.changed)invalidateWrites([key]);
             return result;
         })),
         repairGoogleNewsUrls:gated(destinations=>writer.run('repairGoogleNewsUrls',async request=>{
             const result=await request('repairGoogleNewsUrls',{destinations});
-            for(const key of result.changed)cache.invalidate(key);
+            invalidateWrites(result.changed);
             return result;
         })),
         keys:()=>readRequest(interactive, 'keys'),
@@ -533,20 +663,23 @@ export function createSqliteClient(options) {
             // integrity: the backup's full integrity_check of the same database.
             return {...result,integrity:'ok',backup};
         },
-        cacheGet:path=>readRequest(interactive, 'cacheGet', {path}),
+        cacheGet:path=>readRequest(articleCache, 'cacheGet', {path}),
         cacheInfo:path=>readRequest(interactive, 'cacheInfo', {path}),
+        cacheInfoMany:paths=>readRequest(interactive, 'cacheInfoMany', {paths}),
         cacheList:prefix=>readRequest(snapshot, 'cacheList', {prefix}),
-        cachePut:gated((path,json)=>writer.request('cachePut',{path,json})),
-        cacheRemove:gated(path=>writer.request('cacheRemove',{path})),
+        cachePut:(path,json)=>foregroundWrite('cachePut',{path,json}, [`cache:${path}`]),
+        cacheRemove:path=>foregroundWrite('cacheRemove',{path}, [`cache:${path}`]),
         close() {
             return closing ??= (async () => {
+                clearTimeout(generationSweep);
                 maintenanceAbort.abort(Error('SQLite storage closing'));
                 await Promise.allSettled([...maintenanceTasks]);
+                await publicationTail;
                 await admissionTail;
                 while (writeGate) await writeGate;
                 try {
                     // Release any read snapshots before the writer's final checkpoint.
-                    const readers = await Promise.allSettled([interactive.close(), snapshot.close()]);
+                    const readers = await Promise.allSettled([interactive.close(), snapshot.close(), feed.close(), articleCache.close()]);
                     await writer.close();
                     const error = readers.find(result => result.status === 'rejected');
                     if (error) throw error.reason;
@@ -556,9 +689,12 @@ export function createSqliteClient(options) {
     };
     async function initialize() {
         await start();
-        try { await interactive.start(); }
-        catch (error) { if (error.code !== 'SQLITE_READER_EXIT') throw error; }
+        scheduleGenerationSweep();
+        await Promise.all([interactive, feed].map(async lane => {
+            try { await lane.start(); }
+            catch (error) { if (error.code !== 'SQLITE_READER_EXIT') throw error; }
+        }));
     }
     return {api,initialize,onFatal:handler=>{onFatal=handler;},releaseParsedCache:()=>cache.clear(),
-        resourceState:()=>({...cache.state(),...statistics,persistentValues:{entries:statistics.collections||0,bufferedEntries:0,utf8Bytes:0,unbufferedStringChars:0},transactions:queue.state(),readTransactions:{interactive:interactive.queue.state(),snapshot:snapshot.queue.state()}})};
+        resourceState:()=>({...cache.state(),...statistics,persistentValues:{entries:statistics.collections||0,bufferedEntries:0,utf8Bytes:0,unbufferedStringChars:0},transactions:queue.state(),readTransactions:{interactive:interactive.queue.state(),snapshot:snapshot.queue.state(),feed:feed.queue.state(),articleCache:articleCache.queue.state()}})};
 }

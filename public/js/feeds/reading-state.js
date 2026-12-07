@@ -2,6 +2,9 @@
 // Methods retain their original bodies and receive the Alpine proxy as this.
 const ReaderFeedsReadingState = {
     create() {
+        let mutationFlush, mutationEpoch = 0;
+        const readWrites = new Map();
+        const recentWrites = new Map();
         return {
                 readStates: new Set(),
                 recentReadAt: {},
@@ -9,6 +12,7 @@ const ReaderFeedsReadingState = {
                 pendingUnreadLinks: new Set(),
                 pendingRecentReadLinks: new Set(),
                 pendingStateMutations: {},
+                stateSaveError: '',
                 savedStates: [],
                 boardStates: [],
 
@@ -80,6 +84,7 @@ const ReaderFeedsReadingState = {
                 },
 
                 queueStateMutation(list, link, present) {
+                    mutationEpoch++;
                     if (!['savedStates', 'boardStates', 'hiddenStates'].includes(list)) return;
                     const normalized = this.normalizeStateLink(link);
                     if (!normalized) return;
@@ -103,30 +108,68 @@ const ReaderFeedsReadingState = {
                 },
 
                 async flushPendingStateMutations() {
-                    const snapshot = Object.entries(this.pendingStateMutations || {});
-                    for (const [key, mutation] of snapshot) {
-                        if (!mutation?.link || !mutation?.list) continue;
-                        try {
-                            const res = await fetch('/api/toggle', {
-                                method: 'POST', keepalive: true,
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({
-                                    link: mutation.link,
-                                    list: mutation.list,
-                                    forceAdd: mutation.present === true,
-                                    forceRemove: mutation.present !== true
-                                })
-                            });
-                            if (!res.ok) continue;
-                            const current = this.pendingStateMutations?.[key];
-                            if (current && current.present === mutation.present && current.link === mutation.link && current.list === mutation.list) {
-                                const next = { ...this.pendingStateMutations };
-                                delete next[key];
-                                this.pendingStateMutations = next;
+                    if (mutationFlush) return mutationFlush;
+                    mutationFlush = (async () => {
+                        let attemptedEpoch;
+                        do {
+                            attemptedEpoch = mutationEpoch;
+                            for (const [key, mutation] of Object.entries(this.pendingStateMutations || {})) {
+                                if (!mutation?.link || !mutation?.list || this.pendingStateMutations[key] !== mutation) continue;
+                                const saved = await this.persistStateAction('/api/toggle', {
+                                    link: mutation.link, list: mutation.list,
+                                    forceAdd: mutation.present === true, forceRemove: mutation.present !== true
+                                });
+                                if (saved && this.pendingStateMutations[key] === mutation) {
+                                    const next = { ...this.pendingStateMutations };
+                                    delete next[key];
+                                    this.pendingStateMutations = next;
+                                }
                             }
-                        } catch (_) { /* Durable journal retries on visibility/reconciliation. */ }
+                        } while (attemptedEpoch !== mutationEpoch);
+                        this.saveState?.();
+                    })().finally(() => { mutationFlush = null; });
+                    return mutationFlush;
+                },
+
+                async persistStateAction(endpoint, body) {
+                    try {
+                        const json = JSON.stringify(body);
+                        const response = await fetch(endpoint, {
+                            method: 'POST', keepalive: json.length < 15 * 1024,
+                            headers: { 'Content-Type': 'application/json' }, body: json
+                        });
+                        if (!response.ok) throw Error('Save failed');
+                        return response;
+                    } catch {
+                        this.stateSaveError = 'Some article changes are waiting to sync.';
+                        return null;
                     }
-                    if (typeof this.saveState === 'function') this.saveState();
+                },
+
+                persistReadIntent(links, present, single = false) {
+                    const pending = present ? this.pendingReadLinks : this.pendingUnreadLinks;
+                    const keys = new Map(links.map(link => [this.normalizeStateLink(link), link]));
+                    const save = async () => {
+                        const current = [...keys].filter(([normalized]) => pending.has(normalized));
+                        const payload = current.map(([, link]) => link);
+                        if (!current.length) return;
+                        const response = await this.persistStateAction(single ? '/api/toggle' : '/api/toggle-batch', {
+                            ...(single ? { link: payload[0] } : { links: payload }), list: 'readStates',
+                            ...(present ? { forceAdd: true } : { forceRemove: true })
+                        });
+                        if (response) current.forEach(([normalized]) => pending.delete(normalized));
+                    };
+                    const conflicts = new Set();
+                    for (const link of keys.keys()) {
+                        const previous = readWrites.get(link);
+                        if (previous && previous.present !== present) conflicts.add(previous.promise);
+                    }
+                    const promise = conflicts.size ? Promise.all(conflicts).then(save) : save();
+                    const write = { present, promise };
+                    for (const link of keys.keys()) readWrites.set(link, write);
+                    return promise.finally(() => {
+                        for (const link of keys.keys()) if (readWrites.get(link) === write) readWrites.delete(link);
+                    });
                 },
 
                 async toggleState(list, value) {
@@ -147,29 +190,11 @@ const ReaderFeedsReadingState = {
                             this.adjustArticleUnreadCounts(listedArticle, 1);
                         }
                         this.saveState?.();
-                        try {
-                            const response = await fetch('/api/toggle-batch', {
-                                method: 'POST', keepalive: true,
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ links: removalLinks, list, forceRemove: true })
-                            });
-                            if (response.ok) removalLinks.forEach(alias => this.pendingUnreadLinks.delete(alias));
-                        } catch (_) { /* pendingUnreadLinks retries later */ }
+                        await this.persistReadIntent(removalLinks, false);
                         return;
                     }
                     if (list === 'boardStates' && this.isOnBoard(article)) {
-                        if (this.boardSavePending) return;
-                        this.boardSavePending = true;
-                        this.boardMutationVersion++;
-                        try {
-                            const data = await this.cacheRequest('/api/board-cache/folder', {
-                                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ article: { link, originalLink: article.originalLink, resolvedLink: article.resolvedLink }, folder: null, compact: true })
-                            });
-                            this.applyBoardFolderResult(data, article, null);
-                        } catch (e) { this.cacheNotice = e.message; }
-                        finally { this.boardSavePending = false; }
-                        return;
+                        return this.assignBoardFolder(null, article);
                     }
                     const array = this[list];
                     const isAdding = !this.hasArticleState(list, article);
@@ -178,16 +203,6 @@ const ReaderFeedsReadingState = {
                         if (list === 'hiddenStates' && removalLinks.length === 2) {
                             const [wrapper, destination] = removalLinks;
                             this.hiddenStateAliases = { ...this.hiddenStateAliases, [wrapper]: destination };
-                        }
-                        if (list === 'savedStates' || list === 'boardStates') {
-                            const sourceArticle = [this.overlayArticle, ...(this.articles || []), ...(this.displayedArticles || [])]
-                                .filter(Boolean)
-                                .find(article => [article.link, article.originalLink, article.resolvedLink].includes(link));
-                            const params = new URLSearchParams({
-                                url: link,
-                                feedUrl: sourceArticle?.feedUrl || ''
-                            });
-                            fetch('/api/article-content?' + params.toString()).catch(() => {});
                         }
                         this.queueStateMutation(list, link, true);
                         void this.flushPendingStateMutations();
@@ -212,10 +227,14 @@ const ReaderFeedsReadingState = {
                     const listedArticle = this.articles.find(a => a.link === link);
                     const article = typeof value === 'string' ? listedArticle : value;
                     this.prefetchNextAfter(link);
-                    if (!this.readStates.has(link)) {
+                    const normalized = this.normalizeStateLink(link);
+                    if (this.markAllUndo) {
+                        this.markAllUndo.links = this.markAllUndo.links.filter(item => this.normalizeStateLink(item) !== normalized);
+                    }
+                    if (normalized && !this.readStates.has(link) && !this.readStates.has(normalized)) {
                         const wasRead = this.hasArticleState('readStates', listedArticle || article);
-                        this.pendingUnreadLinks.delete(link);
-                        this.pendingReadLinks.add(link);
+                        this.pendingUnreadLinks.delete(normalized);
+                        this.pendingReadLinks.add(normalized);
                         this.readStates = new Set([...this.readStates, link]);
                         
                         if (listedArticle && !wasRead && !this.hasArticleState('hiddenStates', listedArticle)) {
@@ -225,19 +244,12 @@ const ReaderFeedsReadingState = {
                         if (typeof ReaderPaintPersistence === 'undefined') this.saveState?.();
                         else ReaderPaintPersistence.save(this);
 
-                        try {
-                            const res = await fetch('/api/toggle', {
-                                method: 'POST', keepalive: true,
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ link, list: 'readStates', forceAdd: true })
-                            });
-                            if (res.ok) this.pendingReadLinks.delete(link);
-                        } catch (_) { /* Retry on the next state sync. */ }
+                        await this.persistReadIntent([link], true, true);
                     }
                 },
 
                 async markAllAsRead() {
-                    const unreadInView = this.articles.filter(a => !this.hasArticleState('readStates', a) && !this.hasArticleState('hiddenStates', a));
+                    const unreadInView = (this.displayedArticles || this.articles).filter(a => !this.hasArticleState('readStates', a) && !this.hasArticleState('hiddenStates', a));
                     let linksToMark = unreadInView.map(a => a.link);
                     
                     // Also mark all related articles as read
@@ -255,16 +267,16 @@ const ReaderFeedsReadingState = {
                     if (linksToMark.length === 0) return;
 
                     if (this.markAllUndoTimer) clearTimeout(this.markAllUndoTimer);
-                    this.markAllUndo = {
-                        links: [...linksToMark],
-                        unreadCounts: JSON.parse(JSON.stringify(this.unreadCounts))
-                    };
+                    this.markAllUndo = { links: [...linksToMark], articles: unreadInView };
                     this.markAllUndoTimer = setTimeout(() => {
                         this.markAllUndo = null;
                         this.markAllUndoTimer = null;
                     }, 15000);
 
-                    linksToMark.forEach(link => { this.pendingUnreadLinks.delete(link); this.pendingReadLinks.add(link); });
+                    for (const link of this.dedupeStateLinks(linksToMark)) {
+                        this.pendingUnreadLinks.delete(link);
+                        this.pendingReadLinks.add(link);
+                    }
                     this.readStates = new Set([...this.readStates, ...linksToMark]);
                     
                     unreadInView.forEach(article => {
@@ -276,14 +288,7 @@ const ReaderFeedsReadingState = {
 
                     if (typeof this.saveState === 'function') this.saveState();
 
-                    try {
-                        const response = await fetch('/api/toggle-batch', {
-                            method: 'POST', keepalive: true,
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ links: linksToMark, list: 'readStates', forceAdd: true })
-                        });
-                        if (response.ok) linksToMark.forEach(link => this.pendingReadLinks.delete(link));
-                    } catch (_) { /* pendingReadLinks retries later */ }
+                    await this.persistReadIntent(linksToMark, true);
                     if (typeof this.saveState === 'function') this.saveState();
                 },
 
@@ -293,19 +298,21 @@ const ReaderFeedsReadingState = {
                     if (this.markAllUndoTimer) clearTimeout(this.markAllUndoTimer);
                     this.markAllUndo = null;
                     this.markAllUndoTimer = null;
-                    const links = new Set(undo.links);
-                    undo.links.forEach(link => { this.pendingReadLinks.delete(link); this.pendingUnreadLinks.add(link); });
-                    this.readStates = new Set([...this.readStates].filter(link => !links.has(link)));
-                    this.unreadCounts = JSON.parse(JSON.stringify(undo.unreadCounts));
+                    const links = new Set(this.dedupeStateLinks(undo.links));
+                    const changed = undo.articles.filter(article =>
+                        links.has(this.normalizeStateLink(article.link)) && this.hasArticleState('readStates', article));
+                    for (const link of links) {
+                        this.pendingReadLinks.delete(link);
+                        this.pendingUnreadLinks.add(link);
+                    }
+                    this.readStates = new Set([...this.readStates].filter(link => !links.has(this.normalizeStateLink(link))));
+                    for (const article of changed) {
+                        if (!this.hasArticleState('readStates', article) && !this.hasArticleState('hiddenStates', article)) {
+                            this.adjustArticleUnreadCounts(article, 1);
+                        }
+                    }
                     if (typeof this.saveState === 'function') this.saveState();
-                    try {
-                        const response = await fetch('/api/toggle-batch', {
-                            method: 'POST', keepalive: true,
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ links: undo.links, list: 'readStates', forceRemove: true })
-                        });
-                        if (response.ok) undo.links.forEach(link => this.pendingUnreadLinks.delete(link));
-                    } catch (_) { /* pendingUnreadLinks retries later */ }
+                    await this.persistReadIntent(undo.links, false);
                     if (typeof this.saveState === 'function') this.saveState();
                 },
 
@@ -327,18 +334,20 @@ const ReaderFeedsReadingState = {
                     this.pendingRecentReadLinks.add(normalized);
                     if (typeof ReaderPaintPersistence === 'undefined') this.saveState?.();
                     else ReaderPaintPersistence.save(this);
-                    try {
-                        const res = await fetch('/api/recently-read', {
-                            method: 'POST', keepalive: true,
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ link: normalized })
-                        });
-                        if (res.ok) {
-                            const data = await res.json();
-                            if (data?.link && data?.at) this.recentReadAt = { ...this.recentReadAt, [data.link]: Number(data.at) };
-                            this.pendingRecentReadLinks.delete(normalized);
-                        }
-                    } catch (_) { /* Retry during the next universal-state reconciliation. */ }
+                    await this.persistRecentlyRead(normalized);
+                },
+
+                async persistRecentlyRead(link) {
+                    const token = Symbol();
+                    recentWrites.set(link, token);
+                    const response = await this.persistStateAction('/api/recently-read', { link });
+                    if (recentWrites.get(link) !== token) return;
+                    recentWrites.delete(link);
+                    if (!response) return;
+                    const data = await response.json().catch(() => null);
+                    if (!data?.link || !data.at || recentWrites.has(link)) return;
+                    this.recentReadAt = { ...this.recentReadAt, [link]: Math.max(Number(data.at), this.recentReadAt[link] || 0) };
+                    this.pendingRecentReadLinks.delete(link);
                 },
 
                 async syncUserStatesInBackground() {
@@ -347,41 +356,16 @@ const ReaderFeedsReadingState = {
                         await this.flushUserPreferences();
                         await this.flushPendingStateMutations();
                         for (const link of [...this.pendingRecentReadLinks]) {
-                            try {
-                                const recentResponse = await fetch('/api/recently-read', {
-                                    method: 'POST', keepalive: true,
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ link })
-                                });
-                                if (recentResponse.ok) {
-                                    const recent = await recentResponse.json();
-                                    if (recent?.link && recent?.at) this.recentReadAt = { ...this.recentReadAt, [recent.link]: Number(recent.at) };
-                                    this.pendingRecentReadLinks.delete(link);
-                                }
-                            } catch (_) {}
+                            if (!recentWrites.has(link)) await this.persistRecentlyRead(link);
                         }
-                        const pending = [...this.pendingReadLinks];
-                        if (pending.length) {
-                            const saved = await fetch('/api/toggle-batch', {
-                                method: 'POST', keepalive: true,
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ links: pending, list: 'readStates', forceAdd: true })
-                            });
-                            if (saved.ok) pending.forEach(link => this.pendingReadLinks.delete(link));
-                        }
-                        const pendingUnread = [...this.pendingUnreadLinks];
-                        if (pendingUnread.length) {
-                            const removed = await fetch('/api/toggle-batch', {
-                                method: 'POST', keepalive: true,
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ links: pendingUnread, list: 'readStates', forceRemove: true })
-                            });
-                            if (removed.ok) pendingUnread.forEach(link => this.pendingUnreadLinks.delete(link));
-                        }
+                        await this.persistReadIntent([...this.pendingReadLinks], true);
+                        await this.persistReadIntent([...this.pendingUnreadLinks], false);
+                        if (!this.pendingReadLinks.size && !this.pendingUnreadLinks.size && !this.pendingRecentReadLinks.size
+                            && !Object.keys(this.pendingStateMutations).length) this.stateSaveError = '';
                         const res = await fetch('/api/user-states', { cache: 'no-store' });
                         if (res.ok) {
                             const data = await res.json();
-                            if (data.readStates) this.readStates = new Set([...data.readStates, ...this.pendingReadLinks].filter(link => !this.pendingUnreadLinks.has(link)));
+                            if (data.readStates) this.readStates = new Set([...data.readStates, ...this.pendingReadLinks].filter(link => !this.pendingUnreadLinks.has(this.normalizeStateLink(link))));
                             if (data.recentReadAt) {
                                 const localPending = Object.fromEntries([...this.pendingRecentReadLinks].map(link => [link, this.recentReadAt[link] || Date.now()]));
                                 this.recentReadAt = { ...data.recentReadAt, ...localPending };
@@ -392,9 +376,6 @@ const ReaderFeedsReadingState = {
                             if (data.hiddenStates || data.hiddenStateAliases) this.mergeHiddenStateAliases(data.hiddenStateAliases);
                             if (data.userPreferences) this.userPreferences = { ...data.userPreferences, ...this.pendingPreferences };
                             
-                            // State sync updates badges and actions only. Removing cards here made
-                            // the feed jump after returning from the reader or another browser tab.
-                            // Membership is refreshed only by an explicit feed request.
                         }
                     } catch (e) {
                         console.error('Failed to background sync user states:', e);

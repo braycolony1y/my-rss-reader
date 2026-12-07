@@ -316,3 +316,85 @@ test('marking an unlisted story read or unread leaves feed counters alone', asyn
     assert.equal(app.hasArticleState('readStates', article), false);
     assert.deepEqual(app.unreadCounts, { total: 0, feeds: {}, categories: {} });
 });
+
+test('a saved article pushed by another device patches the open list with a targeted card request', async () => {
+    const calls = [], listeners = new Map();
+    const context = vm.createContext({ document: { hidden: true }, EventSource: class {
+        addEventListener(name, listener) { listeners.set(name, listener); }
+    } });
+    const added = { link: 'https://example.com/new', title: 'New saved article' };
+    const older = { link: 'https://example.com/old', title: 'Previous saved article' };
+    const app = readingState(async (url, options) => {
+        calls.push([url, JSON.parse(options.body)]);
+        return { ok: true, json: async () => ({ articles: [added] }) };
+    }, context);
+    loadClientModule(context, 'app/server-events');
+    Object.assign(app, vm.runInContext('ReaderAppServerEvents.create()', context), {
+        articles: [older], savedStates: [older.link], selectedFilterType: 'saved', currentPage: 1,
+        isLoggedIn: true, fetchData: () => assert.fail('peer action must not reload the feed')
+    });
+    const add = app.addStateCards;
+    let reconciliation;
+    app.addStateCards = (...args) => { reconciliation = add.apply(app, args); return reconciliation; };
+    app.startServerEvents();
+    listeners.get('user-state-changed')({ data: JSON.stringify({
+        kind: 'toggle', list: 'savedStates', changes: [{ link: added.link, present: true }]
+    }) });
+    assert.deepEqual(Array.from(app.savedStates), [older.link, added.link]);
+    await reconciliation;
+    assert.deepEqual(Array.from(app.articles), [added, older]);
+    assert.deepEqual(calls, [['/api/data/state-cards', { filterType: 'saved', links: [added.link] }]]);
+});
+
+test('a failed optimistic save remains visible and the pending intent can be retried', async () => {
+    let fail = true;
+    const app = readingState(async () => ({ ok: !fail }));
+    const item = { link: 'https://example.com/save' };
+    app.articles = [item];
+    await app.toggleState('savedStates', item);
+    await app.flushPendingStateMutations();
+    assert.equal(app.hasArticleState('savedStates', item), true);
+    assert.match(app.stateSaveError, /waiting to sync/);
+    assert.equal(Object.keys(app.pendingStateMutations).length, 1);
+    fail = false;
+    await app.flushPendingStateMutations();
+    assert.equal(Object.keys(app.pendingStateMutations).length, 0);
+});
+
+test('unread waits for an in-flight read of the same URL with a trailing slash', async () => {
+    const requests = [];
+    const first = Promise.withResolvers();
+    const app = readingState(async (url, options) => {
+        requests.push({ url, body: JSON.parse(options.body) });
+        return requests.length === 1 ? first.promise : { ok: true };
+    });
+    const article = { link: 'https://example.com/story/', feedUrl: 'https://example.com/feed' };
+    app.articles = [article];
+    app.prefetchNextAfter = () => {};
+    app.unreadCounts = { total: 1, feeds: {}, categories: {} };
+    const mark = app.markAsReadExplicit(article);
+    const unmark = app.toggleState('readStates', article);
+    assert.equal(app.hasArticleState('readStates', article), false);
+    assert.equal(requests.length, 1);
+    first.resolve({ ok: true });
+    await Promise.all([mark, unmark]);
+    assert.deepEqual(requests, [
+        { url: '/api/toggle', body: { link: article.link, list: 'readStates', forceAdd: true } },
+        { url: '/api/toggle-batch', body: { links: ['https://example.com/story'], list: 'readStates', forceRemove: true } }
+    ]);
+    assert.equal(app.pendingReadLinks.size + app.pendingUnreadLinks.size, 0);
+});
+
+test('undoing a batch counts only cards that are still marked read', async () => {
+    const app = readingState(undefined, vm.createContext({ URL, setTimeout, clearTimeout }));
+    const a = { link: 'https://example.com/a', feedUrl: 'https://example.com/feed' };
+    const b = { link: 'https://example.com/b', feedUrl: a.feedUrl };
+    app.articles = [a, b];
+    app.unreadCounts = { total: 2, feeds: { [a.feedUrl]: 2 }, categories: { Others: 2 } };
+    await app.markAllAsRead();
+    await app.toggleState('readStates', a);
+    await app.undoMarkAllRead();
+    assert.equal(app.unreadCounts.total, 2);
+    assert.equal(app.unreadCounts.feeds[a.feedUrl], 2);
+    assert.equal(app.readStates.size, 0);
+});

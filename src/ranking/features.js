@@ -8,6 +8,7 @@
 import { LEX, GUARDS, POLICY_EXCLUDE } from './lexicons.js';
 import { NOVELTY_WINDOW_HOURS } from './config.js';
 import { isAggregator, outletGroups, outletOf, syndicationMatcher } from './outlets.js';
+import { runSynchronously } from '../utils/yield-budget.js';
 
 export const FEEDS = ['news_vietnam', 'news_global', 'finance_vietnam', 'finance_global', 'tech_vietnam', 'tech_global'];
 export const HOURS = 3600000;
@@ -142,21 +143,32 @@ export function timeFeatures(cluster, now, damp = 0, cov = coverage(cluster, now
  * `windowH`, plus the count (capped at 3) of near duplicates (cosine > 0.85) in that window.
  * Clusters need `_vec` and `_t0` (first report time).
  */
-export function noveltyFeatures(clusters, windowH = NOVELTY_WINDOW_HOURS) {
+export function* noveltyFeatureSteps(clusters, windowH = NOVELTY_WINDOW_HOURS) {
   const out = new Map(), byFeed = new Map();
-  for (const c of clusters) { if (!byFeed.has(c.feed)) byFeed.set(c.feed, []); byFeed.get(c.feed).push(c); }
+  for (const c of clusters) {
+    if (!byFeed.has(c.feed)) byFeed.set(c.feed, []);
+    byFeed.get(c.feed).push(c);
+    yield 'groupNoveltyInputs';
+  }
   for (const list of byFeed.values()) {
     list.sort((a, b) => a._t0 - b._t0);
     for (let i = 0; i < list.length; i++) {
       const c = list[i]; let best = 0, dups = 0;
       if (c._vec) for (let j = i - 1; j >= 0; j--) {
-        const o = list[j]; if (c._t0 - o._t0 > windowH * HOURS) break; if (!o._vec) continue;
+        const o = list[j]; if (c._t0 - o._t0 > windowH * HOURS) break;
+        if (j % 64 === 0) yield 'compareNoveltyVectors';
+        if (!o._vec) continue;
         const s = dot(c._vec, o._vec); if (s > best) best = s; if (s > 0.85) dups++;
       }
       out.set(c.id, { max_prev_sim: best, nov_sim: 1 - best, n_dups: Math.min(3, dups) });
+      yield 'finishStoryNovelty';
     }
   }
   return out;
+}
+
+export function noveltyFeatures(clusters, windowH) {
+  return runSynchronously(noveltyFeatureSteps(clusters, windowH));
 }
 
 export function feedOneHot(cluster) { const f = {}; for (const x of FEEDS) f['feed_' + x] = cluster.feed === x ? 1 : 0; return f; }

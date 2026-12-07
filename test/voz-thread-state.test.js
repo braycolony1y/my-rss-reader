@@ -133,8 +133,8 @@ test('deletion/error markers do not affect non-VOZ articles', () => {
 test('server keeps the old cache until a validated replacement and short-circuits deletion before fallback', () => {
     const server = readServerSource();
     const cacheWriter = server.slice(
-        server.indexOf('async function cacheArticleResult'),
-        server.indexOf('async function deleteCachedArticle')
+        server.indexOf('async function writeCachedArticle'),
+        server.indexOf('function cacheArticleResult')
     );
     assert.ok(cacheWriter.indexOf('isUnsafeVozThreadPayload') < cacheWriter.indexOf('_writeJsonAtomic'));
     assert.ok(cacheWriter.indexOf('existing?.sourceDeleted === true') < cacheWriter.indexOf('_writeJsonAtomic'));

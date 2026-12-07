@@ -1,44 +1,70 @@
-// The existing database mutex, with bounded ownership diagnostics. No second
-// scheduling policy: operations retain the same FIFO completion semantics.
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// Operations on the same collections retain their enqueue order. An interactive
+// write may pass unrelated queued work. An active transaction keeps its lock.
 export function createDatabaseTransactionQueue({ onSettled } = {}) {
-    let tail = Promise.resolve(), active = null, activeSince = 0, activeDiagnostics;
-    let pending = 0, maxPending = 0, maxPendingBytes = 0, queuedBytes = 0;
-    const snapshot = () => ({ pending, pendingBytes: queuedBytes, maxPending, maxPendingBytes, active: active ? { ...active } : null });
+    let active = null, activeSince = 0, activeDiagnostics, scheduled = false;
+    const queued = [];
+    let maxPending = 0, maxPendingBytes = 0, queuedBytes = 0;
+    const snapshot = () => ({ pending: queued.length, pendingBytes: queuedBytes, maxPending, maxPendingBytes,
+        active: active ? { ...active } : null });
+    function drain() {
+        scheduled = false;
+        const { operation, keys, bytes, action, diagnostics, timing, resolve, reject, holderDiagnostics, runInContext } = queued.shift();
+        queuedBytes -= bytes;
+        activeSince = performance.now();
+        active = { keys, bytes, action, waitMs: Math.round(activeSince - timing.enqueued), startedAt: Date.now() };
+        activeDiagnostics = diagnostics;
+        const started = activeSince;
+        function finish() {
+            active = null;
+            activeDiagnostics = undefined;
+            schedule();
+            try {
+                const { enqueued, ...ownership } = timing;
+                onSettled?.({ ...ownership, action, waitMs: started - enqueued,
+                    runMs: performance.now() - started }, diagnostics, holderDiagnostics);
+            } catch {} // Diagnostics cannot change the operation's result.
+        }
+        runInContext(async () => {
+            try {
+                const value = await operation();
+                finish();
+                resolve(value);
+            } catch (error) {
+                finish();
+                reject(error);
+            }
+        });
+    }
+    function schedule() {
+        if (scheduled || active || !queued.length) return;
+        scheduled = true;
+        queueMicrotask(drain);
+    }
     return {
-        run(operation, { keys = [], bytes = 0, action, diagnostics } = {}) {
-            const enqueuedAt = Date.now();
+        run(operation, { keys = [], bytes = 0, action, diagnostics, priority = false } = {}) {
             const enqueued = performance.now();
-            const depthAtEnqueue = pending + (active ? 1 : 0);
-            const holderAction = active?.action;
-            const holderElapsedMs = active ? enqueued - activeSince : undefined;
-            const holderDiagnostics = activeDiagnostics;
-            pending++;
-            queuedBytes += bytes;
-            maxPending = Math.max(maxPending, pending);
-            maxPendingBytes = Math.max(maxPendingBytes, queuedBytes);
-            let release;
-            const previous = tail;
-            tail = new Promise(resolve => { release = resolve; });
-            return previous.then(() => {
-                pending--;
-                queuedBytes -= bytes;
-                activeSince = performance.now();
-                active = { keys, bytes, action, waitMs: Math.round(activeSince - enqueued), startedAt: Date.now() };
-                activeDiagnostics = diagnostics;
-                return operation();
-            }).finally(() => {
-                const started = activeSince;
-                active = null;
-                activeDiagnostics = undefined;
-                release();
-                if (onSettled) {
-                    try {
-                        onSettled({ action, enqueuedAt, waitMs: started - enqueued, runMs: performance.now() - started,
-                            depthAtEnqueue, holderAction, holderElapsedMs }, diagnostics, holderDiagnostics);
-                    } catch {} // Diagnostics cannot change the operation's result.
+            const timing = { enqueued, enqueuedAt: Date.now(), depthAtEnqueue: queued.length + (active ? 1 : 0),
+                holderAction: active?.action, holderElapsedMs: active ? enqueued - activeSince : undefined };
+            const { promise, resolve, reject } = Promise.withResolvers();
+            const item = { operation, keys, bytes, action, diagnostics, priority, timing,
+                holderDiagnostics: activeDiagnostics, resolve, reject, runInContext: AsyncLocalStorage.snapshot() };
+            let index = queued.length;
+            if (priority) {
+                while (index > 0) {
+                    const earlier = queued[index - 1];
+                    if (earlier.priority || !earlier.keys.length || earlier.keys.some(key => keys.includes(key))) break;
+                    index--;
                 }
-            });
+            }
+            queued.splice(index, 0, item);
+            queuedBytes += bytes;
+            maxPending = Math.max(maxPending, queued.length);
+            maxPendingBytes = Math.max(maxPendingBytes, queuedBytes);
+            schedule();
+            return promise;
         },
-        state:snapshot
+        state: snapshot
     };
 }

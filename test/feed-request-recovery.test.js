@@ -28,3 +28,44 @@ test('cancelled old navigation cannot overwrite the new navigation error or resu
  f.app.articleRequestGeneration++;f.app.articleListError='new state';f.app._lastArticlePageResult={ok:true};
  reject(new DOMException('Aborted','AbortError'));assert.equal((await pending).cancelled,true);assert.equal(f.app.articleListError,'new state');assert.equal(f.app._lastArticlePageResult.ok,true);
 });
+
+test('pending rankings preserve visible cards, pause hidden retries and stop after the backoff limit', async () => {
+ const timers = new Map();
+ let sequence = 0, saved = 0, fetched = 0;
+ const document = new EventTarget();
+ document.hidden = true;
+ const window = { history: { replaceState() {} } };
+ const methods = vm.runInNewContext(lifecycle+';'+publication+';'+pages+';'+source+';ReaderFeedRequests', {
+  window, document, URLSearchParams, AbortController, performance, console,
+  setTimeout(fn, delay) { const id = ++sequence; timers.set(id, { fn, delay }); return id; },
+  clearTimeout: id => timers.delete(id), setInterval: () => 0, clearInterval() {},
+  fetch: async () => { fetched++; return { ok: true, json: async () => ({ rankingVersion: null, rankingStale: true, articles: [] }) }; }
+ });
+ let latest;
+ const articles = [{ link: 'visible' }];
+ const app = {
+  selectedFilterType: 'smart', selectedFilterValue: 'news_vietnam', articleRequestGeneration: 0,
+  articles, currentPage: 1, getFilterFromHash() {}, normalizeSmartDestination: value => value,
+  saveState() { saved++; }, fetchData(...args) { latest = methods.fetchData.apply(this, args); return latest; }
+ };
+ assert.equal((await app.fetchData(false, true, true)).pending, true);
+ assert.equal(app.rankingPending, true);
+ assert.equal(app.articles, articles);
+ assert.equal(saved, 0);
+ for (const expected of [3000, 6000, 12000, 24000, 48000, 60000, 60000, 60000]) {
+  const [[id, { fn, delay }]] = timers;
+  assert.equal(delay, expected);
+  timers.delete(id);
+  fn();
+  if (document.hidden) {
+   assert.equal(fetched, 1);
+   document.hidden = false;
+   document.dispatchEvent(new Event('visibilitychange'));
+  }
+  await latest;
+ }
+ assert.equal(fetched, 9);
+ assert.equal(saved, 0);
+ assert.equal(timers.size, 0);
+ assert.match(app.articleListError, /still being ranked/);
+});

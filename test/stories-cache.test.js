@@ -1,180 +1,191 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { createArticlePresentation } from '../src/articles/presentation.js';
+import { createStoriesRanking } from '../src/ranking/story-ranking-service.js';
 import { rankClassicStories } from '../src/ranking/classic.js';
+import { buildStorySection, filterStorySection, storyViewPage } from '../src/ranking/story-section.js';
+import { NormalizedSet, normalizeStateUrl } from '../src/utils/article-utils.js';
+import { unit } from '../src/ranking/features.js';
+import { runSynchronously } from '../src/utils/yield-budget.js';
 
 const date = 1795342278920;
 const article = (id, extra = {}) => ({ link: `https://example.com/${id}`, title: id,
     smartCategory: 'news_global', pubDate: new Date(date - 3600000).toISOString(), image: 'https://example.com/photo.jpg', ...extra });
-function setMaxStaleAge(t, value) {
-    const original = process.env.SMART_RANKING_MAX_STALE_MS;
-    t.after(() => {
-        if (original === undefined) delete process.env.SMART_RANKING_MAX_STALE_MS;
-        else process.env.SMART_RANKING_MAX_STALE_MS = original;
-    });
-    process.env.SMART_RANKING_MAX_STALE_MS = value;
-}
-function fixture() {
+
+function fixture(vectors = { get: () => null, warm: () => null }) {
     const state = { smartClusters: [article('Central bank cuts rates'), article('Earthquake forces evacuation')],
         smartRawArticles: [], smartClusterVersion: 'v1', readStates: [], hiddenStates: [], blockedArticleKeywords: [], unavailableSourceUrls: [] };
-    let warms = 0;
-    const vectors = { revision: 0, get: () => null, warm: () => { warms++; return null; } };
-    const presentation = createArticlePresentation({ rankingVectors: vectors, env: { RSS_DATA: { get: async key => state[key] } } });
-    const request = async (query = {}) => {
+    const db = { get: async key => state[key] };
+    const storiesRanking = createStoriesRanking({ db, vectors, clock: () => date });
+    const presentation = createArticlePresentation({ env: { RSS_DATA: db }, storiesRanking });
+    const request = async (query = {}, response = new EventEmitter()) => {
         let result;
-        await presentation.serveSmartData({ query: { filterValue: 'news_global', ...query } }, { setHeader() {}, json(v) { result = v; } });
+        await presentation.serveSmartData({ query: { filterValue: 'news_global', ...query } },
+            Object.assign(response, { setHeader() {}, json(value) { result = value; } }));
         return result;
     };
-    return { state, vectors, presentation, request, warms: () => warms };
+    return { state, presentation, request };
 }
 
-test('Stories content cache preserves exact ranking and survives identical raw snapshot replacement', async () => {
-    const f = fixture(), originalNow = Date.now;
-    Date.now = () => date;
-    try {
-        const first = await f.request();
-        const expected = rankClassicStories(f.state.smartClusters, { destination: 'news_global', now: date });
-        assert.deepEqual(first.articles.map(a => [a.link, a.ranking, a.hotness, a.hotnessLabel]),
-            expected.map(a => [a.link, a.ranking, a.hotness, a.hotnessLabel]));
-        f.state.smartRawArticles = [];
-        assert.deepEqual((await f.request()).articles, first.articles);
-        assert.equal(f.warms(), 1, 'equivalent candidate content must not rank again');
-        f.state.smartClusterVersion = 'v2';
-        await f.request();
-        assert.equal(f.warms(), 2, 'new publication version invalidates ranking');
-        f.state.smartRawArticles = [article('New report')];
-        assert.equal((await f.request()).articles.length, 3);
-        assert.equal(f.warms(), 3, 'new content invalidates ranking');
-    } finally { Date.now = originalNow; }
+const rankedFields = articles => articles.map(a => [a.link, a.ranking, a.hotness, a.hotnessLabel]);
+
+test('precomputed Stories order and scores match a full rank after read, hidden and blocked changes', () => {
+    const stories = Array.from({ length: 24 }, (_, i) => article(`story-${i}`, {
+        clusterId: `story-${i}`, isCluster: true, title: `Central bank cuts rates, report ${i}`,
+        pubDate: new Date(date - (120 - i) * 60000).toISOString(), n: i
+    }));
+    const lead = stories[18], related = article('promoted', {
+        title: 'Central bank approved new interest rates', pubDate: new Date(date - 3600000).toISOString(), n: 25
+    });
+    lead.relatedArticles = [related];
+    stories[20].description = 'Block this article';
+    const vectors = Array.from({ length: 26 }, (_, i) => unit(new Float32Array([
+        i === 25 ? 0.2 : 0.86 + (i % 5) * 0.02, 0.2 + (i % 7) * 0.04, 0.1 + (i % 3) * 0.15
+    ])));
+    const vectorOf = a => vectors[a.n];
+    for (const destination of ['news_global', 'news_vietnam']) {
+        const section = runSynchronously(buildStorySection(stories, destination, date, vectorOf, 'stories'));
+        const options = { destination, now: date, vectorOf };
+        const unfiltered = runSynchronously(filterStorySection(section, {
+            readSet: new Set(), hiddenSet: new Set(), keywords: [], searchQuery: ''
+        }));
+        assert.deepEqual(rankedFields(storyViewPage(unfiltered, 0, 100, new NormalizedSet())),
+            rankedFields(rankClassicStories(stories, options)));
+
+        // Remove enough close predecessors to exhaust some of the cached
+        // neighbor lists. Promoting a related item also changes the vector and time.
+        const read = stories.slice(1, 13);
+        const input = stories.filter(a => !read.includes(a) && a !== stories[20]).map(a => a === lead
+            ? { ...lead, ...related, relatedArticles: [], clusterId: lead.clusterId, clusterCount: 1 } : a);
+        const view = runSynchronously(filterStorySection(section, {
+            readSet: new Set(read.map(a => normalizeStateUrl(a.link))),
+            hiddenSet: new Set([normalizeStateUrl(lead.link)]), keywords: ['block this article'], searchQuery: ''
+        }));
+        const expected = rankClassicStories(input, options);
+        assert.deepEqual(rankedFields(storyViewPage(view, 0, 100, new NormalizedSet())), rankedFields(expected));
+        assert.notDeepEqual(expected.map(a => a.ranking), rankClassicStories(stories, options).map(a => a.ranking));
+    }
 });
 
-test('Stories caches invalidate for read, hidden, blocked keyword and unavailable state', async () => {
-    const f = fixture();
-    const first = await f.request({ hideRead: 'true' });
-    f.state.readStates = [first.articles[0].link];
-    assert.equal((await f.request({ hideRead: 'true' })).articles.length, 1);
-    f.state.readStates = [];
-    assert.equal((await f.request({ hideRead: 'true' })).articles.length, 2);
+test('incremental novelty reuses exact comparisons and preserves order across replacements and time ties', () => {
+    const stories = Array.from({ length: 40 }, (_, i) => article(`story-${i}`, { n: i, clusterId: `s-${i}` }));
+    const vectors = stories.map(({ n }) => unit(new Float32Array([Math.sin(n), Math.cos(n), 1])));
+    const vectorOf = a => vectors[a.n];
+    const build = (input, prior) => runSynchronously(buildStorySection(input, 'news_global', date, vectorOf, 'stories', prior));
+    const before = build(stories);
+    const same = build(stories, before);
+    assert.equal(before.comparisons, 780);
+    assert.equal(same.comparisons, 0);
+    assert.deepEqual(same.order, before.order);
+    const input = [stories[1], stories[0], ...stories.slice(3), { ...stories[2], clusterId: 'new', title: 'Replacement' }];
+    const incremental = build(input, before);
+    const fresh = build(input);
+    assert.deepEqual(incremental.order, fresh.order);
+    assert.deepEqual(incremental.entries.map(e => e.score), fresh.entries.map(e => e.score));
+});
+
+test('cold requests and disconnects never wait for or duplicate a base build', async () => {
+    const warming = Promise.withResolvers();
+    let warms = 0;
+    const f = fixture({ get: () => null, warm: () => { warms++; return warming.promise; } });
+    const building = f.presentation.startStoriesRanking();
+    const response = new EventEmitter();
+    const disconnected = f.request({}, response);
+    response.emit('close');
+    assert.equal(await disconnected, undefined);
+    const pages = await Promise.all([f.request(), f.request({ hideRead: 'true' }), f.request({ filterValue: 'tech_global' })]);
+    assert.ok(pages.every(page => page.rankingVersion === null && page.rankingStale && !page.articles.length));
+    warming.resolve();
+    await building;
+    const ready = await f.request();
+    assert.equal(ready.rankingVersion, 'v1');
+    assert.equal(ready.rankingStale, false);
+    assert.equal(ready.articles.length, 2);
+    assert.equal(warms, 1);
+});
+
+test('new publications immediately serve the previous ranking with current filters and pin pagination', async () => {
+    let wait;
+    const f = fixture({ get: () => null, warm: () => wait?.promise });
+    await f.presentation.startStoriesRanking();
+    const first = await f.request({ limit: '1' });
+    f.state.smartClusterVersion = 'v2';
+    f.state.smartRawArticles = [article('New report')];
+    wait = Promise.withResolvers();
+    const building = f.presentation.refreshStoriesRanking();
+    const stale = await f.request();
+    assert.equal(stale.rankingVersion, 'v1');
+    assert.equal(stale.latestSmartVersion, 'v2');
+    assert.equal(stale.rankingStale, true);
+    assert.equal(stale.articles.length, 2);
     f.state.hiddenStates = [first.articles[0].link];
-    assert.equal((await f.request({ smartView: first.smartViewToken, hideRead: 'true' })).viewReset, true);
+    assert.equal((await f.request()).articles.length, 1);
+    f.state.hiddenStates = [];
+    wait.resolve();
+    await building;
+    const fresh = await f.request();
+    assert.equal(fresh.rankingStale, false);
+    assert.equal(fresh.rankingVersion, 'v2');
+    assert.equal(fresh.articles.length, 3);
+    const second = await f.request({ smartView: first.smartViewToken, page: '2', limit: '1' });
+    assert.equal(second.rankingVersion, 'v1');
+    assert.equal(second.viewReset, false);
+    assert.equal(second.articles.length, 1);
+    assert.notEqual(second.articles[0].link, first.articles[0].link);
+});
+
+test('an explicit refresh waits for the generation queued behind an in-flight build', async t => {
+    const firstWarm = Promise.withResolvers(), entered = Promise.withResolvers();
+    const secondWarm = Promise.withResolvers(), secondEntered = Promise.withResolvers();
+    let attempts = 0;
+    const state = { smartClusterVersion: 'v1', smartClusters: [article('Old')], smartRawArticles: [] };
+    const db = { get: async key => state[key] };
+    const ranking = createStoriesRanking({ db, background: false, vectors: { get: () => null, warm() {
+        if (++attempts === 1) { entered.resolve(); return firstWarm.promise; }
+        secondEntered.resolve();
+        return secondWarm.promise;
+    } } });
+    t.after(() => ranking.close());
+    const first = ranking.start();
+    await entered.promise;
+    state.smartClusterVersion = 'v2';
+    state.smartClusters = [article('New')];
+    let finished = false;
+    const second = ranking.refresh().then(result => { finished = true; return result; });
+    firstWarm.resolve();
+    assert.equal((await first).metadata.version, 'v1');
+    await secondEntered.promise;
+    assert.equal(finished, false);
+    secondWarm.resolve();
+    assert.equal((await second).metadata.version, 'v2');
+});
+
+test('cached Stories views invalidate for read, blocked keyword, hidden and unavailable state', async () => {
+    const f = fixture();
+    const originalLink = 'https://news.google.com/read/example';
+    f.state.smartClusters[0].originalLink = originalLink;
+    await f.presentation.startStoriesRanking();
+    const ready = await f.request({ hideRead: 'true' });
+    f.state.readStates = [originalLink];
+    assert.equal((await f.request({ hideRead: 'true' })).articles.length, 1);
+    assert.equal((await f.request()).articles.length, 2);
+    f.state.hiddenStates = [originalLink];
+    assert.equal((await f.request({ smartView: ready.smartViewToken, hideRead: 'true' })).viewReset, true);
     assert.equal((await f.request()).articles.length, 1);
     f.state.hiddenStates = [];
     f.state.blockedArticleKeywords = ['earthquake'];
     assert.deepEqual((await f.request()).articles.map(a => a.title), ['Central bank cuts rates']);
     f.state.blockedArticleKeywords = [];
-    const beforeUnavailable = await f.request();
-    f.state.unavailableSourceUrls = [first.articles[0].link];
-    const unavailable = await f.request({ smartView: beforeUnavailable.smartViewToken });
-    assert.equal(unavailable.viewReset, true);
-    assert.equal(unavailable.articles.find(a => a.link === first.articles[0].link).sourceDeleted, true);
+    f.state.unavailableSourceUrls = [f.state.smartClusters[0].link];
+    assert.equal((await f.request()).articles.find(a => a.link === f.state.smartClusters[0].link).sourceDeleted, true);
 });
 
-test('minute expiry serves the prior ranking and coalesces a background refresh without changing pinned views', async () => {
-    const f = fixture(), originalNow = Date.now;
-    f.state.smartRawArticles = [article('Fresh unclustered report')];
-    Date.now = () => date;
-    try {
-        const first = await f.request();
-        Date.now = () => date + 60001;
-        f.state.smartRawArticles = [...f.state.smartRawArticles];
-        assert.deepEqual((await f.request()).articles, first.articles, 'expired ranking is immediately available');
-        assert.deepEqual((await f.request()).articles, first.articles);
-        await new Promise(setImmediate);
-        const refreshed = await f.request();
-        const expected = rankClassicStories(first.articles, { destination: 'news_global', now: date + 60001 });
-        assert.deepEqual(refreshed.articles.map(a => a.ranking), expected.map(a => a.ranking));
-        assert.deepEqual((await f.request({ smartView: first.smartViewToken })).articles, first.articles);
-    } finally { Date.now = originalNow; f.presentation.releaseTransientCaches(); }
-});
-
-test('rankings beyond the ten-minute stale cap refresh before a new view is pinned', async t => {
-    const f = fixture();
-    let now = date;
-    t.mock.method(Date, 'now', () => now);
-    setMaxStaleAge(t, '');
-    try {
-        const first = await f.request();
-        now += 10 * 60000;
-        assert.deepEqual((await f.request()).articles, first.articles, 'the cap still allows stale-while-revalidate');
-        now++;
-        const fresh = await f.request();
-        const expected = rankClassicStories(f.state.smartClusters, { destination: 'news_global', now });
-        assert.notDeepEqual(fresh.articles.map(a => a.ranking), first.articles.map(a => a.ranking));
-        assert.deepEqual(fresh.articles.map(a => a.ranking), expected.map(a => a.ranking));
-        assert.deepEqual((await f.request({ smartView: fresh.smartViewToken })).articles, fresh.articles);
-        assert.deepEqual((await f.request({ smartView: first.smartViewToken })).articles, first.articles);
-        await new Promise(setImmediate);
-        assert.deepEqual((await f.request()).articles, fresh.articles, 'queued refresh cannot replace the new entry');
-
-        now += 3 * 3600000;
-        const afterIdle = await f.request();
-        const decayed = rankClassicStories(f.state.smartClusters, { destination: 'news_global', now });
-        assert.deepEqual(afterIdle.articles.map(a => a.ranking), decayed.map(a => a.ranking));
-    } finally { f.presentation.releaseTransientCaches(); }
-});
-
-test('the Stories ranking stale cap accepts an environment override', async t => {
-    const f = fixture();
-    let now = date;
-    t.mock.method(Date, 'now', () => now);
-    setMaxStaleAge(t, '120000');
-    try {
-        await f.request();
-        now += 120001;
-        const fresh = await f.request();
-        const expected = rankClassicStories(f.state.smartClusters, { destination: 'news_global', now });
-        assert.deepEqual(fresh.articles.map(a => a.ranking), expected.map(a => a.ranking));
-    } finally { f.presentation.releaseTransientCaches(); }
-});
-
-test('a synchronous vector warm failure never fails a cold or stale Stories request', async t => {
-    const f = fixture();
-    let now = date;
-    t.mock.method(Date, 'now', () => now);
-    const warnings = [];
-    t.mock.method(console, 'warn', (...args) => warnings.push(args));
-    f.vectors.warm = () => { throw new Error('vector cache unavailable'); };
-    try {
-        const first = await f.request();
-        assert.equal(first.articles.length, 2);
-        now += 60001;
-        assert.deepEqual((await f.request()).articles, first.articles);
-        await new Promise(setImmediate);
-        assert.deepEqual(warnings, Array.from({ length: 2 }, () =>
-            ['[RANKING] Vector warm failed:', 'vector cache unavailable']));
-    } finally { f.presentation.releaseTransientCaches(); }
-});
-
-test('cold vectors never delay the response and completion refreshes the available ranking', async () => {
-    const f = fixture(), originalNow = Date.now;
-    Date.now = () => date;
-    try {
-        let finish;
-        const loading = new Promise(resolve => { finish = resolve; });
-        const vector = new Float32Array(384).fill(1 / Math.sqrt(384));
-        f.vectors.warm = () => loading;
-        f.vectors.get = () => f.vectors.revision ? vector : null;
-        const result = await Promise.race([f.request(), new Promise((_, reject) => setTimeout(() => reject(Error('waited for vectors')), 1000).unref())]);
-        assert.equal(result.articles.length, 2);
-        assert.equal(result.articles[0].ranking.signals.e5, false);
-        f.vectors.revision = 1;
-        finish();
-        await loading;
-        // The deferred warm promise settles before its queued refresh runs.
-        await new Promise(setImmediate);
-        await new Promise(setImmediate);
-        const refreshed = await f.request();
-        const expected = rankClassicStories(f.state.smartClusters, { destination: 'news_global', now: date, vectorOf: () => vector });
-        assert.deepEqual(refreshed.articles.map(a => a.ranking), expected.map(a => a.ranking));
-        assert.equal(refreshed.articles[0].ranking.signals.e5, true);
-        assert.deepEqual((await f.request({ smartView: result.smartViewToken })).articles, result.articles);
-    } finally { Date.now = originalNow; f.presentation.releaseTransientCaches(); }
-});
-
-test('lean Stories omits held metadata but returns authoritative read and hidden state', async () => {
+test('lean Stories returns authoritative read and hidden state without metadata', async () => {
     const f = fixture();
     f.state.userPreferences = { example: 'large preference map' };
     f.state.feeds = [{ url: 'https://example.com/rss' }];
+    await f.presentation.startStoriesRanking();
     assert.deepEqual((await f.request()).userPreferences, f.state.userPreferences);
     const lean = await f.request({ lean: '1' });
     assert.equal(lean.userPreferences, undefined);
@@ -183,14 +194,22 @@ test('lean Stories omits held metadata but returns authoritative read and hidden
     assert.deepEqual(lean.hiddenStates, []);
 });
 
-test('Stories member filtering honors originalLink for read and hidden state', async () => {
-    const f = fixture();
-    const originalLink = 'https://news.google.com/read/example';
-    f.state.smartClusters = [article('Headline with enough detail', { originalLink })];
-    f.state.readStates = [originalLink];
-    assert.equal((await f.request({ hideRead: 'true' })).articles.length, 0);
-    assert.equal((await f.request()).articles.length, 1);
-    f.state.readStates = [];
-    f.state.hiddenStates = [originalLink];
-    assert.equal((await f.request()).articles.length, 0);
+test('a source snapshot crossing a publish is retried before the ranking becomes ready', async () => {
+    const old = article('Old story');
+    const fresh = article('Replacement story');
+    let version = 'old', clusterReads = 0;
+    const presentation = createArticlePresentation({ rankingVectors: { get: () => null, warm() {} },
+        env: { RSS_DATA: { async get(key) {
+            if (key === 'smartClusterVersion') return version;
+            if (key !== 'smartClusters') return null;
+            clusterReads++;
+            if (version === 'old') { version = 'new'; return [old]; }
+            return [fresh];
+        } } } });
+    await presentation.startStoriesRanking();
+    let result;
+    await presentation.serveSmartData({ query: { filterValue: 'news_global' } }, { setHeader() {}, json(value) { result = value; } });
+    assert.equal(clusterReads, 2);
+    assert.equal(result.smartClusterVersion, 'new');
+    assert.deepEqual(result.articles.map(a => a.link), [fresh.link]);
 });

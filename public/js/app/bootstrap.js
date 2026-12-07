@@ -102,12 +102,12 @@ const ReaderAppBootstrap = {
                                 if (state.articles && state.articles.length > 0) {
                                     this.feeds = state.feeds || [];
                                     this.articles = state.articles || [];
-                                    this.pendingReadLinks = new Set(state.pendingReadLinks || []);
-                                    this.pendingUnreadLinks = new Set(state.pendingUnreadLinks || []);
+                                    this.pendingReadLinks = new Set(this.dedupeStateLinks(state.pendingReadLinks));
+                                    this.pendingUnreadLinks = new Set(this.dedupeStateLinks(state.pendingUnreadLinks));
                                     this.pendingRecentReadLinks = new Set(state.pendingRecentReadLinks || []);
                                     this.pendingStateMutations = state.pendingStateMutations && typeof state.pendingStateMutations === 'object' ? state.pendingStateMutations : {};
                                     this.pendingPreferences = state.pendingPreferences && typeof state.pendingPreferences === 'object' ? state.pendingPreferences : {};
-                                    this.readStates = new Set([...(universalState?.readStates || state.readStates || []), ...this.pendingReadLinks].filter(link => !this.pendingUnreadLinks.has(link)));
+                                    this.readStates = new Set([...(universalState?.readStates || state.readStates || []), ...this.pendingReadLinks].filter(link => !this.pendingUnreadLinks.has(this.normalizeStateLink(link))));
                                     this.recentReadAt = { ...(universalState?.recentReadAt || state.recentReadAt || {}) };
                                     for (const link of this.pendingRecentReadLinks) this.recentReadAt[link] ||= Date.now();
                                     this.savedStates = this.applyPendingStateMutations('savedStates', universalState?.savedStates || state.savedStates || []);
@@ -254,6 +254,7 @@ const ReaderAppBootstrap = {
                         } else {
                             this.fetchSyncStatus();
                             this.syncUserStatesInBackground();
+                            if (!this.serverEventsConnected) this.fetchContentFilterSettings();
 
                             // Intentionally do not write sc.scrollTop here.
                         }

@@ -1,8 +1,29 @@
 // Owns article-list requests, cancellation and page-preserving revalidation.
 const ReaderFeedRequests = {
-async fetchData(isLoadMore = false, skipPageReset = false, keepVisible = false) {
+    retryRanking(app, generation, attempt, keepVisible) {
+        const delay = Math.min(60000, 3000 * 2 ** attempt);
+        let timer;
+        const cancel = () => {
+            clearTimeout(timer);
+            document.removeEventListener('visibilitychange', onVisible);
+        };
+        const onVisible = () => {
+            if (document.hidden) return;
+            cancel();
+            if (generation === app.articleRequestGeneration) void app.fetchData(false, false, keepVisible, attempt + 1);
+        };
+        app._cancelRankingRetry = cancel;
+        timer = setTimeout(() => {
+            if (document.hidden) document.addEventListener('visibilitychange', onVisible);
+            else onVisible();
+        }, delay);
+    },
+async fetchData(isLoadMore = false, skipPageReset = false, keepVisible = false, rankingRetryAttempt = 0) {
                     // Background revalidation must neither reset the page nor supersede navigation.
                     if (keepVisible && (this.isLoadingMore || this.isLoadingArticles)) return { skipped: true };
+                    this._cancelRankingRetry?.();
+                    this._cancelRankingRetry = null;
+                    if (!rankingRetryAttempt) this.rankingPending = false;
                     if (!keepVisible) ReaderPrefetchLifecycle.cancel(this);
                     if (keepVisible) skipPageReset = true;
                     const feedPageTransaction = ReaderFeedPageSession.begin(this, isLoadMore, skipPageReset, keepVisible);
@@ -133,6 +154,15 @@ async fetchData(isLoadMore = false, skipPageReset = false, keepVisible = false) 
                             }
                             
                             if (requestGeneration !== this.articleRequestGeneration) return;
+                            if (data.rankingVersion === null && data.rankingStale) {
+                                ReaderFeedPageSession.rollback(this, feedPageTransaction);
+                                this.rankingPending = true;
+                                if (!isLoadMore && rankingRetryAttempt < 8) {
+                                    ReaderFeedRequests.retryRanking(this, requestGeneration, rankingRetryAttempt, keepVisible);
+                                } else this.articleListError = 'Stories are still being ranked.';
+                                return { pending: true };
+                            }
+                            this.rankingPending = false;
                             if (ReaderFeedPageSession.exhausted(this, feedPageTransaction, data)) return { exhausted: true };
                             this.smartViewToken = data.smartViewToken || '';
 
@@ -152,7 +182,7 @@ async fetchData(isLoadMore = false, skipPageReset = false, keepVisible = false) 
                                 this.articles = [...this.articles, ...newUniqueArticles];
                             } else {
                                 if (data.feeds) this.feeds = data.feeds;
-                                this.readStates = new Set([...(data.readStates || []), ...this.pendingReadLinks].filter(link => !this.pendingUnreadLinks.has(link)));
+                                this.readStates = new Set([...(data.readStates || []), ...this.pendingReadLinks].filter(link => !this.pendingUnreadLinks.has(this.normalizeStateLink(link))));
                                 if (data.recentReadAt) {
                                     const localPending = Object.fromEntries([...this.pendingRecentReadLinks].map(link => [link, this.recentReadAt[link] || Date.now()]));
                                     this.recentReadAt = { ...data.recentReadAt, ...localPending };
@@ -207,7 +237,7 @@ async fetchData(isLoadMore = false, skipPageReset = false, keepVisible = false) 
                             const result = { ok: true, page: requestedPage, added: isLoadMore ? this.articles.length - previousCount : this.articles.length };
                             this._lastArticlePageResult = result;
                             ReaderListPublication.commit(this);
-                            if (typeof this.saveState === 'function') this.saveState();
+                            if (this.articles.length && typeof this.saveState === 'function') this.saveState();
                             if (!isLoadMore && this.articles && this.articles.length > 0) {
                                 setTimeout(() => {
                                     if (requestGeneration === this.articleRequestGeneration) this.prefetchArticlesList(this.articles.slice(0, 10), true);
@@ -234,6 +264,7 @@ async fetchData(isLoadMore = false, skipPageReset = false, keepVisible = false) 
                             this._articleListAbort = null;
                             clearInterval(this._connectTimer);
                             if (!isLoadMore) this.isLoadingArticles = false;
+                            if (this.keywordCardsNeedReconcile && !this.isLoadingMore) void this.reconcileKeywordCards();
                         }
                     }
                 }

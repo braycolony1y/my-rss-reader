@@ -1,5 +1,6 @@
 import { readReaderClientSource, readReaderHtml } from './helpers/reader-source.js';
 import { readServerSource } from './helpers/server-source.js';
+import { createArticlePresentation } from '../src/articles/presentation.js';
 import test from 'node:test';
 import { readSmartSource } from './helpers/smart-source.js';
 import assert from 'node:assert/strict';
@@ -53,7 +54,7 @@ test('Smart News restores compact cards immediately and revalidates without blan
     assert.match(html, /window\.__rssInitialDataRequest[\s\S]*promise: fetch/);
     assert.match(script, /saveState\(\) \{[\s\S]*compactArticle[\s\S]*relatedArticles[\s\S]*sessionStorage, localStorage/);
     assert.match(script, /setTimeout\(\(\) => this\.fetchData\(false, true, true\), 50\)/);
-    assert.match(script, /async fetchData\(isLoadMore = false, skipPageReset = false, keepVisible = false\)/);
+    assert.match(script, /async fetchData\(isLoadMore = false, skipPageReset = false, keepVisible = false(?:,|\))/);
     assert.match(script, /if \(!keepVisible && !retainPublication\) this\.articles = \[\];/);
     assert.match(script, /if \(keepVisible && this\.articles\.length > 0\)[\s\S]*this\.articles = this\.articles\.map/);
     assert.match(script, /canUseEarlyRequest[\s\S]*await earlyRequest\.promise/);
@@ -71,12 +72,28 @@ test('article image shadows can feather beyond content while the overlay contain
     assert.doesNotMatch(html, /\.article-rendered-content\s*\{[^}]*overflow-x:\s*(?:clip|hidden);/);
 });
 
-test('Smart News API bypasses the regular article database path', () => {
+test('Smart News API bypasses the regular article database path', async () => {
     const server = readServerSource();
     const smartNews = readSmartSource();
     assert.match(server, /STORIES_FILTER_TYPES\.has\(String\(filterType\)\.toLowerCase\(\)\)\) return await serveSmartData\(req, res\);/);
-    assert.match(server, /get\('smartClusters', \{ type: 'json', shared: true \}\)/);
-    assert.match(server, /timings\["smart-data"\][\s\S]{0,150}"Server-Timing"/);
+    const presentation = createArticlePresentation({
+        env: { RSS_DATA: { async getMany(keys) {
+            for (const key of ['articles', 'smartClusters', 'smartRawArticles']) assert.ok(!keys.includes(key));
+            return { smartClusterVersion: 'published' };
+        } } },
+        storiesRanking: {
+            observe(version) { assert.equal(version, 'published'); },
+            async page() { return { articles: [], rankingVersion: 'ready', rankingStale: true }; }
+        }
+    });
+    const headers = new Map();
+    let response;
+    await presentation.serveSmartData({ query: {} }, {
+        setHeader: (key, value) => headers.set(key, value),
+        json: data => { response = data; }
+    });
+    assert.equal(response.rankingVersion, 'ready');
+    assert.match(headers.get('Server-Timing'), /smart-data;dur=\d+/);
     assert.match(server, /helpers: \{\s*fastParseRSS,\s*waitForHttpIdle: http\.waitForHttpIdle,\s*prefetchOpenCliOnlyArticles: \(\.\.\.args\) => prefetch\.prefetchOpenCliOnlyArticles\(\.\.\.args\),\s*resolveSmartArticleDestinations: googleNews\.resolveSmartArticleDestinations/);
     assert.match(server, /skipped while HTTP requests are active/);
     assert.match(server, /app\.get\('\/script\.js'[\s\S]{0,350}no-cache, must-revalidate/);

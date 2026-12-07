@@ -40,7 +40,7 @@ const ReaderAppPersistence = {
                     // proxies adds tracking and wrapper work to every article click.
                     const raw = value => window.Alpine?.raw?.(value) || value;
                     const app = this;
-                    if (!app.isLoggedIn || !app.articles.length) return;
+                    if (!app.isLoggedIn || app.rankingPending || !app.articles.length) return;
 
                     const sc = document.getElementById('scroll-container');
                     if (sc) app.lastSavedScrollY = sc.scrollTop;

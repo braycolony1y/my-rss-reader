@@ -430,6 +430,8 @@ const ReaderSourcesVozThread = {
                                 const parser = new DOMParser();
                                 const doc = parser.parseFromString(freshData.content, 'text/html');
                                 this.updateSourceTimes(doc);
+                                // Compare with the same link attributes as the rendered posts.
+                                this.prepareArticleLinks(doc);
                                 const freshPosts = Array.from(doc.querySelectorAll('.voz-post'));
                                 let contentUpdated = false;
 
@@ -631,6 +633,7 @@ const ReaderSourcesVozThread = {
                                 controller ? { signal: controller.signal } : undefined
                             );
                             const data = await res.json();
+                            if (liveContinuation && data?.code === 'VOZ_PAGE_UNAVAILABLE') return null;
 
                             if (liveContinuation && data?.liveRefreshFailed) {
                                 throw new Error(

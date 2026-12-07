@@ -7,11 +7,12 @@
 // graded hot-news floor.
 //
 //   score = ( mix*pTop + (1-mix) * pElig * min(1, qHat/relTop) ) * (0.45 + 0.55 * exp(-ageHours/48))
-import { FEEDS, HOURS, coverage, dot, feedOneHot, noveltyFeatures, staticFeatures, timeFeatures } from './features.js';
+import { FEEDS, HOURS, coverage, dot, feedOneHot, noveltyFeatureSteps, staticFeatures, timeFeatures } from './features.js';
 import { HOT_FLOOR } from './config.js';
 import { applyHotFloor, hotProfile, hotTier } from './hot-floor.js';
 import { loadModel } from './model.js';
 import { detectRoutine } from './routine.js';
+import { runSynchronously } from '../utils/yield-budget.js';
 
 const sigmoid = z => 1 / (1 + Math.exp(-z));
 /** Features that need an e5 vector; they are neutral (z = 0) for a cluster without one. */
@@ -39,7 +40,7 @@ function centroidSims(vec, centroids, feed) {
  *   { id, feed, score, pElig, pTop, qHat, fresh, tier (0/1/2), hot (tier > 0), hotOutlets (distinct outlets in the best window),
  *   outlets (distinct outlets in all), routine:string[], damp }
  */
-export function scoreStories(clusters, opts = {}) {
+export function* scoreStorySteps(clusters, opts = {}) {
   const now = opts.now ?? Date.now(), model = opts.model ?? loadModel();
   const centroids = opts.centroids === undefined ? model.centroids : opts.centroids;
   const floorCfg = { ...HOT_FLOOR, ...(opts.hotFloor || {}) };
@@ -47,41 +48,83 @@ export function scoreStories(clusters, opts = {}) {
   if (opts.hotFloor?.minOutlets !== undefined && !opts.hotFloor.sectionOverrides) floorCfg.sectionOverrides = {};
   const all = opts.history?.length ? [...opts.history, ...clusters] : clusters;
   for (const c of all) {
-    if (!c._sf) c._sf = staticFeatures(c);
-    const ts = c.members.map(m => m.t || Infinity);
-    c._t0 = Math.min(...ts, c.latestT ?? Infinity);
-    if (!Number.isFinite(c._t0)) c._t0 = now;
+    prepareStoryFeatures(c, now);
+    yield 'prepareStoryFeatures';
   }
-  const novelty = noveltyFeatures(all);
+  const novelty = yield* noveltyFeatureSteps(all);
   const items = [];
   for (const c of clusters) {
-    const routine = opts.damper === undefined ? detectRoutine(c) : detectRoutine(c, { strength: opts.damper });
-    const cov = coverage(c, now);
-    const tf = timeFeatures(c, now, routine.strength, opts.dedupeCorroboration === false ? cov : { ...cov, independent: cov.distinctAll });
-    const cs = centroidSims(c._vec, centroids, c.feed);
-    const e5 = c._vec ? { ...(novelty.get(c.id) || {}), ...(cs || {}) } : {};
-    const f = { ...c._sf, ...tf, ...feedOneHot(c), ...e5 };
-    const neutral = !c._vec || !cs;   // no vector (or no centroids): e5 features contribute nothing
-    let ze = model.el.b, zq = model.q.b, zt = model.tp.b;
-    for (let i = 0; i < model.names.length; i++) {
-      const name = model.names[i];
-      const z = neutral && E5_FEATURES.has(name) ? 0 : ((f[name] ?? 0) - model.mu[i]) / model.sd[i];
-      ze += model.el.w[i] * z; zq += model.q.w[i] * z; zt += model.tp.w[i] * z;
-    }
-    const pElig = sigmoid(ze), pTop = sigmoid(zt), qHat = Math.max(0, zq);
-    const fresh = Math.exp(-tf.age_h / model.freshnessHours);
-    const score = (model.mix * pTop + (1 - model.mix) * pElig * Math.min(1, qHat / model.relTop)) * (0.45 + 0.55 * fresh);
-    const prof = hotProfile(cov.distinct, now, floorCfg);
-    const item = { id: c.id, feed: c.feed, score, pElig, pTop, qHat, fresh, hotOutlets: prof.count, outlets: prof.total, firstT: prof.firstT, lastT: prof.lastT, routine: routine.kinds, damp: routine.strength, tier: 0, hot: false };
-    item.tier = hotTier(item, now, floorCfg);
-    item.hot = item.tier > 0;
-    items.push(item);
+    items.push(scorePreparedStory(c, novelty.get(c.id), now, model, centroids, floorCfg, opts));
+    yield 'scoreStory';
   }
   const byFeed = new Map();
   for (const it of items) { if (!byFeed.has(it.feed)) byFeed.set(it.feed, []); byFeed.get(it.feed).push(it); }
   const ranked = [];
   for (const list of byFeed.values()) ranked.push(...applyHotFloor(list, floorCfg));
   return { ranked, byId: new Map(items.map(it => [it.id, it])) };
+}
+
+export function prepareStoryFeatures(cluster, now) {
+  if (!cluster._sf) cluster._sf = staticFeatures(cluster);
+  const times = cluster.members.map(member => member.t || Infinity);
+  cluster._t0 = Math.min(...times, cluster.latestT ?? Infinity);
+  if (!Number.isFinite(cluster._t0)) cluster._t0 = now;
+  return cluster;
+}
+
+function finishStoryScore(item, ze, zq, zt, now, model, floorCfg) {
+  const pElig = sigmoid(ze), pTop = sigmoid(zt), qHat = Math.max(0, zq);
+  const score = (model.mix * pTop + (1 - model.mix) * pElig * Math.min(1, qHat / model.relTop)) * (0.45 + 0.55 * item.fresh);
+  const result = { ...item, score, pElig, pTop, qHat };
+  result.tier = hotTier(result, now, floorCfg);
+  result.hot = result.tier > 0;
+  return result;
+}
+
+const usesNovelty = name => name === 'nov_sim' || name === 'n_dups';
+const standardize = (value, i, model) => ((value ?? 0) - model.mu[i]) / model.sd[i];
+
+export function scorePreparedStory(c, novelty, now, model, centroids = model.centroids, floorCfg = HOT_FLOOR, opts = {}) {
+  const routine = opts.damper === undefined ? detectRoutine(c) : detectRoutine(c, { strength: opts.damper });
+  const cov = coverage(c, now);
+  const tf = timeFeatures(c, now, routine.strength, opts.dedupeCorroboration === false ? cov : { ...cov, independent: cov.distinctAll });
+  const cs = centroidSims(c._vec, centroids, c.feed);
+  const e5 = c._vec ? { ...novelty, ...(cs || {}) } : {};
+  const f = { ...c._sf, ...tf, ...feedOneHot(c), ...e5 };
+  const neutral = !c._vec || !cs;   // no vector (or no centroids): e5 features contribute nothing
+  const tailStart = !neutral && opts.captureNovelty ? model.names.findIndex(usesNovelty) : -1;
+  let ze = model.el.b, zq = model.q.b, zt = model.tp.b;
+  const tail = [];
+  for (let i = 0; i < model.names.length; i++) {
+    const name = model.names[i];
+    const z = neutral && E5_FEATURES.has(name) ? 0 : standardize(f[name], i, model);
+    if (i === tailStart) tail.push(ze, zq, zt);
+    if (tail.length) tail.push(z);
+    ze += model.el.w[i] * z; zq += model.q.w[i] * z; zt += model.tp.w[i] * z;
+  }
+  if (tail.length) opts.captureNovelty(tail);
+  const fresh = Math.exp(-tf.age_h / model.freshnessHours);
+  const prof = hotProfile(cov.distinct, now, floorCfg);
+  const item = { id: c.id, feed: c.feed, fresh, hotOutlets: prof.count, outlets: prof.total,
+    firstT: prof.firstT, lastT: prof.lastT, routine: routine.kinds, damp: routine.strength };
+  return finishStoryScore(item, ze, zq, zt, now, model, floorCfg);
+}
+
+// Resume the same sequence of double-precision additions at the first
+// novelty input. This avoids re-reading the card or recomputing coverage.
+export function rescoreStoryNovelty(item, tail, novelty, now, model) {
+  let [ze, zq, zt] = tail;
+  const start = model.names.length - (tail.length - 3);
+  for (let i = start; i < model.names.length; i++) {
+    const name = model.names[i];
+    const z = usesNovelty(name) ? standardize(novelty[name], i, model) : tail[3 + i - start];
+    ze += model.el.w[i] * z; zq += model.q.w[i] * z; zt += model.tp.w[i] * z;
+  }
+  return finishStoryScore(item, ze, zq, zt, now, model, HOT_FLOOR);
+}
+
+export function scoreStories(clusters, opts) {
+  return runSynchronously(scoreStorySteps(clusters, opts));
 }
 
 /** The contiguous top prefix with score >= mean + kappa*sd of the section (model.kappa), plus hot-floor stories. Used by the replay evaluation. */

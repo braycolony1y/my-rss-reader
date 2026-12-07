@@ -14,6 +14,7 @@ async function stories(blocked, clusters, overrides = {}) {
         env: { RSS_DATA: { get: async key => state[key] } },
         rankingVectors: { revision: 0, get: () => null, warm: async () => {} },
     });
+    await presentation.startStoriesRanking();
     let result;
     await presentation.serveSmartData({ query: { filterValue: 'news_global' } }, { setHeader() {}, json(data) { result = data; } });
     return result.articles;

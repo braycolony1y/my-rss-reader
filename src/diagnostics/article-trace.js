@@ -89,6 +89,8 @@ function safeDetails(details) {
         else if (typeof value === 'string') cleaned[key] = redactTraceText(value);
     }
     if (details.error) cleaned.error = redactTraceText(details.error);
+    const finalUrl = normalizeTraceUrl(details.finalUrl);
+    if (finalUrl) cleaned.finalUrl = finalUrl;
     return cleaned;
 }
 

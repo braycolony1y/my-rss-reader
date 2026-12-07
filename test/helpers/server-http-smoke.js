@@ -18,6 +18,42 @@ const snapshot = Object.fromEntries(Object.entries({
     userPreferences: { clusteringModel: 'gemini-3.5-flash-lite' }, blockedArticleKeywords: []
 }).map(([key, value]) => [key, JSON.stringify(value)]));
 await fs.writeFile('database.json', JSON.stringify(snapshot));
+if (process.argv.includes('--feed-warmup-timeout')) {
+    const { createSqliteDatabaseStore } = await import('../../src/database/sqlite/store.js');
+    const databaseStore = createSqliteDatabaseStore();
+    const db = databaseStore.env.RSS_DATA;
+    const getMany = db.getMany;
+    const prewarm = Promise.withResolvers();
+    let prewarmStarted = false;
+    db.getMany = (keys, options) => {
+        if (!options?.feedView) return getMany(keys, options);
+        prewarmStarted = true;
+        return prewarm.promise;
+    };
+    const setTimer = globalThis.setTimeout, clearTimer = globalThis.clearTimeout;
+    let deadline, deadlineCleared = false;
+    globalThis.setTimeout = (callback, ms, ...args) => {
+        if (ms !== 15_000) return setTimer(callback, ms, ...args);
+        deadline = setTimer(callback, 10, ...args);
+        return deadline;
+    };
+    globalThis.clearTimeout = timer => {
+        if (deadline && timer === deadline) deadlineCleared = true;
+        clearTimer(timer);
+    };
+    const application = await createApplication({ databaseStore, sessionDataDir: 'database_state', warmFeedViews: true });
+    globalThis.setTimeout = setTimer;
+    globalThis.clearTimeout = clearTimer;
+    assert.ok(prewarmStarted && deadlineCleared);
+    const server = application.app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    prewarm.reject(Error('Late fixture warmup failure'));
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => server.close(resolve));
+    await databaseStore.close();
+    console.log('FEED_WARMUP_TIMEOUT_OK');
+    process.exit(0);
+}
 const realFetch = globalThis.fetch;
 let publisherRequests = 0;
 globalThis.fetch = async (url, options) => {
@@ -45,6 +81,7 @@ const application = await createApplication({
         return { check: async () => false, close: async () => {} };
     }
 });
+await application.presentation.startStoriesRanking();
 const server = application.app.listen(0, '127.0.0.1');
 server.on('upgrade', application.remoteViewUpgrade);
 await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
@@ -162,6 +199,7 @@ try {
     const history = (await request('/api/data?filterType=recent')).data;
     assert.equal(history.articles.find(item => item.link === retained.link)?.title, retained.title);
     assert.equal(history.articles.some(item => item.link === expired.link), false);
+    await application.presentation.refreshStoriesRanking();
     const smartWithDeleted = (await request('/api/data?filterType=smart&filterValue=news_world')).data;
     const unavailable = [...smartWithDeleted.articles.flatMap(article => [article, ...(article.relatedArticles || [])]), ...(smartWithDeleted.topStories || [])].find(item => item.link === retained.link);
     assert.ok(unavailable, 'unavailable source must remain in its normal cluster');

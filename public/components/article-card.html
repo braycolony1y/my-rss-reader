@@ -1,5 +1,5 @@
                 <template x-for="(article, articleIndex) in displayedArticles" :key="articleRowKey(article, articleIndex)">
-                    <div class="article-row" x-show="!isSmartFeedbackHidden(article)" x-transition.opacity.duration.180ms>
+                    <div class="article-row">
                         <div class="article-card mb-4 md:mb-5 relative overflow-hidden bg-[#111827] rounded-2xl cursor-pointer group border border-white/5 hover:border-white/20 transition-all duration-300 shadow-lg"
                             :class="[
                                 (isMobile && mobileActiveCard === article.link) ? 'ring-2 ring-emerald-500' : '',

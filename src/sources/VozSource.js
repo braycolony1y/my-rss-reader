@@ -3,7 +3,7 @@ import { cleanVozCachedContent } from './voz-cached-content.js';
 import { preserveVozWrapperImageWidths } from '../articles/voz-image-sizing.js';
 import { load } from 'cheerio';
 import { absoluteTimestamp } from '../articles/source-time.js';
-import { hasVozDeletedThreadMarker, getVozThreadPageNumber } from '../voz-thread-state.js';
+import { hasVozDeletedThreadMarker, getVozThreadPageNumber, getUnavailableVozPage } from '../voz-thread-state.js';
 
 function findHtmlAttribute(tag, targetName) {
     let cursor = String(tag || '').search(/\s/);
@@ -265,10 +265,11 @@ export default class VozSource {
         const absUrl = (href) => href ? (href.startsWith('http') ? href : baseUrl.origin + (href.startsWith('/') ? href : '/' + href)) : null;
         // VOZ may redirect an out-of-range page back to a single-page thread.
         // The requested URL is not evidence that that page exists.
-        const canonicalTag = (html.match(/<link\b[^>]*>/gi) || [])
-            .find(tag => findHtmlAttribute(tag, 'rel')?.value.toLowerCase() === 'canonical');
+        const linkTags = html.match(/<link\b[^>]*>/gi) || [];
+        const canonicalTag = linkTags.find(tag => findHtmlAttribute(tag, 'rel')?.value.toLowerCase() === 'canonical');
         const canonicalHref = canonicalTag && findHtmlAttribute(canonicalTag, 'href')?.value;
-        let currentPage = getVozThreadPageNumber(absUrl(canonicalHref)) || 1;
+        const canonicalUrl = absUrl(canonicalHref);
+        let currentPage = getVozThreadPageNumber(canonicalUrl) || 1;
 
         // Try to accurately determine the current page from HTML (XenForo sets this class)
         const currentMatch = html.match(/class=["'][^"']*pageNav-page--current[^"']*["'][^>]*>(?:\s*<[^>]+>)*\s*(\d+)/i);
@@ -301,7 +302,8 @@ export default class VozSource {
         const prevMatch = html.match(/<a\b[^>]*class=["'][^"']*pageNav-jump[^>]*pageNav-jump--prev[^"']*["'][^>]*href=["']([^"']+)["']/i) || html.match(/<a\b[^>]*href=["']([^"']+)["'][^>]*class=["'][^"']*pageNav-jump[^>]*pageNav-jump--prev/i);
         const nextMatch = html.match(/<a\b[^>]*class=["'][^"']*pageNav-jump[^>]*pageNav-jump--next[^"']*["'][^>]*href=["']([^"']+)["']/i) || html.match(/<a\b[^>]*href=["']([^"']+)["'][^>]*class=["'][^"']*pageNav-jump[^>]*pageNav-jump--next/i);
         const prevUrl = prevMatch ? absUrl(prevMatch[1]) : null;
-        const nextUrl = nextMatch ? absUrl(nextMatch[1]) : null;
+        const nextTag = linkTags.find(tag => findHtmlAttribute(tag, 'rel')?.value.toLowerCase() === 'next');
+        const nextUrl = absUrl(nextMatch?.[1] || (nextTag && findHtmlAttribute(nextTag, 'href')?.value));
 
         result.pagination = {
             currentPage,
@@ -603,6 +605,8 @@ export default class VozSource {
             idx++;
         }
         if (posts.length > 0) {
+            const unavailablePage = getUnavailableVozPage(url, canonicalUrl, result.pagination);
+            if (unavailablePage) result.unavailableVozPage = unavailablePage;
             articleHtml = posts.join('\n');
             result.siteName = result.siteName || 'VOZ';
         } else {

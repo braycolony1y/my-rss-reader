@@ -1,6 +1,7 @@
 import { currentArticleTrace, startArticleSpan, traceError, traceEvent } from '../diagnostics/article-trace.js';
-import { createCachedThreadCreationLookup } from './voz-creation-time.js';
+import { createCachedThreadCreationLookup, vozCreationTimeUrl } from './voz-creation-time.js';
 import { createCacheFilesystem } from '../database/cache-filesystem.js';
+import { cacheFilePath } from '../database/sqlite/cache-files.js';
 import { loadSqliteArticleIndex } from './cache-index.js';
 import { CONTENT_RETENTION_MS, deletionTime, archiveExpiry } from './retention.js';
 import { getArticleThumbnail } from './thumbnail.js';
@@ -15,9 +16,10 @@ import { normalizeCachedArticleForSource, enhanceArticleResultForSource, assertA
 export function createArticleCache({
     env,
     _writeJsonAtomic,
+    root,
 } = {}) {
-    const fs = createCacheFilesystem(env?.RSS_DATA);
-    const ARTICLE_CACHE_DIR = './article_cache';
+    const fs = createCacheFilesystem(env?.RSS_DATA, { root });
+    const ARTICLE_CACHE_DIR = root ? path.join(root, 'article_cache') : './article_cache';
 
     const ARTICLE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -31,6 +33,8 @@ export function createArticleCache({
     let _articleCacheIndex = null;
     const cardImages = new Map();
     const mutations = new Map();
+    const firstSaves = new Map();
+    const readVersions = new WeakMap();
 
     function articleCacheBasename(url) {
         const canonicalUrl = normalizeArticleSourceUrl(url).replace(/\/unread\/?(?:[?#].*)?$/i, '');
@@ -50,6 +54,20 @@ export function createArticleCache({
         });
         mutations.set(name, pending);
         return pending;
+    }
+
+    async function prefetchCardMetadata(urls) {
+        const db = env?.RSS_DATA;
+        if (!db?.cacheInfoMany) return;
+        const files = [...new Set(urls.filter(Boolean).flatMap(url => [
+            articleCacheFilename(url), ...(isVozThreadUrl(url) ? [articleCacheFilename(vozCreationTimeUrl(url))] : [])
+        ]))];
+        const paths = files.map(filename => cacheFilePath(root ?? process.cwd(), filename));
+        const rows = paths.length ? await db.cacheInfoMany(paths) : [];
+        return new Map(files.map((filename, i) => {
+            const row = rows[i];
+            return [filename, row ? { mtimeMs: row.modified_at, ctimeMs: row.modified_at, size: row.bytes } : null];
+        }));
     }
 
     const getCachedThreadCreationTime = createCachedThreadCreationLookup({
@@ -102,17 +120,19 @@ export function createArticleCache({
         const name = articleCacheBasename(url);
         const filename = path.join(ARTICLE_CACHE_DIR, name);
         try {
-            const pending = mutations.get(name);
-            if (pending) await pending;
-            const cached = JSON.parse(await fs.readFile(filename, 'utf-8'));
+            // Read the last committed cache entry even during an in-flight save.
+            let cached;
+            try {
+                cached = JSON.parse(await fs.readFile(filename, 'utf-8'));
+            } catch (error) {
+                if (error.code !== 'ENOENT') throw error;
+                cached = firstSaves.get(name);
+                if (!cached) return null;
+            }
             if (isMismatchedVozThreadPage(url, cached.result)) return null;
             if (cached.result?.sourceDeleted && Date.now() >= deletionTime({ ...cached.result, cachedAt: cached.cachedAt }) + CONTENT_RETENTION_MS && (await getArticleRetention(url, cached.cachedAt)).expiresAt <= Date.now()) return null;
             const isExpired = Date.now() - cached.cachedAt >= ARTICLE_CACHE_TTL_MS;
-            if (!cached.cachedAt || !cached.result?.content) {
-                await fs.unlink(filename).catch(() => {});
-                if (_articleCacheIndex !== null) _articleCacheIndex.delete(name);
-                return null;
-            }
+            if (!cached.cachedAt || !cached.result?.content) return null;
             if (isUnsafeVozThreadPayload(url, cached.result) && cached.result?.sourceDeleted !== true) {
                 console.warn(`[ARTICLE CACHE] Ignoring VOZ error payload for ${url}`);
                 return null;
@@ -130,7 +150,9 @@ export function createArticleCache({
                 if (migrated?.content && migrated.content !== cached.result.content) {
                     try {
                         assertArticleResultAcceptedBySource(url, migrated);
-                        if (await cacheArticleResult(url, migrated)) return migrated;
+                        if (!mutations.has(name)) void cacheArticleResult(url, migrated, cached);
+                        readVersions.set(migrated, cached);
+                        return migrated;
                     } catch (error) {
                         console.warn(`[ARTICLE CACHE] Could not migrate cached parser output for ${url}: ${error.message}`);
                     }
@@ -165,7 +187,9 @@ export function createArticleCache({
             }
             const normalizedResult = normalizeCachedArticleForSource(url, { ...cached.result, ...(isVozThreadUrl(url) ? { cached_at: cached.result.cached_at || new Date(cached.cachedAt).toISOString() } : {}), content: normalizeStoredPostTimes(cached.result.content, { cached_at: new Date(cached.cachedAt).toISOString(), unavailable: cached.result.sourceDeleted === true }) });
             try {
-                return assertArticleResultAcceptedBySource(url, normalizedResult);
+                const result = assertArticleResultAcceptedBySource(url, normalizedResult);
+                readVersions.set(result, cached);
+                return result;
             } catch (error) {
                 console.warn(`[ARTICLE CACHE] Ignoring source-invalid cache for ${url}: ${error.message}`);
                 return null;
@@ -191,8 +215,6 @@ export function createArticleCache({
 
     async function getLastKnownCachedArticle(url) {
         try {
-            const pending = mutations.get(articleCacheBasename(url));
-            if (pending) await pending;
             const cached = await readLastKnownCachedArticle(url);
             if (!cached) return null;
             const result = cached.result;
@@ -202,12 +224,16 @@ export function createArticleCache({
         }
     }
 
-    async function getLastKnownCachedArticleImage(url) {
+    async function getLastKnownCachedArticleImage(url, metadata) {
         // Cards need only the image. Preserve validity/retention checks without
         // parsing and rewriting every post in the cached thread body.
         const filename = articleCacheFilename(url);
         try {
-            const stat = await fs.stat(filename);
+            const stat = metadata?.has(filename) ? metadata.get(filename) : await fs.stat(filename);
+            if (!stat) {
+                cardImages.delete(filename);
+                return null;
+            }
             const fingerprint = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
             const existing = cardImages.get(filename);
             if (existing?.fingerprint === fingerprint) return existing.image;
@@ -236,7 +262,7 @@ export function createArticleCache({
         };
     }
 
-    async function writeCachedArticle(url, name, result) {
+    async function writeCachedArticle(url, name, result, upgradeFrom) {
         result = normalizeCachedArticleForSource(url, result);
         if (!result?.content) return false;
         try {
@@ -251,9 +277,12 @@ export function createArticleCache({
         }
         await fs.mkdir(ARTICLE_CACHE_DIR, { recursive: true });
         const filename = path.join(ARTICLE_CACHE_DIR, name);
+        let firstSave = false;
         try {
             const existingFile = JSON.parse(await fs.readFile(filename, 'utf-8'));
             const existing = existingFile?.result;
+            if (upgradeFrom && (existingFile.version !== upgradeFrom.version ||
+                existingFile.cachedAt !== upgradeFrom.cachedAt || existing?.content !== upgradeFrom.result.content)) return false;
             if (result.sourceDeleted) result = { ...result, deletedDetectedAt: existing?.deletedDetectedAt || (existing?.sourceDeleted ? new Date(existingFile.cachedAt).toISOString() : result.deletedDetectedAt) || new Date().toISOString() };
             if (existing?.sourceDeleted === true && result.sourceDeleted !== true) {
                 console.warn(`[ARTICLE CACHE] Refusing to overwrite confirmed deleted-source snapshot for ${url}.`);
@@ -270,9 +299,16 @@ export function createArticleCache({
         } catch (error) {
             // No previous cache (or an unreadable one): the validated
             // incoming payload may establish the initial entry.
+            if (upgradeFrom) return false;
+            firstSave = error.code === 'ENOENT';
         }
         if (result.sourceDeleted && !result.deletedDetectedAt) result = { ...result, deletedDetectedAt: new Date().toISOString() };
-        await _writeJsonAtomic(filename, { version: ARTICLE_CACHE_VERSION, cachedAt: Date.now(), url, result });
+        const record = { version: ARTICLE_CACHE_VERSION, cachedAt: Date.now(), url, result };
+        // A reader opening a just-fetched article can reuse a validated first
+        // write while it is pending. Replacements keep serving committed data.
+        if (firstSave) firstSaves.set(name, record);
+        try { await _writeJsonAtomic(filename, record); }
+        finally { if (firstSave) firstSaves.delete(name); }
         if (_articleCacheIndex !== null) {
             _articleCacheIndex.set(name, {
                 version: ARTICLE_CACHE_VERSION,
@@ -285,13 +321,13 @@ export function createArticleCache({
         return true;
     }
 
-    function cacheArticleResult(url, result) {
+    function cacheArticleResult(url, result, upgradeFrom) {
         const trace = currentArticleTrace();
         const complete = startArticleSpan('cache.write', { strategy: result?.fetchStrategy });
         const name = articleCacheBasename(url);
         return mutateCachedArticle(name, async () => {
             try {
-                const saved = await writeCachedArticle(url, name, result);
+                const saved = await writeCachedArticle(url, name, result, upgradeFrom);
                 if (saved && trace) trace.lastCacheWriter = result?.fetchStrategy;
                 complete?.({ outcome: saved ? 'ok' : 'skipped' });
                 return saved;
@@ -303,8 +339,14 @@ export function createArticleCache({
         });
     }
 
+    function refreshCachedArticle(url, previous, result) {
+        const version = readVersions.get(previous);
+        if (version && !mutations.has(articleCacheBasename(url))) return cacheArticleResult(url, result, version);
+    }
+
     function deleteCachedArticle(url) {
         const name = articleCacheBasename(url);
+        firstSaves.delete(name);
         return mutateCachedArticle(name, async () => {
             await fs.unlink(path.join(ARTICLE_CACHE_DIR, name)).catch(() => {});
             if (_articleCacheIndex !== null) _articleCacheIndex.delete(name);
@@ -382,8 +424,10 @@ export function createArticleCache({
         getCachedThreadCreationTime,
         getCachedArticleMetadata,
         getLastKnownCachedArticleImage,
+        prefetchCardMetadata,
         getLastKnownCachedArticle,
         cacheArticleResult,
+        refreshCachedArticle,
         getCachedArticle,
         _initArticleCacheIndex,
         get _articleCacheIndex() { return _articleCacheIndex; },

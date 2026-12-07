@@ -61,7 +61,6 @@ const ReaderBoardFolders = {
                         this.userPreferences = { ...this.userPreferences, ...data.userPreferences };
                     }
                     if (data.cacheMember) this.cacheMembers[data.cacheMember.thread_id] = data.cacheMember;
-                    // Keep the list, its order, loaded pages and viewport in place.
                     if (this.selectedFilterType === 'board' && (folder === null || (this.selectedFilterValue && this.selectedFilterValue !== folder))) {
                         const container = document.getElementById('scroll-container');
                         const scrollTop = container?.scrollTop;
@@ -70,14 +69,13 @@ const ReaderBoardFolders = {
                     }
                 },
 
-                async assignBoardFolder(folderName) {
+                async assignBoardFolder(folderName, source = this.boardModalArticle) {
                     if (this.boardSavePending) return;
-                    if (!this.boardModalArticle) {
+                    if (!source) {
                         this.cacheNotice = 'Choose an article before saving to Board.';
                         return;
                     }
 
-                    const source = this.boardModalArticle;
                     const id = this.boardIdentity(source);
                     const fromGoogleNews = /^https?:\/\/news\.google\.com\//i.test(source.originalLink || '');
                     const optimisticUrl = fromGoogleNews ? source.link : source.originalLink || source.link;
@@ -87,17 +85,19 @@ const ReaderBoardFolders = {
                      * make Save / Remove feel instant while durable persistence
                      * completes in the background.
                      */
-                    const rollback = {
-                        boardStates: [...this.boardStates],
-                        userPreferences: {
-                            ...this.userPreferences,
-                            boardFolders: [...(this.userPreferences.boardFolders || [])],
-                            boardFolderMappings: {
-                                ...(this.userPreferences.boardFolderMappings || {})
-                            }
-                        },
-                        articles: [...this.articles],
-                        cacheMembers: { ...this.cacheMembers }
+                    const ids = new Set(this.boardArticleIdentities(source));
+                    const matches = value => this.boardArticleIdentities(value).some(id => ids.has(id));
+                    const view = () => JSON.stringify([this.articleRequestGeneration, this.currentPage, this.selectedFilterType,
+                        this.selectedFilterValue, this.searchQuery, this.hideRead]);
+                    const leavingView = this.selectedFilterType === 'board' &&
+                        (folderName === null || (this.selectedFilterValue && this.selectedFilterValue !== folderName));
+                    const before = {
+                        view: view(),
+                        removed: leavingView ? this.articles.map((article, index) => ({ article, index }))
+                            .filter(({ article }) => matches(article)) : [],
+                        board: this.boardStates.slice(),
+                        mappings: { ...this.userPreferences.boardFolderMappings },
+                        folderExists: this.userPreferences.boardFolders?.includes(folderName)
                     };
 
                     this.boardSavePending = true;
@@ -188,14 +188,27 @@ const ReaderBoardFolders = {
 
                         this.cacheNotice = '';
                     } catch (e) {
-                        /*
-                         * Durable save failed: restore exactly what the user had
-                         * before the optimistic mutation.
-                         */
-                        this.boardStates = rollback.boardStates;
-                        this.userPreferences = rollback.userPreferences;
-                        this.articles = rollback.articles;
-                        this.cacheMembers = rollback.cacheMembers;
+                        const board = this.boardStates.filter(url => !matches(url));
+                        before.board.forEach((url, index) => {
+                            if (matches(url)) board.splice(index, 0, url);
+                        });
+                        this.boardStates = board;
+                        const mappings = { ...this.userPreferences.boardFolderMappings };
+                        for (const url of Object.keys(mappings)) if (matches(url)) delete mappings[url];
+                        for (const [url, folder] of Object.entries(before.mappings)) {
+                            if (matches(url)) mappings[url] = folder;
+                        }
+                        this.userPreferences.boardFolderMappings = mappings;
+                        if (before.removed.length && before.view === view()) {
+                            const cards = this.articles.slice();
+                            for (const { article, index } of before.removed) {
+                                if (!cards.includes(article)) cards.splice(index, 0, article);
+                            }
+                            this.articles = cards;
+                        }
+                        if (folderName !== null && !before.folderExists && !Object.values(mappings).includes(folderName)) {
+                            this.userPreferences.boardFolders = this.userPreferences.boardFolders.filter(folder => folder !== folderName);
+                        }
 
                         this.cacheNotice =
                             e?.message ||
@@ -204,10 +217,12 @@ const ReaderBoardFolders = {
                         /*
                          * Re-open so the failure is visible and retryable.
                          */
+                        this.boardModalArticle = source;
                         this.boardModalOpen = true;
                     } finally {
                         this.boardSavePending = false;
                         this.boardSavingFolder = null;
+                        this.applyPendingBoardEvents?.();
                     }
                 },
 

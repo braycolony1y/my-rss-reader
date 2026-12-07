@@ -270,7 +270,7 @@
                     </div>
 
                     <!-- Rendered article body -->
-                    <div class="article-rendered-content" x-html="overlayContent" @click="openPostHistory($event); handleArticleClick($event)"></div>
+                    <div class="article-rendered-content" x-html="overlayContent" x-effect="overlayContent && $nextTick(() => prepareArticleLinks($el))" @click="openPostHistory($event); handleArticleClick($event)"></div>
 
                     <!-- VOZ Thread Pagination Bar -->
                     <template

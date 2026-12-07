@@ -106,6 +106,7 @@ export async function publishSmartSnapshot(context) {
     values,
     {
       allowLargeReduction: true,
+      stageSmartSnapshot: true,
       transferJsonKeys: ['smartClusters']
     }
   );

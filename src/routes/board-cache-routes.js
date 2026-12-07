@@ -1,6 +1,6 @@
 import { articleTraceMiddleware } from '../diagnostics/article-http.js';
 import { observeArticleWork, traceEvent } from '../diagnostics/article-trace.js';
-import { meaningfulVersions } from '../board/thread-model.js';
+import { canonicalIdentity, meaningfulVersions } from '../board/thread-model.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { publishAppEvent } from '../events.js';
 export function registerBoardCacheRoutes({ app, boardCache, articleTracer }) {
@@ -89,7 +89,15 @@ export function registerBoardCacheRoutes({ app, boardCache, articleTracer }) {
     app.post('/api/board-cache/folder', authMiddleware, async (req, res) => {
         try {
             const result = await boardCache.setFolder(req.body.article, req.body.folder, { compact: req.body.compact === true });
-            publishAppEvent('board-cache-changed', { kind: 'folder', threadId: result?.thread_id || null, folder: result?.folder ?? req.body.folder ?? null });
+            const article = req.body.article;
+            const threadId = result?.thread_id || result?.cacheMember?.thread_id || canonicalIdentity(article);
+            publishAppEvent('board-cache-changed', {
+                kind: 'folder', threadId,
+                url: result?.url || (typeof article === 'string' ? article : article?.link),
+                originalLink: article?.originalLink,
+                cacheMember: result?.cacheMember ? { ...result.cacheMember, article: undefined } : null,
+                folder: result?.thread_id ? result.folder : req.body.folder
+            });
             res.json(result);
         }
         catch (e) { res.status(400).json({ error: e.message }); }

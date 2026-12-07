@@ -34,7 +34,7 @@ export function selectFeedPage({ articles, query, body, hiddenSet, readSet, page
     for (const article of articles) {
         if (hasArticleState(hiddenSet, article) || (query.hideRead === 'true' && hasArticleState(readSet, article))) continue;
         if (filterType === 'feed' ? article.feedUrl !== filterValue
-            : !(article.feedCategory === filterValue || (filterValue === 'Others' && !article.feedCategory))) continue;
+            : filterType === 'category' && !(article.feedCategory === filterValue || (filterValue === 'Others' && !article.feedCategory))) continue;
         if (search && ![article.title, article.feedTitle, article.content]
             .some(value => String(value || '').toLowerCase().includes(search))) continue;
         if (live) {

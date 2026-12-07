@@ -13,6 +13,7 @@ const ReaderFeedPagination = {
             } else this._autoLoadPaused = result.added === 0;
         } finally {
             this.isLoadingMore = false;
+            if (this.keywordCardsNeedReconcile) void this.reconcileKeywordCards();
             if (typeof this.saveState === 'function') this.saveState();
         }
     },
@@ -36,6 +37,7 @@ const ReaderFeedPagination = {
             }
         } finally {
             this.isLoadingMore = false;
+            if (this.keywordCardsNeedReconcile) void this.reconcileKeywordCards();
             if (typeof this.saveState === 'function') this.saveState();
         }
     },

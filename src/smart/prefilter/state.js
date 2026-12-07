@@ -77,12 +77,15 @@ async function loadPrefilterStore(db, yielder) {
         revision = store.revision;
         parts = await stringifyArrayParts([...records.values()].slice(-MAX_RECORDS), budget);
       } while (store.revision !== revision);
-      parts.unshift(`{"filterVersion":${JSON.stringify(FILTER_VERSION)},"records":`);
-      parts.push('}');
       budget.observe('encodePrefilterState');
       try {
-        if (db.putJsonParts) await db.putJsonParts(FILTER_STATE_KEY, parts);
-        else await db.put(FILTER_STATE_KEY, parts.join(''));
+        if (db.putSmartPrefilter) await db.putSmartPrefilter(FILTER_VERSION, parts);
+        else {
+          parts.unshift(`{"filterVersion":${JSON.stringify(FILTER_VERSION)},"records":`);
+          parts.push('}');
+          if (db.putJsonParts) await db.putJsonParts(FILTER_STATE_KEY, parts);
+          else await db.put(FILTER_STATE_KEY, parts.join(''));
+        }
       } finally {
         budget.reset();
       }

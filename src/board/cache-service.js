@@ -294,6 +294,7 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         try { return await fetchPage(...args); } finally { releaseSlot(); }
     };
     const get = async (key, fallback) => await db.get(key, { type: 'json' }) || fallback;
+    const getMember = async id => db.getEntries ? (await db.getEntries('cacheMembers', [id]))[id] : (await get('cacheMembers', {}))[id];
     const put = (key, value) => db.put(key, JSON.stringify(value));
     async function withCurrentBoardStates(operation) {
         // The Board lock covers local edits, while URL repair and toggle routes
@@ -323,7 +324,7 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         return before !== JSON.stringify(member);
     }
     const read = async id => {
-        const member = (await get('cacheMembers', {}))[id];
+        const member = await getMember(id);
         if (member?.archive_expired_at || archiveExpiry({ ...member, retention_protected: (await protectedIds()).has(id) }) <= now()) return null;
         return readRaw(id);
     };
@@ -368,8 +369,11 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
     let renderedBytes = 0;
     async function articlePage(url) {
         const id = canonicalIdentity(url);
-        await reactivation.check(id);
-        const member = (await get('cacheMembers', {}))[id];
+        let member = await getMember(id);
+        if (member?.in_cache && !member.active_caching && member.stop_reason === 'verified_idle_24h') {
+            await reactivation.check(id);
+            member = await getMember(id);
+        }
         if (!member?.in_cache || member.archive_expired_at || archiveExpiry({ ...member, retention_protected: (await protectedIds()).has(id) }) <= now()) return null;
         const file = filename(id);
         let stat;
@@ -440,6 +444,27 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         for (const member of Object.values(members)) if (member.in_cache) await ensureArchive(member);
     }
     const reconcileMembership = createMembershipReconciler({ locked, get, db, ledger, now, identity, isCache, canonicalUrl, protectedIds, updateRetention });
+
+    let membershipScheduled = false, membershipDirty = false;
+    function scheduleMembershipReconciliation() {
+        membershipDirty = true;
+        if (membershipScheduled) return;
+        membershipScheduled = true;
+        setTimeout(async () => {
+            try {
+                while (membershipDirty) {
+                    membershipDirty = false;
+                    await reconcileMembership();
+                }
+            } catch (error) {
+                console.warn('[CACHE MEMBERSHIP]', error.message);
+            } finally {
+                membershipScheduled = false;
+                if (membershipDirty) scheduleMembershipReconciliation();
+            }
+        }, 250).unref();
+    }
+
     function matchesCacheRule(article, rules) {
         const title = String(article.title || '').normalize('NFKC').toLowerCase();
         return rules.some(rule => rule.enabled && (!rule.source || rule.source === article.feedUrl)
@@ -740,8 +765,12 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
             () => withCurrentBoardStates(async (board, expectedDigests) => {
             id = primaryId;
             startSync = false;
-            const prefs = await get('userPreferences', {});
-            const members = await get('cacheMembers', {});
+            const rowPatches = Boolean(db.applyArticleState && db.getEntries);
+            const [prefs, members] = await Promise.all([
+                compact && rowPatches ? db.getEntries('userPreferences', ['boardFolderMappings', 'boardFolders']) : get('userPreferences', {}),
+                rowPatches ? db.getEntries('cacheMembers', [primaryId, ...(originalId && originalId !== primaryId ? [originalId] : [])])
+                    : get('cacheMembers', {})
+            ]);
 
             if (!members[id] && originalId && members[originalId]) id = originalId;
             const url = board.find(link => identity(link) === id) || canonicalUrl(article);
@@ -751,32 +780,36 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
                 : { boardStates: board, userPreferences: prefs, cacheMember: members[id] || null };
             if (currentFolder === folder && board.some(matches) && (folder !== 'cache' || member?.in_cache)) return response();
             if (folder === null && !board.some(matches) && !currentFolder && !member?.in_cache) return response();
-            const writes = {};
+            const writes = {}, maps = {}, arrays = {};
             const wasPinned = board.some(matches);
             if (folder === null) {
                 for (let i = board.length - 1; i >= 0; i--) if (matches(board[i])) board.splice(i, 1);
             } else if (!wasPinned) board.push(url);
-            if (folder === null || !wasPinned) writes.boardStates = JSON.stringify(board);
+            if (folder === null || !wasPinned) {
+                if (rowPatches) arrays.boardStates = board;
+                else writes.boardStates = JSON.stringify(board);
+            }
             prefs.boardFolderMappings ||= {};
             for (const key of Object.keys(prefs.boardFolderMappings)) if (matches(key)) delete prefs.boardFolderMappings[key];
             if (folder !== null) {
                 prefs.boardFolderMappings[url] = folder;
                 prefs.boardFolders = [...new Set([...(prefs.boardFolders || []), folder])];
             }
-            writes.userPreferences = JSON.stringify(prefs);
+            if (rowPatches) maps.userPreferences = { boardFolderMappings: prefs.boardFolderMappings,
+                ...(folder !== null && { boardFolders: prefs.boardFolders }) };
+            else writes.userPreferences = JSON.stringify(prefs);
             if (folder === 'cache') {
                 members[id] = { ...member, thread_id: id, url, article: typeof article === 'string' ? member?.article || { link: url, title: url } : { ...member?.article, ...article, link: url },
                     in_cache: true, left_cache_at: null, archive_expired_at: null, active_caching: member?.in_cache ? member.active_caching : true, auto_added: member?.auto_added || false };
                 startSync = !member?.in_cache;
-                writes.cacheMembers = JSON.stringify(members);
             } else if (member?.in_cache) {
                 member.in_cache = false; member.active_caching = false; member.left_cache_at = new Date(now()).toISOString();
-                writes.cacheMembers = JSON.stringify(members);
             }
             if (members[id]) {
                 const saved = new Set((await get('savedStates', [])).map(identity));
                 updateRetention(members[id], folder !== null || saved.has(id));
-                writes.cacheMembers = JSON.stringify(members);
+                if (rowPatches) maps.cacheMembers = { [id]: members[id] };
+                else writes.cacheMembers = JSON.stringify(members);
             }
             const known = await ledger.read([id]);
             const entry = known?.articles[id];
@@ -784,9 +817,12 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
             await ledger.write({
                 initializedAt: known ? undefined : time,
                 articles: !entry || entry.pending ? { [id]: entry ? withoutPending(entry) : ledger.newIdentity(time) } : {},
-                dismissals: folder !== 'cache' && member?.auto_added && writes.cacheMembers ? { [id]: ledger.dismissal(time) } : {},
+                dismissals: folder !== 'cache' && member?.auto_added && (maps.cacheMembers || writes.cacheMembers) ? { [id]: ledger.dismissal(time) } : {},
                 removeDismissals: folder === 'cache' && known?.dismissals[id] ? [id] : [],
                 writes,
+                maps,
+                arrays,
+                foreground: rowPatches,
                 lightweight: true,
                 expectedDigests
             });
@@ -837,10 +873,10 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         await locked(() => put('cacheAutoRules', cleaned));
         return cleaned;
     }
-    return { initialize, cleanup, observe, reconcileMembership, tick, syncOne, touchView, clearView, setActive, setFolder, saveRules, updatePreference,
+    return { initialize, cleanup, observe, reconcileMembership, scheduleMembershipReconciliation, tick, syncOne, touchView, clearView, setActive, setFolder, saveRules, updatePreference,
         status: async () => ({ rules: await get('cacheAutoRules', []), members: await get('cacheMembers', {}) }),
         articlePage,
         archive: async url => { const id = canonicalIdentity(url); const record = await read(id); if (record) upgradeArchiveTimes(record); return record ? { ...record, active_caching: (await get('cacheMembers', {}))[id]?.active_caching === true } : null; },
-        managed: async url => (await get('cacheMembers', {}))[identity(url)]?.in_cache === true,
+        managed: async url => (await getMember(identity(url)))?.in_cache === true,
     };
 }

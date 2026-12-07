@@ -391,7 +391,8 @@ export function registerArticleRoutes({
                     });
                     if (directCached.content !== cachedBeforeEnhancement.content
                         || directCached.author !== cachedBeforeEnhancement.author) {
-                        await cacheArticleResult(url, directCached);
+                        const enhanced = directCached;
+                        afterResponse(() => cache?.refreshCachedArticle?.(url, cachedBeforeEnhancement, enhanced));
                     }
                     const cachedSourceIsDeleted = directCached.sourceDeleted === true
                         || deletedVozThreads.has(normalizeStateUrl(url));
@@ -614,6 +615,10 @@ export function registerArticleRoutes({
                     break;
                 } catch (error) {
                     traceEvent('strategy.rejected', { strategy, ...traceError(error) });
+                    if (error.code === 'VOZ_PAGE_UNAVAILABLE' && (strategy === 'opencli-fetch' || strategy === 'direct')) {
+                        finishArticleFetchProgress(requestId, error.message, { method: strategy });
+                        return res.status(404).json({ url, error: error.message, code: error.code, ...error.page });
+                    }
                     if (laneContext.remoteVerificationSupported && error.code !== 'SOURCE_COOLDOWN' && isPublisherVerification(error)) {
                         const origin = verificationTarget(url)?.origin;
                         if (!publisherVerificationRecords.recent(origin)) publisherVerificationRecords.record(url, strategy);

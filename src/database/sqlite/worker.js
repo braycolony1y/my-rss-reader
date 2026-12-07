@@ -6,11 +6,13 @@ import { getHeapStatistics } from 'node:v8';
 import { createRepository, measureCollection } from './repository.js';
 import { createCacheFiles } from './cache-files.js';
 import { openSqlite } from './connection.js';
+import { ARTICLE_KEYS, SMART_GENERATION_ARRAYS, SMART_PREFILTER_RECORDS } from './codec.js';
+import { articleStateChanges, blockedKeywordChanges, ARTICLE_STATE_LISTS, ARTICLE_STATE_LIMIT, RECENT_READ_LIMIT } from '../user-state.js';
 import { normalizeStateUrl } from '../../utils/state-url.js';
 
-const readOnly = workerData.lane === 'interactive' || workerData.lane === 'snapshot';
-const READ_ACTIONS = new Set(['info', 'get', 'getMany', 'findArticles', 'getEntries', 'getChildEntries',
-    'getCacheLedgerPending', 'getExpiredCacheDismissals', 'keys', 'cacheGet', 'cacheInfo', 'cacheList', 'close']);
+const readOnly = workerData.lane !== 'writer' && Boolean(workerData.lane);
+const READ_ACTIONS = new Set(['info', 'revisions', 'get', 'getMany', 'findArticles', 'getEntries', 'getChildEntries',
+    'getCacheLedgerPending', 'getExpiredCacheDismissals', 'keys', 'cacheGet', 'cacheInfo', 'cacheInfoMany', 'cacheList', 'close']);
 const STREAM_ROWS = 512;
 const STREAM_BYTES = 1024 * 1024;
 function streamTimeout(name, fallback) {
@@ -22,14 +24,35 @@ const STREAM_TIMEOUT_MS = streamTimeout('RSS_SQLITE_STREAM_TIMEOUT_MS', 600_000)
 
 let db,repository,transaction,timer,cacheFiles,checkpointTimer,optimizeTimer;
 let googleNewsArticleId;
+const generations = new Map();
+const smartRepairKeys = [...SMART_GENERATION_ARRAYS].filter(key => ARTICLE_KEYS.has(key));
+const smartRepairSpans = new Map();
 let lastActivity=Date.now();
 const rollback=()=>{if(db?.isTransaction)db.exec('ROLLBACK');transaction=null;clearTimeout(timer);};
 const descriptor=key=>repository.info(key)||null;
+function smartRevision(key) {
+    const info = descriptor(key);
+    return info && { name: info.name, revision: info.revision };
+}
+function sameSmartRevision(left, right) {
+    return left?.name === right?.name && left?.revision === right?.revision;
+}
 function readSnapshot(operation){
     const own=!db.isTransaction;if(own)db.exec('BEGIN');
     try{
         const result=operation();if(own)db.exec('COMMIT');return result;
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+}
+function writeTransaction(operation) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+        const result = operation();
+        db.exec('COMMIT');
+        return result;
+    } catch (error) {
+        rollback();
+        throw error;
+    }
 }
 function readResult(key, info, timing, describeInput, transfer) {
     if (transfer && info?.encoding === 'json' && info.shape !== 'scalar') {
@@ -46,7 +69,7 @@ function get(key,revision,keyTimings, forUpdate = false, transfer){
         return readResult(key, info, timing, forUpdate, transfer);
     }));
 }
-async function getArrayBatches(key, port, arrayField, { phases, keys }, transfer) {
+async function getArrayBatches(key, port, arrayField, revision, { phases, keys }, transfer) {
     const started = performance.now();
     const timing = { key, ms: 0, rows: 0, changed: 0, deleted: 0, sideWrites: 0, bytes: 0 };
     const abort = new AbortController();
@@ -75,6 +98,9 @@ async function getArrayBatches(key, port, arrayField, { phases, keys }, transfer
     try {
         db.exec('BEGIN');
         const info = descriptor(key);
+        if (revision != null && info?.revision !== revision) {
+            throw Object.assign(Error('SQLite collection changed before streaming'), { code: 'SQLITE_SNAPSHOT_CHANGED' });
+        }
         const field = info?.shape === 'object' && arrayField && repository.arrayField(key,arrayField);
         if (!field && info?.shape !== 'array') {
             const result = readResult(key, info, timing, false, transfer);
@@ -139,6 +165,7 @@ async function dispatch(action,args,{ phases, keys, cpu }, transfer) {
     if(transaction && !['commit','rollback'].includes(action))throw Error('SQLite transaction in progress');
     lastActivity=Date.now();
     if(action==='info')return measureCollection(keys,args.key,()=>descriptor(args.key));
+    if (action === 'revisions') return readSnapshot(() => args.keys.map(key => descriptor(key)?.revision ?? null));
     if(action==='getMany')return measurePhase(phases,'read',()=>readSnapshot(()=>{
         const descriptors = new Map(args.deferKeys?.map(key => [key, descriptor(key)]));
         for (const [key, info] of descriptors) {
@@ -148,11 +175,15 @@ async function dispatch(action,args,{ phases, keys, cpu }, transfer) {
             key, measureCollection(keys,key,timing=>{
                 const info = descriptors.has(key) ? descriptors.get(key) : descriptor(key);
                 if(info&&args.revisions?.[key]===info.revision)return {info,cached:true};
+                if (args.fastFeed && key === 'articles' && info?.shape === 'array' && info.encoding === 'json') {
+                    const result = repository.transferFlatArticles(info, timing, transfer);
+                    if (result) return { info, ...result };
+                }
                 return readResult(key, info, timing, false, transfer);
             })
         ]));
     }));
-    if(action==='get')return args.batchPort ? getArrayBatches(args.key,args.batchPort,args.arrayField,{phases,keys},transfer)
+    if(action==='get')return args.batchPort ? getArrayBatches(args.key,args.batchPort,args.arrayField,args.revision,{phases,keys},transfer)
         : measurePhase(phases,'read',()=>get(args.key,args.revision,keys,false,transfer));
     if(action==='begin'){
         measurePhase(phases,'begin',()=>db.exec('BEGIN IMMEDIATE'));transaction=randomUUID();
@@ -184,6 +215,70 @@ async function dispatch(action,args,{ phases, keys, cpu }, transfer) {
         } catch(error){measurePhase(phases,'rollback',rollback);throw error;}
     }
     if(action==='rollback'){if(args.token===transaction)rollback();return;}
+    if (action === 'startSmartGeneration') {
+        const id = randomUUID();
+        const { baseline } = args;
+        const generation = writeTransaction(() => {
+            const snapshot = new Map([...args.keys, ...args.metadataKeys].map(key => [key, smartRevision(key)]));
+            if (baseline) {
+                // A repair keeps the publication and increments its revision in place.
+                // Keep the original baseline so a later replacement cannot be replayed over.
+                for (const [key, prior] of baseline) {
+                    const current = snapshot.get(key);
+                    if (sameSmartRevision(prior, current)) continue;
+                    const span = smartRepairSpans.get(key);
+                    if (span && prior && prior.name === current?.name && prior.revision >= span.from
+                        && sameSmartRevision(current, span.after)) continue;
+                    throw Object.assign(Error(`Smart collection ${key} was replaced while staging`),
+                        { code: 'SQLITE_SNAPSHOT_CHANGED' });
+                }
+            }
+            return {
+                stages: new Map(args.keys.map(key => [key, repository.startGeneration(key, id)])),
+                metadata: args.metadataKeys.map(key => [key, snapshot.get(key)?.revision]),
+                snapshot
+            };
+        });
+        generations.set(id, generation);
+        return Object.hasOwn(args, 'baseline') ? { id, snapshot: generation.snapshot } : id;
+    }
+    if (action === 'stageSmartRows') {
+        const stage = generations.get(args.id)?.stages.get(args.key);
+        if (!stage) throw Error('Unknown Smart staging collection');
+        const values = JSON.parse(args.json);
+        return writeTransaction(() => measureCollection(keys, args.key, timing => repository.addGenerationRows(stage, values, timing)));
+    }
+    if (action === 'publishSmartGeneration') {
+        const generation = generations.get(args.id);
+        if (!generation) throw Error('Unknown Smart publication');
+        try {
+            return writeTransaction(() => {
+                const changed = [];
+                for (const [key, revision] of generation.metadata) {
+                    if (descriptor(key)?.revision !== revision) {
+                        throw Object.assign(Error(`Smart metadata ${key} changed while staging`), { code: 'SQLITE_SNAPSHOT_CHANGED' });
+                    }
+                }
+                for (const stage of generation.stages.values()) {
+                    if (repository.activateGeneration(stage, args.options)) changed.push(stage.key);
+                }
+                for (const [key, value] of Object.entries(args.metadata)) {
+                    const updated = key === 'smartTopPrefilterState' && generation.stages.has(SMART_PREFILTER_RECORDS)
+                        ? repository.activatePrefilterEnvelope(args.id, value, args.options, keys)
+                        : repository.write(key, value, args.options, keys);
+                    if (updated) changed.push(key);
+                }
+                return { changed };
+            });
+        } finally {
+            generations.delete(args.id);
+        }
+    }
+    if (action === 'abandonSmartGeneration') return generations.delete(args.id);
+    if (action === 'sweepSmartGeneration') {
+        const active = new Set([...generations.values()].flatMap(({ stages }) => [...stages.values()].map(stage => stage.storage)));
+        return writeTransaction(() => repository.discardGenerationBatch(active));
+    }
     if(action==='commit'){
         if(args.token!==transaction)throw Error('Expired SQLite transaction token');
         try{
@@ -214,8 +309,8 @@ async function dispatch(action,args,{ phases, keys, cpu }, transfer) {
     if(action==='getExpiredCacheDismissals')return measurePhase(phases,'read',()=>readSnapshot(()=>
         measureCollection(keys,'$cacheIdentityLedger.dismissals',timing=>repository.expiredCacheDismissals(args.now,timing))));
     if(action==='patchChildEntries'){
-        const { key, patches, fields, writes, options = {} } = args;
-        if (Object.keys(writes).some(name=>name===key || name.startsWith(`$${key}.`)))
+        const { key, patches, fields, writes, maps = {}, arrays = {}, options = {} } = args;
+        if ([...Object.keys(writes), ...Object.keys(maps), ...Object.keys(arrays)].some(name=>name===key || name.startsWith(`$${key}.`)))
             throw Error('Related writes cannot replace the patched parent or its children');
         measurePhase(phases,'begin',()=>db.exec('BEGIN IMMEDIATE'));
         try {
@@ -230,11 +325,56 @@ async function dispatch(action,args,{ phases, keys, cpu }, transfer) {
                 for (const [name,value] of Object.entries(writes)) {
                     if (repository.write(name,value,options,keys)) updated.push(name);
                 }
+                for (const [name, value] of Object.entries(maps)) {
+                    if (measureCollection(keys, name, timing => repository.patchMap(name, value, [], timing, keys))) updated.push(name);
+                }
+                for (const [name, value] of Object.entries(arrays)) {
+                    if (measureCollection(keys, name, timing => repository.patchOrderedArray(name, value, timing))) updated.push(name);
+                }
                 return updated;
             });
             measurePhase(phases,'commitSql',()=>db.exec('COMMIT'));
             return {changed};
         } catch(error){measurePhase(phases,'rollback',rollback);throw error;}
+    }
+    if (action === 'applyArticleState' || action === 'bumpRecentRead' || action === 'changeBlockedKeywords') {
+        measurePhase(phases, 'begin', () => db.exec('BEGIN IMMEDIATE'));
+        try {
+            const result = measurePhase(phases, 'commit', () => {
+                const readJson = key => {
+                    const value = repository.read(key);
+                    return typeof value === 'string' ? JSON.parse(value) : value;
+                };
+                if (action === 'bumpRecentRead') {
+                    const { value, changed } = measureCollection(keys, 'recentReadAt', timing =>
+                        repository.bumpRecentRead(args.link, args.at, RECENT_READ_LIMIT, timing));
+                    return { value, changed: changed ? ['recentReadAt'] : [] };
+                }
+                if (action === 'changeBlockedKeywords') {
+                    const key = 'blockedArticleKeywords';
+                    const result = blockedKeywordChanges(readJson(key), args);
+                    const changed = measureCollection(keys, key, timing => repository.patchOrderedArray(key, result.keywords, timing));
+                    return { ...result, revision: descriptor(key).revision, changed: changed ? [key] : [] };
+                }
+                const { list, links, forceAdd } = args;
+                if (!ARTICLE_STATE_LISTS.includes(list)) throw Error('Invalid article state collection');
+                const current = { [list]: readJson(list) || [] };
+                if (list === 'readStates' && forceAdd) {
+                    current.savedStates = readJson('savedStates');
+                    current.boardStates = readJson('boardStates');
+                }
+                if (current[list].length + links.length > ARTICLE_STATE_LIMIT) {
+                    const wrappers = [...new Set([...current[list], ...links].map(normalizeStateUrl).filter(link => googleNewsArticleId(link)))];
+                    if (wrappers.length) current.googleNewsUrlCache = repository.mapEntries('googleNewsUrlCache', wrappers);
+                }
+                const { writes, changes, reordered } = articleStateChanges(current, args);
+                const changed = Object.entries(writes).filter(([key, value]) => measureCollection(keys, key,
+                    timing => repository.patchOrderedArray(key, value, timing))).map(([key]) => key);
+                return { changes, reordered, changed };
+            });
+            measurePhase(phases, 'commitSql', () => db.exec('COMMIT'));
+            return result;
+        } catch (error) { measurePhase(phases, 'rollback', rollback); throw error; }
     }
     if(action==='patchEntries'){
         measurePhase(phases,'begin',()=>db.exec('BEGIN IMMEDIATE'));
@@ -248,14 +388,23 @@ async function dispatch(action,args,{ phases, keys, cpu }, transfer) {
     if(action==='repairGoogleNewsUrls'){
         measurePhase(phases,'begin',()=>db.exec('BEGIN IMMEDIATE'));
         try {
+            const before = new Map(smartRepairKeys.map(key => [key, smartRevision(key)]));
             const result = measurePhase(phases,'repairGoogleNewsUrls',()=>repository.repairGoogleNewsUrls(args.destinations,keys));
+            const repairs = result.changed.filter(key => before.has(key)).map(key => [key, smartRevision(key)]);
             measurePhase(phases,'commitSql',()=>db.exec('COMMIT'));
+            for (const [key, after] of repairs) {
+                const prior = before.get(key);
+                const span = smartRepairSpans.get(key);
+                const from = sameSmartRevision(prior, span?.after) ? span.from : prior.revision;
+                smartRepairSpans.set(key, { from, after });
+            }
             return result;
         } catch(error){measurePhase(phases,'rollback',()=>db.exec('ROLLBACK'));throw error;}
     }
     if(action==='keys')return repository.keys();
     if(action==='cacheGet')return readSnapshot(()=>cacheFiles.get(args.path));
     if(action==='cacheInfo')return cacheFiles.info(args.path);
+    if(action==='cacheInfoMany')return readSnapshot(() => cacheFiles.infoMany(args.paths));
     if(action==='cacheList')return cacheFiles.list(args.prefix);
     if(action==='cachePut')return cacheFiles.put(args.path,args.json);
     if(action==='cacheRemove')return cacheFiles.remove(args.path);
@@ -315,7 +464,7 @@ try{
                 return timing;
             };
             try {
-                const transfer = workerData.lane === 'snapshot' ? [] : undefined;
+                const transfer = workerData.lane === 'snapshot' || workerData.lane === 'feed' ? [] : undefined;
                 const result = await dispatch(message.action,message.args||{},timing,transfer);
                 parentPort.postMessage({id:message.id,result,timing:finishTiming()}, transfer);
                 if (message.action==='close') parentPort.close();

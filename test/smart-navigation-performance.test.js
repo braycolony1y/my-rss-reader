@@ -112,6 +112,7 @@ test('Tech destination URLs select the correct region, and legacy Top-mode reque
             topStoriesPublished:{policy:2,articles,createdAt:Date.now(),signature:'fixture',clusterVersion:'v1'},
             userPreferences:{smartTabModes:{__all:storedMode}}};
         const presentation=createArticlePresentation({env:{RSS_DATA:{get:async key=>state[key]}}});
+        await presentation.startStoriesRanking();
         for(const mode of ['classic','top',undefined]) for(const region of ['vietnam','global']) {
             let result;
             await presentation.serveSmartData({query:{filterValue:`tech_${region}`,smartMode:mode}},

@@ -32,6 +32,12 @@ function enhanceArticleResultForSource(url, result, context = {}) {
 function assertArticleResultAcceptedBySource(url, result) {
     assertNoPublisherVerification(result);
     if (isMismatchedVozThreadPage(url, result)) {
+        if (result.unavailableVozPage) {
+            const { requestedPage, lastPage } = result.unavailableVozPage;
+            throw Object.assign(new Error(`Page ${requestedPage} is unavailable. This VOZ thread ends on page ${lastPage}.`), {
+                code: 'VOZ_PAGE_UNAVAILABLE', page: result.unavailableVozPage
+            });
+        }
         throw new Error(`The source returned page ${result.pagination.currentPage} instead of the requested page. Please try again.`);
     }
     const title = decodeHTMLEntities(String(result?.title || '')).replace(/\s+/g, ' ').trim();

@@ -1,6 +1,13 @@
 // Stable relational columns support indexed reads; per-record JSON retains the
 // publisher/editorial extension fields without reducing the public data model.
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
+export const BASE_SCHEMA_VERSION = 1;
+export const SMART_GENERATION_SCHEMA = `
+CREATE TABLE IF NOT EXISTS smart_collection_heads (
+ name TEXT PRIMARY KEY,
+ storage TEXT NOT NULL UNIQUE REFERENCES collections(name)
+) STRICT;
+`;
 export const ORIGINAL_LINK_VALUE = "json_extract(payload,'$.originalLink')";
 const originalLink = `trim(${ORIGINAL_LINK_VALUE})`;
 export const ORIGINAL_LINK_LOOKUP = `rtrim(substr(${originalLink},1,instr(${originalLink}||'#','#')-1), '/')`;

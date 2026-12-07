@@ -4,6 +4,7 @@ import test from 'node:test';
 import { readSmartSource } from './helpers/smart-source.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 
 const server = readServerSource();
 const script = readReaderClientSource();
@@ -28,8 +29,17 @@ test('a non-empty source method selection is a strict allowlist', () => {
     assert.doesNotMatch(route, /remainingAvailable:\s*true/);
 });
 
-test('all browser article requests preserve source identity', () => {
-    assert.match(script, /new URLSearchParams\(\{\s*url: link,\s*feedUrl: sourceArticle\?\.feedUrl \|\| ''/);
+test('all browser article requests preserve source identity', async () => {
+    const article = { link: 'https://example.test/article', feedUrl: 'https://example.test/feed' };
+    let requested;
+    const prefetchSource = readFileSync(new URL('../public/js/article/prefetch.js', import.meta.url), 'utf8');
+    const prefetch = vm.runInNewContext(`${prefetchSource}\nReaderArticlePrefetch.create()`, {
+        URLSearchParams, setTimeout: queueMicrotask,
+        ReaderPrefetchLifecycle: { read(_app, url) { requested = new URL(url, 'https://reader.test'); } }
+    });
+    await prefetch.processPrefetchQueue.call({ prefetchQueue: [article], articleReaderUrl: item => item.link, isRedditArticle: () => false });
+    assert.equal(requested.searchParams.get('url'), article.link);
+    assert.equal(requested.searchParams.get('feedUrl'), article.feedUrl);
     assert.match(script, /this\.fetchThreadPage\(targetUrl, this\.overlayArticle\?\.feedUrl \|\| ''\)/);
     assert.match(script, /prefetchTargets\.push\(\{\s*url: u,[\s\S]*feedUrl: nextArticle\?\.feedUrl \|\| ''/);
     assert.match(script, /if \(this\.articleContentCache\) this\.articleContentCache\.clear\(\)/);

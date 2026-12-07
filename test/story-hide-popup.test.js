@@ -22,9 +22,14 @@ async function setup({ keywords = ['giá vàng'], suggestions = [{ keyword: 'vin
             if (failSuggest) return new Response('<html>Service unavailable</html>', { status: 503 });
             return { ok: true, json: async () => ({ title: story.title, suggestions }) };
         }
-        if (path === '/api/content-filter-settings') {
-            if (options.method === 'POST') stored = JSON.parse(options.body).keywords;
-            return { ok: true, json: async () => ({ keywords: stored }) };
+        if (path === '/api/content-filter-settings/changes/v1') {
+            let added = [];
+            if (options.method === 'POST') {
+                const { add, remove } = JSON.parse(options.body);
+                added = add.filter(keyword => !stored.includes(keyword));
+                stored = [...stored.filter(keyword => !remove.includes(keyword)), ...added];
+            }
+            return { ok: true, json: async () => ({ ok: true, version: 1, keywords: stored, added }) };
         }
         if (path === '/api/toggle') return { ok: true };
         throw new Error('unexpected ' + path);
@@ -120,17 +125,16 @@ test('a matching Nhân Dân lead hides a six-article story in the preview and af
         env: { RSS_DATA: { get: async key => key === 'blockedArticleKeywords' ? stored() : state[key] } },
         rankingVectors: { revision: 0, get: () => null, warm: async () => {} },
     });
-    ui.fetchData = async (_loadMore, _skipPageReset, keepVisible) => {
-        assert.ok(!keepVisible, 'publish the filtered list instead of merging by the old lead link');
-        await presentation.serveSmartData({ query: { filterValue: article.smartCategory } }, {
-            setHeader() {},
-            json(data) { ui.articles = data.articles; },
-        });
-        return { ok: true };
-    };
+    await presentation.startStoriesRanking();
+    ui.fetchData = () => assert.fail('feedback must not reload the feed');
     await ui.confirmSmartFeedback();
     assert.deepEqual(stored(), ['giá vàng', 'tôn vinh bản sắc văn hóa']);
-    assert.deepEqual(ui.articles, []);
+    assert.equal(ui.isSmartFeedbackHidden(article), true);
+    assert.equal(ui.articles[0], article);
+    await presentation.serveSmartData({ query: { filterValue: article.smartCategory } }, {
+        setHeader() {},
+        json(data) { assert.deepEqual(data.articles, []); }
+    });
     ui.dismissFeedbackToast();
 });
 
@@ -147,7 +151,7 @@ test('the popup counts matching members while keeping the story visible when its
     ui.openSmartFeedback(article, {});
     ui.feedbackSession.input = 'festival tôm';
     assert.equal(ui.feedbackPreviewText, '0 stories in view would be hidden. 1 matching article would be removed from a story with other coverage.');
-    ui.feedbackHiddenKeywords = ['festival tôm'];
+    ui.blockedKeywords = ['festival tôm'];
     assert.equal(ui.isSmartFeedbackHidden(article), false);
 });
 
@@ -165,9 +169,9 @@ test('the popup checks the stored lead when a manual hide has promoted a related
     assert.equal(ui.feedbackPreviewText, '0 stories in view would be hidden. 1 matching article would be removed from a story with other coverage.');
     ui.feedbackSession.input = 'tôn vinh bản sắc văn hóa';
     assert.equal(ui.feedbackPreviewText, '1 story in view would be hidden');
-    ui.feedbackHiddenKeywords = ['tôn vinh bản sắc văn hóa'];
+    ui.blockedKeywords = ['tôn vinh bản sắc văn hóa'];
     assert.equal(ui.isSmartFeedbackHidden(article), true);
-    ui.feedbackHiddenKeywords = [];
+    ui.blockedKeywords = [];
     article.relatedArticles = [];
     ui.feedbackSession.input = 'festival tôm';
     assert.equal(ui.feedbackPreviewText, '1 story in view would be hidden');
@@ -221,30 +225,35 @@ test('confirm adds only new keywords to Content filters, hides cards at once and
     assert.equal(ui.feedbackSession, null);
     assert.deepEqual(stored(), ['giá vàng', 'vinfast', 'hà tĩnh', 'nhà máy']);
     const post = calls.find(call => call.method === 'POST');
-    assert.deepEqual(post.body.keywords, ['giá vàng', 'vinfast', 'hà tĩnh', 'nhà máy']);
+    assert.deepEqual(post.body, { add: ['vinfast', 'hà tĩnh', 'nhà máy'], remove: [] });
+    assert.equal(calls.some(call => call.path === '/api/content-filter-settings' && call.method === 'GET'), false);
     assert.deepEqual(JSON.parse(JSON.stringify(ui.feedbackToast.added)), ['hà tĩnh', 'nhà máy']);
     assert.match(ui.feedbackToast.message, /Content filters applied for/);
     assert.deepEqual(JSON.parse(JSON.stringify(ui.blockedKeywords)), ['giá vàng', 'vinfast', 'hà tĩnh', 'nhà máy']);
     // Another edit made meanwhile survives Undo.
-    await ui.feedbackKeywordList('POST', [...stored(), 'bitcoin']);
+    await ui.changeContentFilterKeywords({ add: ['bitcoin'] });
     await ui.undoSmartFeedback();
     assert.deepEqual(stored(), ['giá vàng', 'vinfast', 'bitcoin']);
     assert.equal(ui.feedbackToast, null);
 });
 
-test('cards matching the new keywords are hidden immediately, only in Stories', async () => {
-    const { ui } = await setup();
-    ui.fetchData = () => new Promise(() => {}); // the server list has not arrived yet
+test('cards matching the new keyword are hidden optimistically across tabs and restored on failure', async () => {
+    const { ui, context } = await setup();
     ui.openSmartFeedback(story, {});
     await settle();
     ui.toggleFeedbackChip(ui.feedbackSession.chips[0]);
-    ui.confirmSmartFeedback();
-    await settle(); await settle();
+    const gate = Promise.withResolvers();
+    context.fetch = () => gate.promise;
+    ui.fetchData = () => assert.fail('feedback must not reload the feed');
+    const saving = ui.confirmSmartFeedback();
     assert.equal(ui.isSmartFeedbackHidden(story), true);
     assert.equal(ui.isSmartFeedbackHidden(other), false);
     ui.selectedFilterType = 'today';
+    assert.equal(ui.isSmartFeedbackHidden(story), true);
+    gate.resolve({ ok: false });
+    await saving;
     assert.equal(ui.isSmartFeedbackHidden(story), false);
-    ui.dismissFeedbackToast();
+    assert.match(ui.feedbackMessage, /Could not save/);
 });
 
 test('with no keyword chosen the default action hides just this story, and Undo restores it', async () => {

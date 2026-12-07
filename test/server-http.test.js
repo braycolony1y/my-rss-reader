@@ -66,6 +66,14 @@ const startupEnv = {
     OPENCLI_DAEMON_PORT: '0'
 };
 
+test('HTTP can listen after the shared feed warmup deadline and handles a late rejection', () =>
+    withHttpRuntime(async exec => {
+        const { stdout, stderr } = await exec([smokeScript, '--feed-warmup-timeout'], startupEnv, 15_000);
+        assert.match(stdout, /FEED_WARMUP_TIMEOUT_OK/);
+        assert.match(stderr, /\[FEED SNAPSHOT\] Late fixture warmup failure/);
+        assert.doesNotMatch(stdout + stderr, /\[FATAL\]|Unhandled/);
+    }));
+
 for (const signal of ['SIGTERM', 'SIGINT']) {
     test(`server.js binds HTTP to RSS_LISTEN_HOST and handles ${signal} without re-signalling`, () =>
         withHttpRuntime(async exec => {

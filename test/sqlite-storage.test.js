@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createSqliteDatabaseStore } from '../src/database/sqlite/store.js';
 import { createSqliteClient } from '../src/database/sqlite/client.js';
+import { createRepository } from '../src/database/sqlite/repository.js';
 import { fileHash } from '../src/database/sqlite/files.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -17,6 +18,8 @@ import { createCacheFilesystem, writeCacheJson } from '../src/database/cache-fil
 import { rollbackToJson } from '../src/database/sqlite/rollback.js';
 import { createArticleTracer, createTraceWriter, observeArticleWork } from '../src/diagnostics/article-trace.js';
 import { registerSettingsRoutes } from '../src/routes/settings-routes.js';
+import { registerContentFilterRoutes } from '../src/routes/content-filter-routes.js';
+import { createArticleCache } from '../src/articles/cache.js';
 
 async function fixture(t,snapshot={feeds:'[]',articles:'[]'}){
     const root=await fs.mkdtemp('/tmp/rss-sqlite-test-');
@@ -205,6 +208,189 @@ test('interactive reads see committed data while a Smart write is blocked by an 
         { savedStates: ['new'], boardStates: ['new'], smartClusters: [{ link: 'new' }] });
 });
 
+test('article cache lookup and durable write finish while a long Smart publication is staging', async t => {
+    const url = 'https://example.test/article';
+    const old = [{ link: 'https://example.test/previous-cluster' }];
+    const next = Array.from({ length: 1024 }, (_, i) => ({ link: `https://example.test/cluster/${i}`,
+        relatedArticles: [{ link: `https://example.test/member/${i}` }], title: `quote ", 🙂 ${i}` }));
+    const { root, open } = await fixture(t, { feeds: '[]', articles: '[]', smartClusters: JSON.stringify(old), smartClusterVersion: 'old' });
+    const db = open();
+    const writerQueued = Promise.withResolvers();
+    const cache = createArticleCache({ root, env: { RSS_DATA: db }, _writeJsonAtomic(file, value) {
+        const save = writeCacheJson(db, file, value, () => assert.fail('expected a SQLite cache write'), { root });
+        if (value.result.content === '<p>After</p>') writerQueued.resolve();
+        return save;
+    } });
+    assert.equal(await cache.cacheArticleResult(url, { content: '<p>Before</p>' }), true);
+    assert.equal((await cache.getCachedArticle(url)).content, '<p>Before</p>');
+    await db.getMany(['smartClusters', 'smartClusterVersion']);
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    const stillStaging = Promise.withResolvers(), finish = Promise.withResolvers();
+    const actions = [];
+    let batches = 0;
+    const postMessage = Worker.prototype.postMessage;
+    t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+        actions.push(message.action);
+        if (message.action === 'stageSmartRows' && ++batches === 1) {
+            started.resolve();
+            void release.promise.then(() => postMessage.call(this, message, transfer));
+            return;
+        }
+        if (message.action === 'stageSmartRows' && batches === 2) {
+            stillStaging.resolve();
+            void finish.promise.then(() => postMessage.call(this, message, transfer));
+            return;
+        }
+        return postMessage.call(this, message, transfer);
+    });
+    const publish = db.putMany({ smartClusters: JSON.stringify(next), smartClusterVersion: 'next' }, { stageSmartSnapshot: true });
+    try {
+        await promptly(started.promise);
+        const writing = cache.cacheArticleResult(url, { content: '<p>After</p>' });
+        assert.equal((await promptly(cache.getCachedArticle(url))).content, '<p>Before</p>');
+        assert.deepEqual(await db.getMany(['smartClusters', 'smartClusterVersion']), { smartClusters: old, smartClusterVersion: 'old' });
+        await promptly(writerQueued.promise);
+        release.resolve();
+        assert.equal(await promptly(writing), true);
+        await promptly(stillStaging.promise);
+        assert.equal((await cache.getCachedArticle(url)).content, '<p>After</p>');
+        assert.deepEqual(await db.getMany(['smartClusters', 'smartClusterVersion']), { smartClusters: old, smartClusterVersion: 'old' });
+        const reader = new DatabaseSync(path.join(root, 'database_state/reader.sqlite'), { readOnly: true });
+        try {
+            const persisted = reader.prepare("SELECT json FROM cache_files WHERE path LIKE 'article_cache/%.json'").get();
+            assert.equal(JSON.parse(persisted.json).result.content, '<p>After</p>');
+        } finally { reader.close(); }
+    } finally { release.resolve(); finish.resolve(); await publish; }
+    assert.ok(actions.indexOf('cachePut') < actions.lastIndexOf('stageSmartRows'));
+    assert.deepEqual(await db.getMany(['smartClusters', 'smartClusterVersion']), { smartClusters: next, smartClusterVersion: 'next' });
+    assert.deepEqual(await db.findArticles('smartClusters', { links: [next[0].link] }), [next[0]]);
+    assert.ok(!(await db.keys()).some(key => key.startsWith('$smart-generation:')));
+    await db.putSmartPrefilter(5, ['[{"id":"a"},{"id":"b"}]']);
+    assert.deepEqual(await db.get('smartTopPrefilterState', { type: 'json', chunked: 'records' }),
+        { filterVersion: 5, records: [{ id: 'a' }, { id: 'b' }] });
+    assert.deepEqual(await db.get('smartTopPrefilterState', { type: 'json' }),
+        { filterVersion: 5, records: [{ id: 'a' }, { id: 'b' }] });
+});
+
+for (const scenario of ['repair', 'persistent repair', 'replacement']) {
+    test(`staged Smart publication handles ${scenario} between batches`, async t => {
+        const wrapper = i => 'https://news.google.com/read/' + Buffer.from(`AU_yqL-stage-${i}`).toString('base64url');
+        const destination = i => `https://example.com/repaired/${i}`;
+        const old = Array.from({ length: 4 }, (_, i) => ({ link: wrapper(i), title: 'Previous headline',
+            feedUrl: 'https://news.google.com/rss/search?q=site%3Aexample.com' }));
+        const next = [...old.map(article => ({ ...article, title: 'New headline' })),
+            ...Array.from({ length: 125 }, (_, i) => ({ link: `https://example.com/article/${i}` }))];
+        const replacement = [{ link: 'https://example.com/newer-snapshot' }];
+        const { root, open } = await fixture(t, { feeds: '[]', articles: '[]',
+            smartRawArticles: JSON.stringify(old) });
+        const db = open();
+        await db.get('smartRawArticles');
+        const postMessage = Worker.prototype.postMessage;
+        const attempts = new Set(), writes = [], actions = [];
+        t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+            actions.push(message.action);
+            if (message.action === 'stageSmartRows' && !attempts.has(message.args.id)) {
+                const attempt = attempts.size;
+                attempts.add(message.args.id);
+                let write;
+                if (scenario === 'replacement') write = db.put('smartRawArticles', JSON.stringify(replacement));
+                else if (attempt === 0 || scenario === 'persistent repair') {
+                    write = db.repairGoogleNewsUrls({
+                        [wrapper(attempt)]: { resolvedUrl: destination(attempt), source: 'batchexecute' }
+                    });
+                }
+                if (write) {
+                    writes.push(write);
+                    void write.catch(() => {});
+                }
+            }
+            return postMessage.call(this, message, transfer);
+        });
+
+        const json = JSON.stringify(next);
+        const publish = db.putJsonParts('smartRawArticles', [json.slice(0, 100), json.slice(100)]);
+        if (scenario === 'repair') await publish;
+        else await assert.rejects(publish, { code: 'SQLITE_SNAPSHOT_CHANGED' });
+        await Promise.all(writes);
+        assert.equal(attempts.size, { repair: 2, 'persistent repair': 4, replacement: 1 }[scenario]);
+        const writeAction = scenario === 'replacement' ? 'begin' : 'repairGoogleNewsUrls';
+        const stagingActions = actions.filter(action => action === 'stageSmartRows' || action === writeAction);
+        assert.deepEqual(stagingActions.slice(0, 3), ['stageSmartRows', writeAction, 'stageSmartRows']);
+        const stored = await db.get('smartRawArticles', { type: 'json' });
+        if (scenario === 'replacement') assert.deepEqual(stored, replacement);
+        else {
+            assert.equal(stored.length, scenario === 'repair' ? next.length : old.length);
+            for (let i = 0; i < old.length; i++) {
+                assert.equal(stored[i].title, scenario === 'repair' ? 'New headline' : 'Previous headline');
+                const repaired = scenario === 'persistent repair' || i === 0;
+                assert.equal(stored[i].link, repaired ? destination(i) : wrapper(i));
+                assert.equal(stored[i].originalLink, repaired ? wrapper(i) : undefined);
+            }
+        }
+        const sqlite = new DatabaseSync(path.join(root, 'database_state/reader.sqlite'), { readOnly: true });
+        try {
+            const orphans = sqlite.prepare(`SELECT name FROM collections WHERE name LIKE '$smart-generation:%'
+                AND name NOT IN (SELECT storage FROM smart_collection_heads)
+                UNION SELECT collection FROM articles WHERE collection LIKE '$smart-generation:%'
+                AND collection NOT IN (SELECT storage FROM smart_collection_heads)`);
+            for (let checks = 0; checks < 100 && orphans.get(); checks++) await delay(25);
+            assert.deepEqual(orphans.all(), []);
+        } finally { sqlite.close(); }
+    });
+}
+
+test('legacy worker opens preserve schema 1 and the new writer migrates it idempotently', async t => {
+    const { root, open } = await fixture(t);
+    const filename = path.join(root, 'database_state/reader.sqlite');
+    const settings = { filterVersion: 3, records: [{ id: 'older' }] };
+    const legacyAccess = openSqlite(filename);
+    try {
+        const repo = createRepository(legacyAccess);
+        repo.write('smartTopPrefilterState', JSON.stringify(settings));
+        legacyAccess.prepare('INSERT INTO storage_meta VALUES (?, ?)').run('migration_complete', '{}');
+        assert.equal(legacyAccess.prepare('PRAGMA user_version').get().user_version, 1);
+        assert.equal(legacyAccess.prepare("SELECT name FROM sqlite_schema WHERE name='smart_collection_heads'").get(), undefined);
+        const { value } = legacyAccess.prepare("SELECT value FROM metadata_entries WHERE collection='smartTopPrefilterState' AND row_key='records'").get();
+        assert.deepEqual(JSON.parse(value), settings.records);
+    } finally { legacyAccess.close(); }
+    const first = open();
+    assert.deepEqual(await first.get('smartTopPrefilterState', { type: 'json', chunked: 'records' }), settings);
+    await first.putSmartPrefilter(4, ['[{"id":"newer"}]']);
+    const maintenanceConnection = openSqlite(filename);
+    try {
+        assert.equal(maintenanceConnection.prepare('PRAGMA user_version').get().user_version, 2);
+        assert.equal(maintenanceConnection.prepare('PRAGMA quick_check').get().quick_check, 'ok');
+    } finally { maintenanceConnection.close(); }
+    assert.deepEqual(await open().get('smartTopPrefilterState', { type: 'json', chunked: 'records' }),
+        { filterVersion: 4, records: [{ id: 'newer' }] });
+});
+
+test('legacy and versioned filter writes share the current SQLite list and reject destructive payloads', async t => {
+    const keywords = Array.from({ length: 42 }, (_, i) => `keyword ${i}`);
+    const { open } = await fixture(t, { feeds: '[]', articles: '[]', blockedArticleKeywords: JSON.stringify(keywords) });
+    const db = open(), routes = new Map();
+    registerContentFilterRoutes({ env: { RSS_DATA: db }, app: {
+        get() {}, post: (route, ...handlers) => routes.set(route, handlers.at(-1))
+    } });
+    const request = async (route, body) => {
+        const reply = { status: 200 };
+        const response = { status(code) { reply.status = code; return response; }, json(value) { reply.value = value; } };
+        await routes.get(route)({ body }, response);
+        return reply;
+    };
+    const legacy = '/api/content-filter-settings', delta = `${legacy}/changes/v1`;
+    const replacement = ['legacy edit', ...keywords.slice(1)];
+    assert.deepEqual((await request(legacy, { keywords: replacement })).value.keywords, replacement);
+    assert.equal((await request(legacy, { add: ['unexpected'] })).status, 400);
+    assert.equal((await request(legacy, { keywords: [] })).status, 409);
+    assert.equal((await request(legacy, { keywords: replacement.slice(0, 5) })).status, 409);
+    assert.equal((await request(delta, { remove: replacement })).status, 409);
+    assert.deepEqual(await db.get('blockedArticleKeywords', { type: 'json' }), replacement);
+    const response = await request(delta, { add: ['new reader'], remove: ['legacy edit'] });
+    assert.equal(response.value.version, 1);
+    assert.deepEqual(await db.get('blockedArticleKeywords', { type: 'json' }), [...keywords.slice(1), 'new reader']);
+});
+
 test('a held Smart snapshot keeps ordered members and lets interactive reads and writes finish', async t => {
     const rows = Array.from({ length: 1100 }, (_, i) => ({
         link: `https://example.test/${i}`, title: `"🪁 ${i},"`,
@@ -229,9 +415,11 @@ test('a held Smart snapshot keeps ordered members and lets interactive reads and
         }
         return postMessage.call(this, message, ...args);
     });
-    const read = db.get('smartClusters', { type: 'json', chunked: true });
+    const read = db.get('smartClusters', { type: 'json', shared: true });
+    let joinedRead;
     try {
         await promptly(firstBatch.promise);
+        joinedRead = db.get('smartClusters', { type: 'json', shared: true });
         assert.equal(await promptly(db.get('articles', { type: 'json', shared: true })), cachedArticles);
         const combined = await promptly(db.getMany(['articles', 'savedStates'], { shared: true }));
         assert.equal(combined.articles, cachedArticles);
@@ -246,7 +434,63 @@ test('a held Smart snapshot keeps ordered members and lets interactive reads and
         await read;
     }
     assert.equal(JSON.stringify(await read), json);
-    assert.deepEqual(await db.get('smartClusters', { type: 'json', chunked: true }), [{ link: 'after' }]);
+    assert.equal(await joinedRead, await read, 'concurrent shared reads join the same stream');
+    assert.deepEqual(await db.get('smartClusters', { type: 'json', shared: true }), [{ link: 'after' }]);
+});
+
+test('shared Smart streams retry preflight revisions that changed before the stream transaction', async t => {
+    const { root } = await fixture(t, { feeds: '[]', articles: '[]', smartClusters: '[{"link":"old"}]' });
+    const client = createSqliteClient({ root, filename: path.join(root, 'database_state/reader.sqlite') });
+    t.after(() => client.api.close());
+    const { api: db } = client;
+    // Establish the reader lanes before timing the revision-race gate.
+    await db.get('smartClusters');
+    const posted = Promise.withResolvers();
+    let release, streamedBatches = 0;
+    const workerPost = Worker.prototype.postMessage;
+    const portPost = MessagePort.prototype.postMessage;
+    t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+        if (!release && message.action === 'get' && message.args.key === 'smartClusters' && message.args.batchPort) {
+            release = () => workerPost.call(this, message, transfer);
+            posted.resolve();
+            return;
+        }
+        return workerPost.call(this, message, transfer);
+    });
+    t.mock.method(MessagePort.prototype, 'postMessage', function (message, ...args) {
+        if (message === null) streamedBatches++;
+        return portPost.call(this, message, ...args);
+    });
+    const get = () => db.get('smartClusters', { type: 'json', shared: true });
+    const first = get();
+    let second;
+    try {
+        await promptly(posted.promise);
+        await db.put('smartClusters', '[{"link":"new"}]');
+        second = get();
+    } finally { release?.(); }
+    assert.deepEqual(await first, [{ link: 'new' }]);
+    assert.equal(await first, await second);
+    assert.equal(streamedBatches, 1, 'only the actual revision sends any rows');
+});
+
+test('Smart stream retries stop when every preflight revision changes', async t => {
+    const { root } = await fixture(t, { feeds: '[]', articles: '[]', smartClusters: '[{"link":"old"}]' });
+    const client = createSqliteClient({ root, filename: path.join(root, 'database_state/reader.sqlite') });
+    t.after(() => client.api.close());
+    const post = Worker.prototype.postMessage;
+    let attempts = 0;
+    t.mock.method(Worker.prototype, 'postMessage', function (message, transfer) {
+        if (message.action === 'get' && message.args.key === 'smartClusters' && message.args.batchPort) {
+            attempts++;
+            message.args.revision = -1;
+        }
+        return post.call(this, message, transfer);
+    });
+    await assert.rejects(client.api.get('smartClusters', { type: 'json', shared: true }), {
+        code: 'SQLITE_SNAPSHOT_CHANGED', message: /smartClusters.*all 4 read attempts/
+    });
+    assert.equal(attempts, 4);
 });
 
 test('a crashed reader rejects its request and recovers without restarting the writer', async t => {
@@ -480,9 +724,9 @@ test('a toggle applies after the queued publication and preserves its alias and 
         app: { get() {}, post(path, _auth, handler) { if (path === '/api/toggle') toggle = handler; } },
         env: { RSS_DATA: {
             ...db,
-            updateMany(...args) {
+            applyArticleState(...args) {
                 routeStarted.resolve();
-                return db.updateMany(...args);
+                return db.applyArticleState(...args);
             },
             put(...args) {
                 routeStarted.resolve();
@@ -799,4 +1043,43 @@ test('Board archives update individual posts, preserve snapshots and support ver
     });
     assert.deepEqual(JSON.parse(await fs.readFile(path.join(root,relative),'utf8')),archive);
     assert.equal(JSON.parse(await fs.readFile(path.join(root,'database_state/backend.json'),'utf8')).backend,'json');
+});
+
+test('row-level actions preserve positions, serialize concurrent changes and survive reopen', async t => {
+    const a = 'https://example.test/a', b = 'https://example.test/b', c = 'https://example.test/c';
+    const { root, open } = await fixture(t, { feeds: '[]', articles: '[]',
+        readStates: JSON.stringify([a, b]), savedStates: JSON.stringify([a, b]), boardStates: JSON.stringify([a, b]),
+        blockedArticleKeywords: '["first"]', recentReadAt: '{}' });
+    const db = open();
+    await Promise.all([
+        db.applyArticleState({ list: 'readStates', links: [a], forceAdd: true }),
+        db.applyArticleState({ list: 'savedStates', links: [c], forceAdd: true }),
+        db.applyArticleState({ list: 'boardStates', links: [c], forceAdd: true }),
+        db.applyArticleState({ list: 'hiddenStates', links: [a, b], forceAdd: true, batch: true }),
+        db.changeBlockedKeywords({ add: ['Novel'] }),
+        db.changeBlockedKeywords({ add: ['third'] }),
+        db.bumpRecentRead(a, 30),
+        db.bumpRecentRead(a, 10)
+    ]);
+    await db.applyArticleState({ list: 'readStates', links: [a], forceRemove: true, batch: true });
+    await db.applyArticleState({ list: 'hiddenStates', links: [a], forceRemove: true });
+    await db.changeBlockedKeywords({ remove: ['first'] });
+    await db.close();
+    const reopened = open();
+    const state = await reopened.getMany(['readStates', 'savedStates', 'boardStates', 'hiddenStates',
+        'blockedArticleKeywords', 'recentReadAt']);
+    assert.deepEqual(state, { readStates: [b], savedStates: [b, a, c], boardStates: [b, a, c], hiddenStates: [b],
+        blockedArticleKeywords: ['novel', 'third'], recentReadAt: { [a]: 30 } });
+    const sqlite = new DatabaseSync(path.join(root, 'database_state/reader.sqlite'), { readOnly: true });
+    try {
+        assert.equal(sqlite.prepare("SELECT position FROM reading_states WHERE collection='readStates' AND link=?").get(b).position, 1);
+    } finally { sqlite.close(); }
+    await reopened.patchChildEntries('cacheIdentityLedger', {}, {
+        expectedDigests: { boardStates: (await reopened.get('boardStates', { fingerprint: true })).digest },
+        maps: { userPreferences: { boardFolderMappings: { [c]: 'Work' } }, cacheMembers: { 'member-id': { url: c } } },
+        arrays: { boardStates: [b, c] }, foreground: true
+    });
+    assert.deepEqual(await reopened.getEntries('userPreferences', ['boardFolderMappings']), { boardFolderMappings: { [c]: 'Work' } });
+    assert.deepEqual(await reopened.get('boardStates', { type: 'json' }), [b, c]);
+    assert.deepEqual(await reopened.getEntries('cacheMembers', ['member-id']), { 'member-id': { url: c } });
 });

@@ -34,10 +34,10 @@ async function captureLegacy(root,directory) {
     return files;
 }
 
-async function ensureSqliteUnlocked({root,filename}) {
+async function ensureSqliteUnlocked({root,filename,smartGenerations}) {
     const marker=path.join(root,'database_state','sqlite-cutover.json');
     if(await exists(filename)) {
-        const db=openSqlite(filename);try{
+        const db=openSqlite(filename,{smartGenerations});try{
             if(!db.prepare("SELECT value FROM storage_meta WHERE name='migration_complete'").get())throw Error('Incomplete SQLite migration');
         }catch(error){db.close();throw error;}
         if(!await exists(marker))await atomicJson(marker,{filename,completedAt:Date.now(),recoveredMarker:true});
@@ -54,7 +54,7 @@ async function ensureSqliteUnlocked({root,filename}) {
     await atomicJson(path.join(directory,'sources.json'),sources);
     await fs.mkdir(path.dirname(filename),{recursive:true,mode:0o700});
     const stage=filename+'.migration-'+id;
-    const db=openSqlite(stage),repository=createRepository(db);
+    const db=openSqlite(stage,{smartGenerations}),repository=createRepository(db);
     // Import touches several indexes repeatedly. A bounded 64 MiB import cache
     // avoids dirty-page churn; normal writer connections retain the 32 MiB cap.
     db.exec('PRAGMA cache_size=-65536');
@@ -69,6 +69,7 @@ async function ensureSqliteUnlocked({root,filename}) {
             let count=0;
             if(info.shape!=='scalar')for(const entry of repository.entries(key)){
                 const comparable=CHILD_FIELDS[key]?.has(entry.key)&&entry.value&&typeof entry.value==='object'
+                    &&repository.info(`$${key}.${entry.key}`)
                     ? {$sqliteCollection:`$${key}.${entry.key}`} : entry.value;
                 if(hash(JSON.stringify(comparable))!==entry.digest)throw Error(`Migration content mismatch: ${key}/${entry.key}`);
                 count++;
@@ -89,7 +90,7 @@ async function ensureSqliteUnlocked({root,filename}) {
     await fs.rename(stage,filename);await syncDirectory(path.dirname(filename));
     await atomicJson(path.join(directory,'validation.json'),report);
     await atomicJson(marker,{filename,id,completedAt:report.completedAt,sourceBackup:legacy});
-    return openSqlite(filename);
+    return openSqlite(filename,{smartGenerations});
 }
 
 export async function ensureSqlite(options) {

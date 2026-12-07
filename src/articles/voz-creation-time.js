@@ -19,12 +19,16 @@ export function vozThreadCreationTime(url, result) {
 // the cache owner's page/safety/retention checks without normalizing post HTML.
 export function createCachedThreadCreationLookup({ filename, stat = fs.stat, readCached }) {
     const dates = new Map();
-    return async url => {
+    return async (url, prefetched) => {
         if (!isVozThreadUrl(url)) return null;
         const firstPage = vozCreationTimeUrl(url);
         const file = filename(firstPage);
         try {
-            const metadata = await stat(file);
+            const metadata = prefetched?.has(file) ? prefetched.get(file) : await stat(file);
+            if (!metadata) {
+                dates.delete(file);
+                return null;
+            }
             const fingerprint = `${metadata.mtimeMs}:${metadata.ctimeMs}:${metadata.size}`;
             const prior = dates.get(file);
             if (prior?.fingerprint === fingerprint && !prior.sourceDeleted) return prior.date;

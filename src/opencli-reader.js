@@ -11,6 +11,7 @@ import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createOpenCliVerificationPage, openVerificationTab } from './browser/opencli-verification-tab.js';
+import { isVozThreadUrl } from './voz-thread-state.js';
 
 import {
     isVerificationPage, readWithHumanVerification, isPublisherHttpChallenge as isOpenCliBrowserFetchChallenge,
@@ -741,7 +742,7 @@ async function attemptOpenCliBrowserFetch(state, url) {
     const details = describeOpenCliFetchAttempt(result, error);
     end?.({ ...traceError(error), outcome: details.usable ? 'ok' : 'error',
         status: details.status || error?.status, challenge: details.challenge || isPublisherVerification(error),
-        bytes: details.length });
+        bytes: details.length, finalUrl: isVozThreadUrl(url) ? result?.finalUrl : undefined });
     if (details.challenge || isPublisherVerification(error)) publisherVerificationRecords.record(url, 'opencli-fetch');
     return { result, error, details };
 }

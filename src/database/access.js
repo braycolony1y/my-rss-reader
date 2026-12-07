@@ -8,7 +8,16 @@ import {CHILD_FIELDS} from './sqlite/codec.js';
 // persistence, locking and recovery; callers still receive the original API types.
 export function createDatabaseAccess({state,withDbLock,_loadDBFromDisk,_jsonParsedCache,_parseStoredArray,_backupFeeds,_persistToDisk,STATE_KEYS}) {
     const select = (value, ids) => Object.fromEntries(ids.filter(id => Object.hasOwn(value, id)).map(id => [id, value[id]]));
+    const storiesListeners = new Set();
+    const storiesInputs = new Set(['smartClusters', 'smartRawArticles', 'smartClusterVersion']);
+    function notifyChanged(keys) {
+        if (keys.some(key => storiesInputs.has(key))) for (const listener of storiesListeners) listener();
+    }
     return {
+            onStoriesSourceChanged(listener) {
+                storiesListeners.add(listener);
+                return () => storiesListeners.delete(listener);
+            },
             get: async (key, opts) => {
                 if (!state.value) {
                     await withDbLock(async () => {
@@ -18,7 +27,7 @@ export function createDatabaseAccess({state,withDbLock,_loadDBFromDisk,_jsonPars
                 let val = state.value[key];
                 if (!val) return null;
                 if (opts?.fingerprint) return serializedRankingInput(val);
-                if (opts && opts.type === 'json' && isSerializedValue(val)) {
+                if (opts?.type === 'json' && key !== 'smartClusterVersion' && isSerializedValue(val)) {
                     const cached = measureDatabaseRead(key,'lookup',()=>_jsonParsedCache.get(key, val));
                     if (cached) return opts.shared ? cached.parsed : measureDatabaseRead(key,'clone',()=>structuredClone(cached.parsed));
                     const decoded = measureDatabaseRead(key,'decode',()=>decodeStoredValue(val));
@@ -97,9 +106,10 @@ export function createDatabaseAccess({state,withDbLock,_loadDBFromDisk,_jsonPars
                     state.value = previous; // rollback on failure
                     throw err;
                 }
+                notifyChanged([key]);
                 }, {keys:[key],bytes:storedByteLength(value)});
             },
             ...createDatabaseBatchWriter({state, withDbLock, _loadDBFromDisk,
-                _jsonParsedCache, _parseStoredArray, _backupFeeds, _persistToDisk})
+                _jsonParsedCache, _parseStoredArray, _backupFeeds, _persistToDisk, notifyChanged})
     };
 }

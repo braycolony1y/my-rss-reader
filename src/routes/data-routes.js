@@ -1,13 +1,22 @@
+import { articlesByLinks } from '../database/article-lookups.js';
 import { readMany } from '../database/read-many.js';
 import { feedPageKey, selectFeedPage, registerFeedPagePost } from '../feeds/page-selection.js';
-import { hydratePersonalArticles } from '../feeds/personal-articles.js';
+import { createPersonalArticleHydrator, hydratePersonalArticles as hydrateSubset, wantedBase } from '../feeds/personal-articles.js';
 import { canonicalIdentity } from '../board/thread-model.js';
 import { isGoogleNewsArticleUrl } from '../articles/search-destination.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { normalizeBlockedKeywordEntries, articleContentFilterMatches } from '../filters/content-filter.js';
 import { NormalizedSet, NormalizedMap, mapWithConcurrency, hasArticleState, getArticleState } from '../utils/article-utils.js';
-import { cleanStoredCluster, calculateHotness } from '../../smart-news.js';
+import { createFilteredFeedSnapshot, createForumViews } from '../feeds/tab-view-cache.js';
+import { createYielder } from '../utils/yield-budget.js';
 
+const EMPTY_ARRAY = Object.freeze([]);
+const EMPTY_OBJECT = Object.freeze({});
+const PERSONAL_LISTS = { recent: 'readStates', saved: 'savedStates', board: 'boardStates', hidden: 'hiddenStates' };
+const TAB_KEYS = ['feeds', 'articles', 'readStates', 'savedStates', 'boardStates', 'hiddenStates',
+    'categoryOrder', 'blockedArticleKeywords', 'smartClusterVersion'];
+const TAB_READ_OPTIONS = { shared: true, feedView: true };
+const FORUM_FILTER_TYPES = new Set(['hot_today', 'hot_week', 'views_today', 'views_week']);
 const STORIES_FILTER_TYPES = new Set(['smart', 'stories', 'top', 'classic']);
 
 export function registerDataRoutes({
@@ -16,14 +25,132 @@ export function registerDataRoutes({
     env,
     prepareArticleForClient,
     prepareArticlesForClient = articles => mapWithConcurrency(articles, 6, article => prepareArticleForClient(article)),
-    presentation,
     progress = { activeForegroundRequests: 0 },
 } = {}) {
-    let visibleSnapshot;
-    let visibleKeywordSignature;
-    let visibleSnapshotArticles;
-    let unreadSnapshot;
-    let forumSnapshot;
+    const visibleFeed = createFilteredFeedSnapshot();
+    const forumView = createForumViews();
+    const hydratePersonalArticles = createPersonalArticleHydrator(env?.RSS_DATA);
+    const sets = new WeakMap();
+    function stateSet(states) {
+        if (!sets.has(states)) sets.set(states, new NormalizedSet(states));
+        return sets.get(states);
+    }
+    let unreadSnapshot, hiddenSnapshot, folderSnapshot, sortedBoard;
+    async function countUnread(articles, read, hidden, previous) {
+        const update = previous?.articles === articles;
+        const old = update && await previous.result;
+        const counts = old ? { total: old.total, feeds: { ...old.feeds }, categories: { ...old.categories } }
+            : { feeds: {}, categories: {}, total: 0 };
+        const unread = (article, read, hidden) => !hasArticleState(read, article) && !hasArticleState(hidden, article);
+        const changed = new Set();
+        if (old) {
+            for (const [before, after] of [[previous.read, read], [previous.hidden, hidden]]) {
+                if (before === after) continue;
+                for (const key of before) if (!after.has(key)) changed.add(key);
+                for (const key of after) if (!before.has(key)) changed.add(key);
+            }
+        }
+        const yielder = createYielder({ budgetMs: 20 });
+        const candidates = old ? (changed.size ? wantedBase(articles, changed) : []) : articles;
+        for (const article of candidates) {
+            const before = old && unread(article, previous.read, previous.hidden);
+            const after = unread(article, read, hidden);
+            if (Boolean(before) !== after) {
+                const delta = after ? 1 : -1;
+                counts.total += delta;
+                const category = article.feedCategory || 'Others';
+                for (const [table, key] of [[counts.feeds, article.feedUrl], [counts.categories, category]]) {
+                    const count = (table[key] || 0) + delta;
+                    if (count) table[key] = count;
+                    else delete table[key];
+                }
+            }
+            const pause = yielder.maybeYield('countUnreadFeed');
+            if (pause) await pause;
+        }
+        return counts;
+    }
+    async function projectBase(values) {
+        const visibleArticles = await visibleFeed(values.articles || EMPTY_ARRAY, values.blockedArticleKeywords);
+        const readSet = stateSet(values.readStates || EMPTY_ARRAY);
+        const hiddenSet = stateSet(values.hiddenStates || EMPTY_ARRAY);
+        if (!unreadSnapshot || unreadSnapshot.articles !== visibleArticles ||
+            unreadSnapshot.read !== readSet || unreadSnapshot.hidden !== hiddenSet) {
+            unreadSnapshot = { articles: visibleArticles, read: readSet, hidden: hiddenSet,
+                result: countUnread(visibleArticles, readSet, hiddenSet, unreadSnapshot) };
+        }
+        return { visibleArticles, readSet, hiddenSet, unreadCounts: await unreadSnapshot.result };
+    }
+    async function folderMappings(preferences) {
+        if (!preferences && env.RSS_DATA.collectionRevisions) {
+            const [revision] = await env.RSS_DATA.collectionRevisions(['userPreferences']);
+            if (!folderSnapshot || folderSnapshot.key !== revision) {
+                const result = env.RSS_DATA.getEntries('userPreferences', ['boardFolderMappings'])
+                    .then(prefs => buildFolders(prefs.boardFolderMappings))
+                    .catch(error => {
+                        if (folderSnapshot?.result === result) folderSnapshot = undefined;
+                        throw error;
+                    });
+                folderSnapshot = { key: revision, result };
+            }
+            return folderSnapshot.result;
+        }
+        const mappings = preferences?.boardFolderMappings;
+        if (!folderSnapshot || folderSnapshot.key !== mappings) {
+            folderSnapshot = { key: mappings, result: buildFolders(mappings) };
+        }
+        return folderSnapshot.result;
+    }
+    function buildFolders(mappings) {
+        return new Map(Object.entries(mappings || {}).map(([url, folder]) => [canonicalIdentity(url), folder]));
+    }
+
+    async function inBoardFolder(articles, preferences, filterValue) {
+        if (!filterValue) return articles;
+        const folders = await folderMappings(preferences);
+        return articles.filter(article => {
+            const folder = folders.get(canonicalIdentity(article));
+            if (folder) return folder === filterValue;
+            return isGoogleNewsArticleUrl(article.originalLink) && folders.get(canonicalIdentity(article.originalLink)) === filterValue;
+        });
+    }
+
+    // An SSE change can pin an article outside another device's loaded page.
+    // Look up just those links so it can patch the open personal list.
+    app.post('/api/data/state-cards', authMiddleware, async (req, res) => {
+        const { filterType, links, filterValue, hideRead } = req.body || {};
+        const list = Object.hasOwn(PERSONAL_LISTS, filterType) && PERSONAL_LISTS[filterType];
+        if (!list || !Array.isArray(links) || links.length > 25
+            || links.some(link => typeof link !== 'string' || link.length > 4096)) {
+            return res.status(400).json({ error: 'Invalid state card request' });
+        }
+        const db = env.RSS_DATA;
+        const keys = new Set([list, 'hiddenStates', 'blockedArticleKeywords']);
+        if (hideRead) keys.add('readStates');
+        if (filterType === 'recent') keys.add('recentReadAt');
+        if (filterType === 'board' && filterValue && !db.getEntries) keys.add('userPreferences');
+        const values = await readMany(db, [...keys], { shared: true });
+        const wanted = new NormalizedSet(links);
+        const active = stateSet(values[list] || EMPTY_ARRAY);
+        const blocked = normalizeBlockedKeywordEntries(values.blockedArticleKeywords);
+        const articleIsBlocked = article => articleContentFilterMatches(article, blocked);
+        const base = (await articlesByLinks(db, 'articles', wanted, { normalized: true, includeOriginalLink: true }))
+            .filter(article => !articleIsBlocked(article));
+        let articles = filterType === 'hidden' ? base
+            : await hydrateSubset({ db, articles: base, wanted, filterType, articleIsBlocked });
+        const hidden = stateSet(values.hiddenStates || EMPTY_ARRAY);
+        const read = stateSet(values.readStates || EMPTY_ARRAY);
+        articles = articles.filter(article => hasArticleState(wanted, article) && hasArticleState(active, article)
+            && !articleIsBlocked(article) && (filterType === 'hidden' || !hasArticleState(hidden, article))
+            && (!hideRead || filterType === 'recent' || filterType === 'hidden' || !hasArticleState(read, article)));
+        if (filterType === 'board') articles = await inBoardFolder(deduplicateBoardArticles(articles), values.userPreferences, filterValue);
+        if (filterType === 'recent') {
+            const timeline = new NormalizedMap(Object.entries(values.recentReadAt || EMPTY_OBJECT));
+            articles = articles.filter(article => (Number(getArticleState(timeline, article)) || Date.parse(article.pubDate))
+                > Date.now() - 7 * 24 * 60 * 60 * 1000);
+        }
+        res.json({ articles: await prepareArticlesForClient(articles, { batchMetadata: true }) });
+    });
 
     app.get('/api/data', authMiddleware, registerFeedPagePost(app, authMiddleware, async (req, res) => {
         progress.activeForegroundRequests++;
@@ -34,209 +161,54 @@ export function registerDataRoutes({
         // or the view names below; they all open Stories.
         if (STORIES_FILTER_TYPES.has(String(filterType).toLowerCase())) return await serveSmartData(req, res);
 
-        // BACKEND_STREAMING_SIMPLE_VIEW_V1
-        //
-        // These snapshots are treated as immutable for the lifetime of this
-        // request. Reuse the parsed global values rather than structuredClone()
-        // every array/object on every tab click.
-        const values=await readMany(env.RSS_DATA,['feeds','articles','readStates','savedStates','boardStates',
-            'hiddenStates','recentReadAt','categoryOrder','userPreferences','blockedArticleKeywords'],{shared:true});
-        const feeds=values.feeds||[],allArticles=values.articles||[],readStates=values.readStates||[],
-            savedStates=values.savedStates||[],boardStates=values.boardStates||[],hiddenStates=values.hiddenStates||[],
-            recentReadAt=values.recentReadAt||{},categoryOrder=values.categoryOrder||[],userPreferences=values.userPreferences||{},
-            blockedKeywords=values.blockedArticleKeywords||[];
-        const loadedAt = performance.now();
-        const blockedKeywordEntries = normalizeBlockedKeywordEntries(blockedKeywords);
-        const articleIsBlocked = article => articleContentFilterMatches(article, blockedKeywordEntries);
-        // The database replaces immutable article snapshots on updates. Reuse
-        // keyword filtering across tab clicks, but refresh on either input change.
-        const keywordSignature = JSON.stringify(blockedKeywordEntries);
-        if (visibleSnapshot !== allArticles || visibleKeywordSignature !== keywordSignature) {
-            visibleSnapshotArticles = allArticles.filter(article => !articleIsBlocked(article));
-            visibleSnapshot = allArticles;
-            visibleKeywordSignature = keywordSignature;
-        }
-        const visibleArticles = visibleSnapshotArticles;
-
-        const readSet = new NormalizedSet(readStates);
-        const savedSet = new NormalizedSet(savedStates);
-        const boardSet = new NormalizedSet(boardStates);
-        const hiddenSet = new NormalizedSet(hiddenStates);
-
-        // Build ordering indexes only for the views that actually use them.
-        // category/feed requests do not need these O(n) Maps.
-        const readIndex =
-            filterType === 'recent'
-                ? new NormalizedMap(
-                    readStates.map((link, i) => [link, i])
-                )
-                : null;
-
-        const recentReadIndex =
-            filterType === 'recent'
-                ? new NormalizedMap(Object.entries(recentReadAt))
-                : null;
-
-        const savedIndex =
-            filterType === 'saved'
-                ? new NormalizedMap(
-                    savedStates.map((link, i) => [link, i])
-                )
-                : null;
-
-        const boardIndex =
-            filterType === 'board'
-                ? new NormalizedMap(
-                    boardStates.map((link, i) => [link, i])
-                )
-                : null;
-
-        const hiddenIndex =
-            filterType === 'hidden'
-                ? new NormalizedMap(
-                    hiddenStates.map((link, i) => [link, i])
-                )
-                : null;
-
-        if (!unreadSnapshot || unreadSnapshot.articles !== visibleArticles ||
-            unreadSnapshot.read !== readStates || unreadSnapshot.hidden !== hiddenStates) {
-            const counts = { feeds: {}, categories: {}, total: 0 };
-            for (const article of visibleArticles) {
-                if (hasArticleState(readSet, article) || hasArticleState(hiddenSet, article)) continue;
-                counts.total++;
-                counts.feeds[article.feedUrl] = (counts.feeds[article.feedUrl] || 0) + 1;
-                const category = article.feedCategory || 'Others';
-                counts.categories[category] = (counts.categories[category] || 0) + 1;
-            }
-            unreadSnapshot = { articles: visibleArticles, read: readStates, hidden: hiddenStates, counts };
-        }
-        const unreadCounts = unreadSnapshot.counts;
-
-        const filterValue = req.query.filterValue || '';
-        const hideRead = req.query.hideRead === 'true';
         const lean = req.query.lean === '1';
+        const filterValue = req.query.filterValue || '';
+        const keys = [...TAB_KEYS];
+        if (!lean || filterType === 'recent') keys.push('recentReadAt');
+        if (!lean || (filterType === 'board' && filterValue && !env.RSS_DATA.getEntries)) keys.push('userPreferences');
+        const values = await readMany(env.RSS_DATA, keys, TAB_READ_OPTIONS);
+        const { feeds, readStates, savedStates, boardStates,
+            hiddenStates, recentReadAt, categoryOrder, userPreferences, blockedArticleKeywords,
+            smartClusterVersion } = values;
+        const loadedAt = performance.now();
+        const { visibleArticles, readSet, hiddenSet, unreadCounts } = await projectBase(values);
+        const savedSet = stateSet(savedStates || EMPTY_ARRAY);
+        const boardSet = stateSet(boardStates || EMPTY_ARRAY);
+        const timeline = recentReadAt || EMPTY_OBJECT;
+
+        const hideRead = req.query.hideRead === 'true';
         const searchQuery = req.query.searchQuery ? req.query.searchQuery.toLowerCase() : '';
 
-        // category/feed preserve the ordering already present in visibleArticles.
-        // They therefore do not need a complete filtered array before slicing
-        // one page. We can stream through the in-memory snapshot and stop as
-        // soon as page + 1 qualifying article has been found.
-        const simpleStreamingView =
-            filterType === 'category'
-            || filterType === 'feed';
-
+        const simpleStreamingView = filterType === 'category' || filterType === 'feed';
+        const orderedFeedView = simpleStreamingView || filterType === 'today';
+        const forum = FORUM_FILTER_TYPES.has(filterType);
         let filteredArticles = visibleArticles;
-
-        let smartClusterVersion = await env.RSS_DATA.get('smartClusterVersion') || '';
-        if (filterType === 'smart') {
-            const requestedVersion = req.query.smartVersion || '';
-            let smartClusters = [];
-            if (requestedVersion && presentation._smartClustersHistory[requestedVersion]) {
-                smartClusters = presentation._smartClustersHistory[requestedVersion];
-                smartClusterVersion = requestedVersion;
-            } else {
-                smartClusters = await env.RSS_DATA.get('smartClusters', { type: 'json', shared: true }) || [];
-                smartClusters = smartClusters.map(article => cleanStoredCluster(article));
-                if (smartClusterVersion) {
-                    presentation._smartClustersHistory[smartClusterVersion] = smartClusters;
-
-                    for (const key of Object.keys(presentation._smartClustersHistory)) {
-                        if (
-                            /_progressive_/.test(String(key)) &&
-                            key !== smartClusterVersion
-                        ) {
-                            delete presentation._smartClustersHistory[key];
-                        }
-                    }
-
-                    const staleKeys = Object.keys(presentation._smartClustersHistory)
-                        .filter(key => key !== smartClusterVersion);
-
-                    while (
-                        Object.keys(presentation._smartClustersHistory).length > 2 &&
-                        staleKeys.length
-                    ) {
-                        delete presentation._smartClustersHistory[staleKeys.shift()];
-                    }
-                }
+        if (filterType === 'hidden') {
+            if (hiddenSnapshot?.articles !== visibleArticles || hiddenSnapshot.hidden !== hiddenSet) {
+                const index = new NormalizedMap((hiddenStates || []).map((link, i) => [link, i]));
+                hiddenSnapshot = { articles: visibleArticles, hidden: hiddenSet,
+                    result: visibleArticles.filter(article => hasArticleState(hiddenSet, article))
+                        .sort((a, b) => getArticleState(index, b) - getArticleState(index, a)) };
             }
-            filteredArticles = smartClusters
-                .map(article => {
-                    const cleaned = cleanStoredCluster(article);
-                    // Recalculate hotness live using the current formula
-                    const allArticles = [cleaned, ...(Array.isArray(cleaned.relatedArticles) ? cleaned.relatedArticles : [])];
-                    cleaned.hotness = calculateHotness(allArticles);
-                    return cleaned;
-                })
-                .filter(article => !hasArticleState(hiddenSet, article) && !articleIsBlocked(article));
-            if (filterValue === 'news') {
-                filteredArticles = filteredArticles.filter(article => ['news_vietnam', 'news_global'].includes(article.smartCategory));
-            } else if (filterValue === 'finance') {
-                filteredArticles = filteredArticles.filter(article => ['finance_vietnam', 'finance_global'].includes(article.smartCategory));
-            } else if (filterValue === 'tech') {
-                const isInvestingCom = (art) => {
-                    if (!art) return false;
-                    const text = [art.link, art.feedUrl, art.url, art.feedTitle, art.sourceName, art.source, ...(Array.isArray(art.sources) ? art.sources : [])]
-                        .filter(Boolean)
-                        .join(' ')
-                        .toLowerCase();
-                    return text.includes('investing.com');
-                };
-                filteredArticles = filteredArticles
-                    .filter(article => article.smartCategory === 'tech' && !isInvestingCom(article))
-                    .map(article => {
-                        if (!Array.isArray(article.relatedArticles) || !article.relatedArticles.length) return article;
-                        const cleanRelated = article.relatedArticles.filter(r => !isInvestingCom(r));
-                        if (cleanRelated.length === article.relatedArticles.length) return article;
-                        const sources = [...new Set([article.feedTitle, ...cleanRelated.map(r => r.feedTitle)].filter(Boolean))];
-                        return {
-                            ...article,
-                            relatedArticles: cleanRelated,
-                            clusterCount: cleanRelated.length + 1,
-                            sourceCount: sources.length,
-                            sources
-                        };
-                    });
-            } else if (filterValue) {
-                filteredArticles = filteredArticles.filter(article => article.smartCategory === filterValue);
-            }
-            if (hideRead) {
-                filteredArticles = filteredArticles.filter(article => !hasArticleState(readSet, article)).map(article => {
-                    if (!article.relatedArticles || !article.relatedArticles.length) return article;
-                    const unreadRelated = article.relatedArticles.filter(r => !hasArticleState(readSet, r));
-                    if (unreadRelated.length === article.relatedArticles.length) return article;
-                    const sources = [...new Set([article.feedTitle, ...unreadRelated.map(r => r.feedTitle)].filter(Boolean))];
-                    return {
-                        ...article,
-                        relatedArticles: unreadRelated,
-                        clusterCount: unreadRelated.length + 1,
-                        sourceCount: sources.length,
-                        sources
-                    };
+            filteredArticles = hiddenSnapshot.result;
+        } else if (forum) {
+            filteredArticles = forumView(visibleArticles, hiddenSet, filterType);
+        } else if (!orderedFeedView) {
+            if (filterType === 'recent' || filterType === 'saved' || filterType === 'board') {
+                const wanted = filterType === 'board' ? boardSet : filterType === 'saved' ? savedSet : readSet;
+                const entries = normalizeBlockedKeywordEntries(blockedArticleKeywords);
+                filteredArticles = await hydratePersonalArticles({
+                    articles: visibleArticles, wanted, filterType,
+                    keywordSignature: JSON.stringify(entries.map(entry => entry.normalized).sort()),
+                    articleIsBlocked: article => articleContentFilterMatches(article, entries)
                 });
             }
-            filteredArticles.sort((a, b) =>
-                (b.hotness || 0) - (a.hotness || 0) ||
-                (b.sourceWeight || 1) - (a.sourceWeight || 1) ||
-                (new Date(b.pubDate || 0).getTime()) - (new Date(a.pubDate || 0).getTime())
-            );
-        } else if (filterType === 'hidden') {
-            filteredArticles = filteredArticles.filter(a => hasArticleState(hiddenSet, a))
-                .sort((a, b) => getArticleState(hiddenIndex, b) - getArticleState(hiddenIndex, a));
-        } else {
-            if (['recent', 'saved', 'board'].includes(filterType)) {
-                const wanted = filterType === 'board'
-                    ? boardSet
-                    : filterType === 'saved'
-                        ? savedSet
-                        : readSet;
-                filteredArticles = await hydratePersonalArticles({db:env.RSS_DATA,articles:filteredArticles,wanted,filterType,articleIsBlocked});
-            }
-
-            if (!simpleStreamingView) filteredArticles = filteredArticles.filter(a => !hasArticleState(hiddenSet, a));
+            if (filterType !== 'board' && hiddenSet.size) filteredArticles = filteredArticles.filter(article => !hasArticleState(hiddenSet, article));
             if (filterType === 'recent') {
                 const oneWeekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
-                const hasRecentTimeline = Object.keys(recentReadAt).length > 0;
+                const readIndex = new NormalizedMap((readStates || []).map((link, i) => [link, i]));
+                const recentReadIndex = new NormalizedMap(Object.entries(timeline));
+                const hasRecentTimeline = recentReadIndex.size > 0;
                 filteredArticles = filteredArticles
                     .filter(a => {
                         if (!hasArticleState(readSet, a)) return false;
@@ -256,131 +228,33 @@ export function registerDataRoutes({
                         return Number(getArticleState(readIndex, b) || 0) - Number(getArticleState(readIndex, a) || 0);
                     });
             } else if (filterType === 'saved') {
+                const savedIndex = new NormalizedMap((savedStates || []).map((link, i) => [link, i]));
                 filteredArticles = filteredArticles.filter(a => hasArticleState(savedSet, a));
                 if (hideRead) filteredArticles = filteredArticles.filter(a => !hasArticleState(readSet, a));
                 filteredArticles.sort((a, b) => getArticleState(savedIndex, b) - getArticleState(savedIndex, a));
             } else if (filterType === 'board') {
-                filteredArticles = deduplicateBoardArticles(filteredArticles.filter(a => hasArticleState(boardSet, a)));
-                if (filterValue) {
-                    const mappings = userPreferences.boardFolderMappings || {};
-                    const folders = new Map(Object.entries(mappings).map(([url, folder]) => [canonicalIdentity(url), folder]));
-                    filteredArticles = filteredArticles.filter(article => {
-                        const folder = folders.get(canonicalIdentity(article));
-                        if (folder) return folder === filterValue;
-                        return isGoogleNewsArticleUrl(article.originalLink) && folders.get(canonicalIdentity(article.originalLink)) === filterValue;
-                    });
+                if (sortedBoard?.input !== filteredArticles || sortedBoard.hidden !== hiddenSet || sortedBoard.board !== boardSet) {
+                    const index = new NormalizedMap((boardStates || []).map((link, i) => [link, i]));
+                    sortedBoard = { input: filteredArticles, hidden: hiddenSet, board: boardSet,
+                        result: deduplicateBoardArticles(filteredArticles.filter(article =>
+                            !hasArticleState(hiddenSet, article) && hasArticleState(boardSet, article)))
+                            .sort((a, b) => getArticleState(index, b) - getArticleState(index, a)) };
                 }
+                filteredArticles = sortedBoard.result;
+                filteredArticles = await inBoardFolder(filteredArticles, userPreferences, filterValue);
                 if (hideRead) filteredArticles = filteredArticles.filter(a => !hasArticleState(readSet, a));
-                filteredArticles.sort((a, b) => getArticleState(boardIndex, b) - getArticleState(boardIndex, a));
-            } else if (filterType === 'category') {
-                // Fast path below performs this predicate while streaming
-                // directly into the requested page.
-                if (!simpleStreamingView) {
-                    filteredArticles = filteredArticles.filter(
-                        a =>
-                            a.feedCategory === filterValue
-                            || (
-                                filterValue === 'Others'
-                                && !a.feedCategory
-                            )
-                    );
-                }
-            } else if (filterType === 'feed') {
-                // Fast path below performs this predicate while streaming
-                // directly into the requested page.
-                if (!simpleStreamingView) {
-                    filteredArticles = filteredArticles.filter(
-                        a => a.feedUrl === filterValue
-                    );
-                }
-            } else if (filterType === 'hot_today' || filterType === 'hot_week' || filterType === 'views_today' || filterType === 'views_week') {
-                // Use Vietnam timezone (UTC+7) for date comparison since Voz is a Vietnamese forum
-                const VN_OFFSET = 7 * 60 * 60 * 1000;
-                const nowVN = new Date(Date.now() + VN_OFFSET);
-
-                const isTodayVN = (dateStr) => {
-                    if (!dateStr) return false;
-                    const d = new Date(new Date(dateStr).getTime() + VN_OFFSET);
-                    return d.getUTCDate() === nowVN.getUTCDate() && d.getUTCMonth() === nowVN.getUTCMonth() && d.getUTCFullYear() === nowVN.getUTCFullYear();
-                };
-                const isThisWeekVN = (dateStr) => {
-                    if (!dateStr) return false;
-                    const d = new Date(dateStr);
-                    return (Date.now() - d.getTime()) <= 7 * 24 * 60 * 60 * 1000;
-                };
-
-                const isTimeMatch = (filterType.includes('today')) ? isTodayVN : isThisWeekVN;
-
-                // Sort by the relevant stat
-                const sortFn = filterType.includes('views')
-                    ? (a, b) => (b.viewCount || 0) - (a.viewCount || 0) || (b.replyCount || 0) - (a.replyCount || 0)
-                    : (a, b) => (b.replyCount || 0) - (a.replyCount || 0) || (b.viewCount || 0) - (a.viewCount || 0);
-
-                // O(1) lookup sets for hidden/sticky exclusion
-                const stickyIds = new Set(['.1216621/', '.641432/', '.617079/']);
-                const isStickyLink = (link) => { for (const id of stickyIds) if (link.includes(id)) return true; return false; };
-
-                // Forum membership depends only on the immutable article snapshot.
-                // Keep time windows and hidden-state filtering live on every request.
-                if (forumSnapshot?.articles !== allArticles) {
-                    const diemBao = [], chuyenTro = [];
-                    for (const article of allArticles) {
-                        if (!article.feedUrl || isStickyLink(article.link)) continue;
-                        if (article.feedUrl.includes('diem-bao.33')) diemBao.push(article);
-                        else if (article.feedUrl.includes('chuyen-tro-linh-tinh-tm.17')) chuyenTro.push(article);
-                    }
-                    forumSnapshot = { articles: allArticles, diemBao, chuyenTro };
-                }
-                const diemBaoPool = forumSnapshot.diemBao.filter(a => !hasArticleState(hiddenSet, a));
-                const chuyenTroPool = forumSnapshot.chuyenTro.filter(a => !hasArticleState(hiddenSet, a));
-
-                // Helper to guarantee exactly 5 articles from a pre-filtered pool
-                const getTop5 = (pool) => {
-                    // Tier 1: Strict match for requested time window (Today or This Week)
-                    let tier1 = pool.filter(a => a.createDate && isTimeMatch(a.createDate));
-                    tier1.sort(sortFn);
-                    if (tier1.length >= 5) return tier1.slice(0, 5);
-
-                    // Tier 2 Fallback: Match This Week
-                    let chosenLinks = new Set(tier1.map(a => a.link));
-                    let tier2 = pool.filter(a => !chosenLinks.has(a.link) && (!a.createDate || isThisWeekVN(a.createDate)));
-                    tier2.sort(sortFn);
-                    let combined = [...tier1, ...tier2];
-                    if (combined.length >= 5) return combined.slice(0, 5);
-
-                    // Tier 3 Guaranteed Fill: Take ANY available non-sticky threads to guarantee 5 slots
-                    chosenLinks = new Set(combined.map(a => a.link));
-                    let tier3 = pool.filter(a => !chosenLinks.has(a.link));
-                    tier3.sort(sortFn);
-                    return [...combined, ...tier3].slice(0, 5);
-                };
-
-                filteredArticles = [...getTop5(diemBaoPool), ...getTop5(chuyenTroPool)];
-                filteredArticles.sort(sortFn);
             }
-
-            if (
-                !simpleStreamingView
-                && hideRead
-                && filterType !== 'recent'
-                && !filterType.startsWith('hot_')
-                && !filterType.startsWith('views_')
-            ) {
-                filteredArticles = filteredArticles.filter(
-                    a => !hasArticleState(readSet, a)
-                );
+            if (hideRead && filterType !== 'recent' && filterType !== 'saved' && filterType !== 'board') {
+                filteredArticles = filteredArticles.filter(article => !hasArticleState(readSet, article));
             }
         }
 
-        if (!simpleStreamingView && searchQuery) {
+        if (!orderedFeedView && searchQuery) {
             const matchesSearch = value => String(value || '').toLowerCase().includes(searchQuery);
             filteredArticles = filteredArticles.filter(a =>
                 matchesSearch(a.title) ||
                 matchesSearch(a.feedTitle) ||
-                matchesSearch(a.content) ||
-                (filterType === 'smart' && Array.isArray(a.relatedArticles) && a.relatedArticles.some(related =>
-                    matchesSearch(related.title) || matchesSearch(related.feedTitle)
-                ))
+                matchesSearch(a.content)
             );
         }
 
@@ -392,8 +266,9 @@ export function registerDataRoutes({
         let pageSourceArticles;
         let hasMore = false;
 
-        if (simpleStreamingView) {
-            const selection = selectFeedPage({ articles: visibleArticles, query: req.query,
+        if (orderedFeedView) {
+            const query = simpleStreamingView ? req.query : { ...req.query, filterType, feedPageMode: undefined };
+            const selection = selectFeedPage({ articles: visibleArticles, query,
                 body: req.body, hiddenSet, readSet, page, limit });
             pageSourceArticles = selection.articles;
             hasMore = selection.hasMore;
@@ -409,7 +284,7 @@ export function registerDataRoutes({
 
         const filteredAt = performance.now();
 
-        const preparedArticles = await prepareArticlesForClient(pageSourceArticles);
+        const preparedArticles = await prepareArticlesForClient(pageSourceArticles, { batchMetadata: true });
         const paginatedArticles = simpleStreamingView && req.query.feedPageMode === 'unseen'
             ? preparedArticles.map((article, index) => ({ ...article, feedPageKey: feedPageKey(pageSourceArticles[index]) }))
             : preparedArticles;
@@ -420,28 +295,34 @@ export function registerDataRoutes({
             + `filter;dur=${(filteredAt - loadedAt).toFixed(1)}, `
             + `cards;dur=${(performance.now() - filteredAt).toFixed(1)}`
         );
+        if (req.query.cardsOnly === '1') return res.json({ articles: paginatedArticles, hasMore, currentPage: page });
         res.json({
-            feeds,
+            feeds: feeds || EMPTY_ARRAY,
             articles: paginatedArticles,
-            readStates,
-            savedStates,
-            boardStates,
-            hiddenStates,
+            readStates: readStates || EMPTY_ARRAY,
+            savedStates: savedStates || EMPTY_ARRAY,
+            boardStates: boardStates || EMPTY_ARRAY,
+            hiddenStates: hiddenStates || EMPTY_ARRAY,
             // lean=1: the client already holds these (about 85% of a Read Later
             // payload); it keeps its copy when the fields are absent.
-            ...(lean ? {} : { recentReadAt, userPreferences }),
-            categoryOrder,
+            ...(lean ? {} : { recentReadAt: timeline, userPreferences: userPreferences || EMPTY_OBJECT }),
+            categoryOrder: categoryOrder || EMPTY_ARRAY,
             hasMore,
             currentPage: page,
             feedPageMode: simpleStreamingView && req.query.feedPageMode === 'unseen' ? 'unseen' : undefined,
             unreadCounts,
-            smartClusterVersion
+            smartClusterVersion: smartClusterVersion || ''
         });
         } finally {
             progress.activeForegroundRequests = Math.max(0, progress.activeForegroundRequests - 1);
         }
     }));
 
+    return {
+        async warm() {
+            await projectBase(await readMany(env.RSS_DATA, [...TAB_KEYS, 'recentReadAt', 'userPreferences'], TAB_READ_OPTIONS));
+        }
+    };
 }
 
 export function deduplicateBoardArticles(articles) {

@@ -3,9 +3,15 @@ import { withoutPending } from './identity-ledger.js';
 export function createMembershipReconciler({ locked, get, db, ledger, now, identity, isCache, canonicalUrl, protectedIds, updateRetention }) {
     async function reconcileMembership() {
         return locked(async () => {
-            const prefs = await get('userPreferences', {});
-            const board = new Set((await get('boardStates', [])).map(identity));
-            const members = await get('cacheMembers', {});
+            const rowPatches = Boolean(db.applyArticleState && db.getEntries);
+            const [prefs, pinned, members] = await Promise.all([
+                rowPatches ? db.getEntries('userPreferences', ['boardFolderMappings', 'boardFolders']) : get('userPreferences', {}),
+                get('boardStates', []),
+                rowPatches ? db.get('cacheMembers', { type: 'json', feed: true }).then(value => value || {}) : get('cacheMembers', {})
+            ]);
+            const board = new Set(pinned.map(identity));
+            const previous = rowPatches && new Map(Object.entries(members).map(([id, member]) => [id, JSON.stringify(member)]));
+            let foldersChanged = false;
             const dismissals = Object.create(null);
             const time = now();
 
@@ -16,6 +22,7 @@ export function createMembershipReconciler({ locked, get, db, ledger, now, ident
             const mapped = new Set(Object.keys(prefs.boardFolderMappings).map(identity));
             for (const [id, member] of Object.entries(members)) {
                 if (member.in_cache && board.has(id) && !mapped.has(id)) {
+                    foldersChanged = true;
                     prefs.boardFolderMappings[member.url] = 'cache';
                     prefs.boardFolders = [...new Set([...(prefs.boardFolders || []), 'cache'])];
                 }
@@ -61,15 +68,22 @@ export function createMembershipReconciler({ locked, get, db, ledger, now, ident
                 if (entry?.pending) articles[id] = withoutPending(entry);
             }
             const expired = await ledger.expired(time);
+            const memberChanges = rowPatches && Object.fromEntries(Object.entries(members)
+                .filter(([id, member]) => previous.get(id) !== JSON.stringify(member)));
             await ledger.write({
                 articles,
                 dismissals,
                 removeDismissals: expired.filter(id => !Object.hasOwn(dismissals, id)),
                 initializedAt: !known && dismissed.length ? time : undefined,
-                writes: {
+                ...(rowPatches ? {
+                    maps: {
+                        ...(foldersChanged && { userPreferences: { boardFolderMappings: prefs.boardFolderMappings, boardFolders: prefs.boardFolders } }),
+                        ...(Object.keys(memberChanges).length && { cacheMembers: memberChanges })
+                    }
+                } : { writes: {
                     cacheMembers: JSON.stringify(members),
                     userPreferences: JSON.stringify(prefs)
-                }
+                } })
             });
             return members;
         });

@@ -6,10 +6,12 @@ const ReaderFeedsContentFilter = {
                 contentFilterSettingsOpen: false,
                 blockedKeywords: [],
                 blockedKeywordsDraft: [],
+                contentFilterDraftBase: [],
                 savingContentFilter: false,
                 contentFilterLoaded: false,
                 contentFilterLoading: false,
                 contentFilterLoadPromise: null,
+                keywordCardsNeedReconcile: false,
                 contentFilterError: '',
                 contentFilterPreview: [],
                 contentFilterPreviewTotal: 0,
@@ -26,15 +28,20 @@ const ReaderFeedsContentFilter = {
                     this.contentFilterLoading = true;
                     this.contentFilterError = '';
                     const draftBeforeLoad = JSON.stringify(this.blockedKeywordsDraft);
+                    const keywordsBeforeLoad = this.blockedKeywords;
                     this.contentFilterLoadPromise = (async () => {
                         try {
                             const response = await fetch('/api/content-filter-settings', { cache: 'no-store' });
                             if (!response.ok) throw new Error('Could not load saved filters. Reopen Content filters to retry.');
                             const data = await response.json();
-                            this.blockedKeywords = this.normalizeKeywordList(data.keywords || []);
+                            if (!Array.isArray(data.keywords)) throw Error('Could not load saved filters.');
+                            if (this.blockedKeywords === keywordsBeforeLoad) {
+                                this.applyFeedbackKeywordList(data.keywords, data.revision);
+                            }
                             this.contentFilterLoaded = true;
                             if (!this.contentFilterSettingsOpen || JSON.stringify(this.blockedKeywordsDraft) === draftBeforeLoad) {
                                 this.blockedKeywordsDraft = [...this.blockedKeywords];
+                                this.contentFilterDraftBase = [...this.blockedKeywords];
                             }
                         } catch (error) {
                             this.contentFilterError = error.message;
@@ -46,8 +53,45 @@ const ReaderFeedsContentFilter = {
                     return this.contentFilterLoadPromise;
                 },
 
+                async reconcileKeywordCards() {
+                    if (!this.contentFilterLoaded) return;
+                    this.keywordCardsNeedReconcile = this.isLoadingArticles || this.isLoadingMore;
+                    if (this.keywordCardsNeedReconcile) return;
+                    const generation = this.articleRequestGeneration;
+                    const currentPage = this.currentPage;
+                    const page = this.isMobile ? currentPage : 1;
+                    const keywords = this.blockedKeywords;
+                    const context = ReaderListPublication.snapshotContext(this);
+                    const params = new URLSearchParams({
+                        page: String(page), limit: this.isMobile ? '15' : '40', filterType: this.selectedFilterType,
+                        filterValue: this.selectedFilterValue || '', hideRead: this.hideRead,
+                        searchQuery: this.searchQuery || '', lean: '1', cardsOnly: '1'
+                    });
+                    if (this.selectedFilterType === 'smart') params.set('smartRegion', this.smartRegion);
+                    try {
+                        const response = await fetch(`/api/data?${params}`, { cache: 'no-store' });
+                        if (!response.ok) return;
+                        const result = await response.json();
+                        if (!Array.isArray(result.articles) || result.rankingStale || result.viewReset ||
+                            this.currentPage !== currentPage || this.isLoadingMore ||
+                            this.articleRequestGeneration !== generation || this.blockedKeywords !== keywords ||
+                            ReaderListPublication.snapshotContext(this) !== context) return;
+                        let cards = result.articles;
+                        if (!this.isMobile && currentPage > 1) {
+                            const identity = article => article.clusterId || article.link;
+                            const leading = new Set(cards.map(identity));
+                            cards = [...cards, ...this.articles.filter(article => !leading.has(identity(article)))];
+                        } else this.hasMore = Boolean(result.hasMore);
+                        this.articles = ReaderListPublication.reconcile(this.articles, cards);
+                        ReaderListPublication.commit(this);
+                    } catch {
+                        // The next page request will include the restored articles.
+                    }
+                },
+
                 openContentFilterSettings() {
                     this.blockedKeywordsDraft = [...this.blockedKeywords];
+                    this.contentFilterDraftBase = [...this.blockedKeywords];
                     this.contentFilterSettingsOpen = true;
                     this.mobileSidebarOpen = false;
                     if (!this.contentFilterLoaded) void this.fetchContentFilterSettings();
@@ -128,15 +172,7 @@ const ReaderFeedsContentFilter = {
 
                     input.value = '';
 
-                    /*
-                     * User finished entering the phrase:
-                     * select/highlight it and immediately preview it.
-                     */
-                    this.scheduleContentFilterPreview(
-                        value
-                    );
-
-                    this.fetchContentFilterPreview();
+                    this.scheduleContentFilterPreview(value);
                 },
 
                 editContentFilterKeyword(index, input) {
@@ -163,19 +199,7 @@ const ReaderFeedsContentFilter = {
                             this.blockedKeywordsDraft
                         );
 
-                    if (value) {
-                        /*
-                         * Editing finished. Select the edited phrase and
-                         * automatically update its affected-article preview.
-                         */
-                        this.scheduleContentFilterPreview(
-                            value
-                        );
-
-                        this.fetchContentFilterPreview();
-                    } else {
-                        this.scheduleContentFilterPreview();
-                    }
+                    this.scheduleContentFilterPreview(value);
                 },
 
                 removeContentFilterKeyword(index) {
@@ -258,19 +282,12 @@ const ReaderFeedsContentFilter = {
                     clearTimeout(this.contentFilterPreviewDebounce);
                     this.contentFilterPreviewRequest++;
                     try {
-                        const response = await fetch('/api/content-filter-settings', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ keywords }),
-                            keepalive: true
-                        });
-                        if (!response.ok) throw new Error('Could not save filters. Your changes are still here; please retry.');
-                        const data = await response.json();
-                        this.blockedKeywords = this.normalizeKeywordList(data.keywords);
+                        const base = this.contentFilterDraftBase;
+                        const add = keywords.filter(keyword => !base.includes(keyword));
+                        const remove = base.filter(keyword => !keywords.includes(keyword));
+                        if (add.length || remove.length) await this.changeContentFilterKeywords({ add, remove });
                         this.blockedKeywordsDraft = [...this.blockedKeywords];
                         this.contentFilterSettingsOpen = false;
-                        this.feedbackHiddenKeywords = [];
-                        void this.fetchData(false, false, this.selectedFilterType !== 'smart');
                     } catch (error) {
                         this.contentFilterError = error.message;
                         this.contentFilterSettingsOpen = true;

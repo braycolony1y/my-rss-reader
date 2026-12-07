@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { createArticleCache } from '../src/articles/cache.js';
 import { createArticlePresentation } from '../src/articles/presentation.js';
+import { createDatabaseAccess } from '../src/database/access.js';
+import { createParsedCache } from '../src/database/parsed-cache.js';
+import { createStoriesRanking } from '../src/ranking/story-ranking-service.js';
 import { createArticleFetchPolicy } from '../src/articles/fetch-policy.js';
 import { registerDataRoutes } from '../src/routes/data-routes.js';
 import { fnv1a } from '../src/utils/article-utils.js';
@@ -114,19 +117,31 @@ test('tab filtering reuses immutable articles but updates for keywords, snapshot
     assert.equal((await request()).articles.length, 1);
 });
 
-test('Smart exposes fresh raw headlines before clustering and refreshes on a new raw snapshot', async () => {
+test('Smart exposes fresh raw headlines and refreshes after a JSON raw-only write', async t => {
     const article = (id, date) => ({ link: `https://example.com/${id}`, title: id, pubDate: date, smartCategory: 'tech', image });
     const old = article('old', new Date(Date.now() - 3 * 86400000).toISOString());
     const fresh = article('fresh', new Date().toISOString());
     const state = { smartClusters: [old], smartRawArticles: [old, fresh], smartClusterVersion: 'old-version', userPreferences: { smartTabModes: { tech: 'classic' } } };
-    const presentation = createArticlePresentation({generateBriefing:async()=>{throw Error("offline list fixture")}, env: { RSS_DATA: { get: async key => state[key] } } });
+    const db = createDatabaseAccess({
+        state: { value: state }, withDbLock: operation => operation(), _persistToDisk: async () => {},
+        _jsonParsedCache: createParsedCache(), STATE_KEYS: new Set(),
+        _parseStoredArray: (snapshot, key) => typeof snapshot[key] === 'string' ? JSON.parse(snapshot[key]) : snapshot[key]
+    });
+    let built = Promise.withResolvers();
+    const vectors = { get: () => null };
+    const storiesRanking = createStoriesRanking({ db, vectors, quietMs: 0, minIntervalMs: 0, onBuilt: builtResult => built.resolve(builtResult) });
+    t.after(() => storiesRanking.close());
+    const presentation = createArticlePresentation({ env: { RSS_DATA: db }, storiesRanking });
     const request = async () => {
         let result;
         await presentation.serveSmartData({ query: { filterValue: 'tech' } }, { setHeader() {}, json(data) { result = data; } });
         return result.articles.map(a => a.title);
     };
+    await presentation.startStoriesRanking();
     assert.deepEqual(await request(), ['fresh', 'old']);
-    state.smartRawArticles = [fresh, article('newest', new Date().toISOString())];
+    built = Promise.withResolvers();
+    await db.put('smartRawArticles', JSON.stringify([fresh, article('newest', new Date().toISOString())]));
+    await built.promise;
     assert.deepEqual(new Set(await request()), new Set(['fresh', 'newest', 'old']));
 });
 
@@ -148,25 +163,34 @@ test('fresh headlines without cached thumbnails retain publisher image discovery
     assert.equal(article.image, '/api/og-image?url=https%3A%2F%2Fexample.com%2Fstory');
 });
 
-test('unchanged Classic navigation reuses ranking and invalidates on a fresh raw snapshot or filter change', async () => {
+test('unchanged Classic navigation reuses ranking and invalidates on a fresh raw snapshot or filter change', async t => {
     let contentReads = 0;
     const cluster = {clusterId: 'one', isCluster: true, link: 'https://example.com/one', title: 'Central bank cuts interest rates',
         smartCategory: 'news_global', pubDate: new Date().toISOString(), image,
         get content() {contentReads++; return 'The central bank approved a national interest rate cut.';}};
     const state = {smartClusters: [cluster], smartRawArticles: [], smartClusterVersion: 'v1', hiddenStates: [], readStates: []};
-    const presentation = createArticlePresentation({generateBriefing:async()=>{throw Error("offline list fixture")},env: {RSS_DATA: {get: async key => state[key]}}});
+    let changed, built = Promise.withResolvers();
+    const db = { get: async key => state[key], onStoriesSourceChanged(listener) { changed = listener; } };
+    const storiesRanking = createStoriesRanking({ db, vectors: { get: () => null }, quietMs: 0, minIntervalMs: 0,
+        onBuilt: result => built.resolve(result) });
+    t.after(() => storiesRanking.close());
+    const presentation = createArticlePresentation({ env: { RSS_DATA: db }, storiesRanking });
     const request = async query => {
         let result;
         await presentation.serveSmartData({query: {filterValue: 'news_global', smartMode: 'classic', ...query}},
             {setHeader() {}, json(value) {result = value;}});
         return result;
     };
+    await presentation.startStoriesRanking();
     const initial = await request();
     const firstReads = contentReads;
     const second = await request();
     assert.equal(second.articles[0].ranking.score, initial.articles[0].ranking.score);
     assert.equal(contentReads, firstReads, 'unchanged navigation must not reread story bodies for ranking');
+    built = Promise.withResolvers();
     state.smartRawArticles = [{...cluster, clusterId: undefined, link: 'https://example.com/new', title: 'Earthquake forces city evacuation'}];
+    changed();
+    await built.promise;
     assert.equal((await request()).articles.length, 2);
     state.hiddenStates = [cluster.link];
     assert.deepEqual((await request()).articles.map(a => a.link), ['https://example.com/new']);

@@ -68,4 +68,4 @@ export const classicRankingMode = () =>
   String(process.env.CLASSIC_RANKING || '').trim().toLowerCase() === 'legacy' ? 'legacy' : 'stories';
 
 /** Longest a Classic request waits for e5 vectors to load from the cache before ranking without them. */
-export const vectorWaitMs = () => num('RANKING_VECTOR_WAIT_MS', 3000, 0, 30000);
+export const vectorWaitMs = (fallback = 3000) => num('RANKING_VECTOR_WAIT_MS', fallback, 0, 60000);

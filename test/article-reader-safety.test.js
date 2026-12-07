@@ -5,6 +5,7 @@ import { readServerSource } from './helpers/server-source.js';
 import { registerArticleRoutes } from '../src/routes/article-routes.js';
 import { createArticleCache } from '../src/articles/cache.js';
 import { createArticleTracer, traceEvent } from '../src/diagnostics/article-trace.js';
+import { markUnavailableSmartSources } from '../src/ranking/story-views.js';
 import { once } from 'node:events';
 import express from 'express';
 import test from 'node:test';
@@ -125,8 +126,16 @@ test('deleted VOZ pagination serves the exact cached page instead of page one', 
 });
 
 test('deleted articles stay in lists and keep the reader open with an unavailable notice', () => {
-    assert.match(server, /function markUnavailableSmartSources\(article, unavailableSet\)/);
-    assert.match(server, /relatedArticles: article\.relatedArticles\.map\(annotate\)/);
+    const lead = { link: 'https://news.example/lead', title: 'Lead article' };
+    const related = { link: 'https://news.example/related', title: 'Related article' };
+    const visible = { link: 'https://news.example/visible', title: 'Available article' };
+    const story = { ...lead, relatedArticles: [related, visible] };
+    const unavailable = new Set([lead.link, related.link]);
+    assert.deepEqual(markUnavailableSmartSources(story, unavailable), {
+        ...lead, sourceDeleted: true, sourceDeletedHasCache: false,
+        relatedArticles: [{ ...related, sourceDeleted: true, sourceDeletedHasCache: false }, visible]
+    });
+    assert.equal(story.relatedArticles[0].sourceDeleted, undefined);
     const start = script.indexOf('applyOverlayArticleData(data, fallbackArticle');
     const end = script.indexOf('checkVozThreadPosition()', start);
     const body = script.slice(start, end);
@@ -321,7 +330,8 @@ test('fresh article and equivalent joiners respond while the traced cache write 
     assert.equal(fetches, 1);
     const variant = open(url, { requestId: 'variant', description: 'Different request options' });
     await variantStarted.promise;
-    await new Promise(resolve => setImmediate(resolve));
+    const variantBody = await (await variant).json();
+    assert.equal(variantBody.cached, true, variantBody.error);
     assert.equal(fetches, 1);
 
     writeGate.resolve();
@@ -336,8 +346,6 @@ test('fresh article and equivalent joiners respond while the traced cache write 
     assert.ok(queue.atMs >= trace.response.totalMs);
     assert.ok(write.atMs + write.durationMs >= queue.atMs);
     assert.equal((await cache.getCachedArticle(url)).content, content);
-    const variantBody = await (await variant).json();
-    assert.equal(variantBody.cached, true, variantBody.error);
     assert.equal(fetches, 1);
 });
 

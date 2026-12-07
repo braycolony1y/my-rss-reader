@@ -14,6 +14,7 @@ const ReaderFeedsList = {
                 isLoadingArticles: false,
                 loadingArticleStatus: '',
                 articleListError: '',
+                rankingPending: false,
                 articleRequestGeneration: 0,
                 unreadCounts: { feeds: {}, categories: {}, total: 0 },
 
@@ -24,7 +25,28 @@ const ReaderFeedsList = {
                 handleScroll(event) { return ReaderFeedPagination.handleScroll.call(this, event); },
 
                 get displayedArticles() {
-                    return this.articles;
+                    const keywords = this.effectiveBlockedKeywordTokens();
+                    const type = this.selectedFilterType;
+                    const state = { saved: 'savedStates', board: 'boardStates', recent: 'readStates', hidden: 'hiddenStates' }[type];
+                    const visible = this.articles.filter(article => {
+                        if (this.isSmartFeedbackHidden(article, keywords)) return false;
+                        if (type === 'board' ? !this.isOnBoard(article) : state && !this.hasArticleState(state, article)) return false;
+                        if (type === 'board' && this.selectedFilterValue && this.boardFolderFor(article) !== this.selectedFilterValue) return false;
+                        if (this.hideRead && type !== 'recent' && type !== 'hidden' && this.hasArticleState('readStates', article)) return false;
+                        return type === 'hidden' || !this.hasArticleState('hiddenStates', article);
+                    });
+                    if (type === 'recent') {
+                        const timestamp = article => Number(this.recentReadAt[this.normalizeStateLink(article.link)] ||
+                            this.recentReadAt[this.normalizeStateLink(article.originalLink)]) || 0;
+                        visible.sort((a, b) => timestamp(b) - timestamp(a));
+                    } else if (state) {
+                        const positions = new Map(this[state].map((link, index) => [this.normalizeStateLink(link), index]));
+                        const position = article => positions.get(this.normalizeStateLink(article.link)) ??
+                            positions.get(this.normalizeStateLink(article.originalLink)) ?? -1;
+                        visible.sort((a, b) => position(b) - position(a));
+                    }
+                    return type === 'smart' && keywords.length
+                        ? visible.map(article => ReaderSmartFeedback.projectStory(article, keywords)) : visible;
                 },
 
                 /* Alpine needs a key that is present and unique even when a

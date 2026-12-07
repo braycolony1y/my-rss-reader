@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import express from 'express';
 import { normalizeTraceUrl, parseReaderArticleUrl, redactTraceText } from '../src/diagnostics/article-url.js';
 import { BACKGROUND_TRACE_FILE, createArticleTracer, createTraceWriter, TRACE_FILE, currentArticleTrace, observeArticleWork,
-    traceBackgroundArticle, traceHttpStatus } from '../src/diagnostics/article-trace.js';
+    traceBackgroundArticle, traceEvent, traceHttpStatus } from '../src/diagnostics/article-trace.js';
 import { articleTraceMiddleware, registerArticleTiming } from '../src/diagnostics/article-http.js';
 import { authMiddleware } from '../src/middleware/auth.js';
 import { createArticleReaders } from '../src/articles/readers.js';
@@ -49,6 +49,7 @@ test('records timed spans, HTTP and background correlation without storing priva
         }), /HTTP 403/);
         const strategy = await observeArticleWork('strategy', { strategy: 'cloudflare' }, async () => {
             traceHttpStatus(200);
+            traceEvent('browser.page-fetch', { finalUrl: `${article}/?page=2&token=redirect-secret` });
             return 'html';
         });
         assert.equal(strategy, 'html');
@@ -63,6 +64,7 @@ test('records timed spans, HTTP and background correlation without storing priva
     assert.equal(logs.length, 2);
     assert.equal(records[0].parentTraceId, trace.id);
     assert.equal(records[0].foregroundTraceId, trace.id);
+    assert.equal(records[1].events.find(event => event.name === 'browser.page-fetch').finalUrl, `${article}/?page=2`);
     assert.equal(records[0].response.bytes, Buffer.byteLength('nội dung'));
     assert.equal(records[1].url, records[0].url);
     const attempts = records[1].events.filter(event => event.name === 'strategy');

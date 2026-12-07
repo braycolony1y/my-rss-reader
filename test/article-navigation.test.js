@@ -117,6 +117,120 @@ test('Reddit opens directly in a new tab on desktop, mobile and related-article 
     }
 });
 
+test('article body applies safe new-tab attributes to HTTP links from any source', t => {
+    const { app, context } = createReaderApp();
+    const { window } = new JSDOM(`
+        <a id="outside" href="https://publisher.example/">Outside the reader</a>
+        <div class="article-rendered-content">
+            <div class="voz-post-body">
+                <a id="post" href="https://voz.vn/t/thread.1303791/post-44533148">VOZ post</a>
+            </div>
+            <a id="publisher" href="http://publisher.example/story" target="_self" rel="nofollow OpEnEr">Publisher article</a>
+            <a id="protocol-relative" href="//publisher.example/story">Protocol-relative link</a>
+            <a id="relative" href="/story">Relative link</a>
+            <a id="fragment" href="#post">Jump to post</a>
+            <a id="email" href="mailto:editor@publisher.example">Email</a>
+        </div>`, { url: 'https://reader.example/#category/Forum' });
+    t.after(() => window.close());
+    context.document = window.document;
+    const root = window.document.querySelector('.article-rendered-content');
+    const attributes = id => {
+        const link = window.document.getElementById(id);
+        return [link.getAttribute('target'), link.getAttribute('rel')];
+    };
+
+    app.prepareArticleLinks(root);
+    app.prepareArticleLinks(root);
+
+    for (const id of ['post', 'protocol-relative', 'relative']) {
+        assert.deepEqual(attributes(id), ['_blank', 'noopener noreferrer']);
+    }
+    assert.deepEqual(attributes('publisher'), ['_blank', 'nofollow noopener noreferrer']);
+    for (const id of ['fragment', 'email', 'outside']) {
+        assert.deepEqual(attributes(id), [null, null]);
+    }
+});
+
+test('article body keeps related-card navigation and lets hyperlinks use native clicks', t => {
+    const { app, context } = createReaderApp();
+    const { window } = new JSDOM(`
+        <div class="article-rendered-content">
+            <div class="embedded-suggested-card">
+                <a id="related" href="https://publisher.example/related"><span>Related article</span></a>
+            </div>
+            <div class="bbCodeBlock--unfurl" data-url="https://publisher.example/preview">
+                <a id="link" href="https://publisher.example/story"><span>Publisher article</span></a>
+                <a id="fragment" class="styled-rel-card" href="#section">Jump to section</a>
+                <span id="preview">Preview</span>
+            </div>
+        </div>`, { url: 'https://reader.example/#category/Forum' });
+    t.after(() => window.close());
+    context.document = window.document;
+    const opened = [];
+    const related = [];
+    context.window.open = (...args) => opened.push(args);
+    app.openArticleOverlay = (article, options) => related.push([article.link, options.stack]);
+
+    let intercepted;
+    window.document.querySelector('.article-rendered-content').addEventListener('click', event => {
+        app.handleArticleClick(event);
+        intercepted = event.defaultPrevented;
+        event.preventDefault();
+    });
+    const click = (selector, options) => {
+        window.document.querySelector(selector).dispatchEvent(new window.MouseEvent('click', {
+            bubbles: true, cancelable: true, ...options
+        }));
+        return intercepted;
+    };
+
+    assert.equal(click('#related span'), true);
+    assert.equal(click('#related span', { ctrlKey: true }), false);
+    assert.deepEqual(related, [['https://publisher.example/related', true]]);
+    assert.equal(click('#link span'), false);
+    assert.equal(click('#link span', { metaKey: true }), false);
+    assert.equal(click('#fragment'), false);
+    assert.equal(click('#preview'), true);
+    assert.deepEqual(opened, [['https://publisher.example/preview', '_blank', 'noopener,noreferrer']]);
+});
+
+test('VOZ background refresh applies new-tab attributes without treating them as new posts', async t => {
+    const { app, context } = createReaderApp();
+    const url = 'https://voz.vn/t/thread.1303791';
+    const post = id => `<div class="voz-post" data-absolute-post-id="${id}"><a href="${url}/post-${id}">Reply</a></div>`;
+    const { window } = new JSDOM(
+        `<div id="overlay-scroll-container"><div class="article-rendered-content">${post(1)}</div></div>`,
+        { url: 'https://reader.example/#category/Forum' }
+    );
+    t.after(() => window.close());
+    context.document = window.document;
+    context.DOMParser = window.DOMParser;
+    const writes = [];
+    context.localStorage.setItem = (...args) => writes.push(args);
+    app.articleOverlayOpen = true;
+    app.overlayRequestId = 'live-thread';
+    app.overlayArticle = { link: url };
+    app.overlayPagination = { currentPage: 1, nextUrl: null };
+    app.boardFolderFor = () => null;
+    app.probeVozLiveContinuationFromTail = async () => null;
+    app.hydrateTwitterEmbeds = () => {};
+    const root = window.document.querySelector('.article-rendered-content');
+    app.prepareArticleLinks(root);
+
+    let freshContent = post(1);
+    app.fetchThreadPage = async () => ({ url, content: freshContent, pagination: app.overlayPagination });
+    await app.checkVozNewPostsInBackground(url);
+    assert.equal(writes.length, 0);
+    assert.equal(root.querySelector('a').target, '_blank');
+
+    freshContent += post(2);
+    await app.checkVozNewPostsInBackground(url);
+    const newLink = root.querySelector('[data-absolute-post-id="2"] a');
+    assert.equal(newLink.target, '_blank');
+    assert.equal(newLink.rel, 'noopener noreferrer');
+    assert.equal(writes.length, 1);
+});
+
 test('article permalink appends one encoded source URL to the active category', () => {
     const { app, location, historyCalls } = createReaderApp();
     const article = { link: 'https://voz.vn/t/example.1273480/unread' };

@@ -3,7 +3,7 @@ import { encodeStoredSnapshot, decodeStoredValue, isSerializedValue, sameStoredV
 // One transaction boundary for snapshot batches and short read-modify-write
 // updates. Updaters are synchronous; network work must finish before entry.
 export function createDatabaseBatchWriter({state, withDbLock, _loadDBFromDisk,
-    _jsonParsedCache, _parseStoredArray, _backupFeeds, _persistToDisk}) {
+    _jsonParsedCache, _parseStoredArray, _backupFeeds, _persistToDisk, notifyChanged}) {
     async function commit(keyValuePairs, options) {
         if (!state.value) state.value = await _loadDBFromDisk();
         keyValuePairs = Object.fromEntries(Object.entries(keyValuePairs).filter(
@@ -40,14 +40,16 @@ export function createDatabaseBatchWriter({state, withDbLock, _loadDBFromDisk,
             }
         }
 
+        const keys = Object.keys(keyValuePairs);
         try {
-            await _persistToDisk(next, previous, Object.keys(keyValuePairs), options);
+            await _persistToDisk(next, previous, keys, options);
             state.value = next;
-            for (const key of Object.keys(keyValuePairs)) _jsonParsedCache.invalidate(key, next[key]);
+            for (const key of keys) _jsonParsedCache.invalidate(key, next[key]);
         } catch (err) {
             state.value = previous; // rollback on failure
             throw err;
         }
+        notifyChanged?.(keys);
     }
     return {
         putMany(changes, options = {}) {

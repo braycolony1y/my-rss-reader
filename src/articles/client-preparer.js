@@ -11,8 +11,8 @@ import { isVozThreadUrl } from '../voz-thread-state.js';
 import { versionVozThumbnailUrl } from './voz-thumbnail.js';
 
 export function createClientArticlePreparer({ resolveGoogleNewsUrl, prefetchGoogleNewsCache, getLastKnownCachedArticle,
-    getLastKnownCachedArticleImage, getCachedThreadCreationTime = async () => null }) {
-    async function prepareArticleForClient(article, isSubItem = false, prefetchedCache) {
+    getLastKnownCachedArticleImage, prefetchCardMetadata, getCachedThreadCreationTime = async () => null }) {
+    async function prepareArticleForClient(article, isSubItem = false, prefetchedCache, cardMetadata) {
         const prepared = { ...article, title: normalizeArticleTitle(article.title) };
         prepared.link = normalizeArticleSourceUrl(prepared.link);
         if (prepared.originalLink) prepared.originalLink = normalizeArticleSourceUrl(prepared.originalLink);
@@ -70,7 +70,7 @@ export function createClientArticlePreparer({ resolveGoogleNewsUrl, prefetchGoog
             if (needsCachedImage && /^https?:\/\/(?:www\.)?(?:voz\.vn|tinhte\.vn)\//i.test(prepared.link)) {
                 prepared.image = `/api/og-image?url=${encodeURIComponent(prepared.link)}`;
             } else if (needsCachedImage && safeHttpUrl(prepared.link) && !isGoogleNewsArticleUrl(prepared.link)) {
-                const cachedImage = safeHttpUrl(await getLastKnownCachedArticleImage(prepared.link));
+                const cachedImage = safeHttpUrl(await getLastKnownCachedArticleImage(prepared.link, cardMetadata));
                 if (cachedImage
                     && !isInvalidImage(cachedImage)
                     && sourceHandler?.isInvalidFeedImage?.(cachedImage) !== true) {
@@ -82,7 +82,7 @@ export function createClientArticlePreparer({ resolveGoogleNewsUrl, prefetchGoog
         } catch (error) { }
 
         if (isVozThreadUrl(prepared.link) && !absoluteTimestamp(prepared.source_created_at) && !absoluteTimestamp(prepared.createDate)) {
-            prepared.createDate = await getCachedThreadCreationTime(prepared.link);
+            prepared.createDate = await getCachedThreadCreationTime(prepared.link, cardMetadata);
         }
 
         if (!prepared.originalLink) prepared.originalLink = prepared.link;
@@ -91,20 +91,23 @@ export function createClientArticlePreparer({ resolveGoogleNewsUrl, prefetchGoog
 
         if (Array.isArray(prepared.relatedArticles)) {
             prepared.relatedArticles = await mapWithConcurrency(prepared.relatedArticles, 4,
-                member => prepareArticleForClient(member, true, prefetchedCache));
+                member => prepareArticleForClient(member, true, prefetchedCache, cardMetadata));
         }
         return prepared;
     }
 
-    prepareArticleForClient.prepareList = async articles => {
+    prepareArticleForClient.prepareList = async (articles, { batchMetadata = false } = {}) => {
         const links = [];
         const collect = article => {
             links.push(article.link);
             if (Array.isArray(article.relatedArticles)) article.relatedArticles.forEach(collect);
         };
-        if (prefetchGoogleNewsCache) articles.forEach(collect);
-        const prefetchedCache = await prefetchGoogleNewsCache?.(links);
-        return mapWithConcurrency(articles, 6, article => prepareArticleForClient(article, false, prefetchedCache));
+        if (prefetchGoogleNewsCache || batchMetadata) articles.forEach(collect);
+        const [prefetchedCache, cardMetadata] = await Promise.all([
+            prefetchGoogleNewsCache?.(links),
+            batchMetadata ? prefetchCardMetadata?.(links) : undefined
+        ]);
+        return mapWithConcurrency(articles, 6, article => prepareArticleForClient(article, false, prefetchedCache, cardMetadata));
     };
     return prepareArticleForClient;
 }

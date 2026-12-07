@@ -60,7 +60,7 @@ test('full and paged cluster reads use one member query including empty member a
     const root=await directory(t),db=openSqlite(path.join(root,'reader.sqlite'));
     try{
         let childQueries=0;const prepare=db.prepare.bind(db);
-        db.prepare=sql=>{const statement=prepare(sql);return new Proxy(statement,{get(target,property){const value=Reflect.get(target,property);return typeof value==='function'?(...args)=>{if(['get','all','iterate'].includes(property)&&sql.includes('FROM cluster_members'))childQueries++;return value.apply(target,args);}:value;}});};
+        db.prepare=sql=>{const statement=prepare(sql);return new Proxy(statement,{get(target,property){const value=Reflect.get(target,property);return typeof value==='function'?(...args)=>{if(['get','all','iterate'].includes(property)&&/\b(?:FROM|JOIN)\s+cluster_members\b/.test(sql))childQueries++;return value.apply(target,args);}:value;}});};
         const repo=createRepository(db),clusters=Array.from({length:40},(_,i)=>({clusterId:String(i),link:'https://a/'+i,relatedArticles:i%2?[]:[{link:'https://member/'+i}]}));
         repo.write('smartClusters',JSON.stringify(clusters));childQueries=0;
         assert.deepEqual(JSON.parse(repo.read('smartClusters')),clusters);assert.equal(childQueries,1);

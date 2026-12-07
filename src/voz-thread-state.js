@@ -92,6 +92,22 @@ export function getVozPaginationMaxPage(pagination, fallback = 1) {
     return valid.length ? Math.max(...valid) : 1;
 }
 
+export function getUnavailableVozPage(url, canonicalUrl, pagination) {
+    const requestedPage = getVozThreadPageNumber(url);
+    const lastPage = pagination?.currentPage;
+    if (!(requestedPage > lastPage) || pagination.nextUrl || getVozPaginationMaxPage(pagination) !== lastPage
+        || !isVozThreadUrl(canonicalUrl) || (getVozThreadPageNumber(canonicalUrl) || 1) !== lastPage) return null;
+
+    // Slugs can change. Use the thread ID to check the returned canonical URL.
+    const threadId = value => {
+        try { return new URL(value).pathname.match(/^\/t\/[^/]+\.(\d+)(?:\/|$)/)?.[1]; }
+        catch { return null; }
+    };
+    const id = threadId(url);
+    if (!id || id !== threadId(canonicalUrl)) return null;
+    return { requestedPage, lastPage, lastPageUrl: canonicalUrl };
+}
+
 export function alignVozPaginationToRequestedPage(pagination, requestedUrl, threadUrl) {
     const requestedPage = getVozThreadPageNumber(requestedUrl);
     if (!requestedPage) return pagination || null;

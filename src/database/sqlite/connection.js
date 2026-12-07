@@ -1,9 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import path from 'node:path';
-import { SCHEMA, SCHEMA_VERSION } from './schema.js';
+import { BASE_SCHEMA_VERSION, SCHEMA, SCHEMA_VERSION, SMART_GENERATION_SCHEMA } from './schema.js';
 
-export function openSqlite(filename, { readOnly = false, cacheKiB = 32768 } = {}) {
+export function openSqlite(filename, { readOnly = false, cacheKiB = 32768, smartGenerations = false } = {}) {
     if (!readOnly) mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(filename, { readOnly, enableForeignKeyConstraints: true });
     try {
@@ -21,7 +21,14 @@ export function openSqlite(filename, { readOnly = false, cacheKiB = 32768 } = {}
             // power/VM failure, which is the priority over write latency.
             db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000; PRAGMA journal_size_limit=16777216;');
             db.exec('BEGIN IMMEDIATE');
-            try { db.exec(SCHEMA); db.exec(`PRAGMA user_version=${SCHEMA_VERSION}; COMMIT`); }
+            try {
+                db.exec(SCHEMA);
+                // A maintenance worker spawned by a running v1 main process
+                // can load this module. Only a new writer opts into migration.
+                const targetVersion = smartGenerations ? SCHEMA_VERSION : Math.max(version, BASE_SCHEMA_VERSION);
+                if (targetVersion === SCHEMA_VERSION) db.exec(SMART_GENERATION_SCHEMA);
+                db.exec(`PRAGMA user_version=${targetVersion}; COMMIT`);
+            }
             catch (error) { db.exec('ROLLBACK'); throw error; }
             db.exec('PRAGMA optimize=0x10002');
         }

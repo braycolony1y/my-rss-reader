@@ -25,7 +25,7 @@ function normalizedIndex(articles) {
 // Only articles whose normalized link is wanted can survive the caller's
 // membership filter, so select them by index instead of scanning the corpus.
 // Original relative order is preserved. Board needs the full map for cache members.
-function wantedBase(articles, wanted) {
+export function wantedBase(articles, wanted) {
     const index = normalizedIndex(articles), picked = new Set();
     for (const key of wanted) for (const entry of index.get(key) || []) picked.add(entry);
     return [...picked].sort((a, b) => a.position - b.position).map(entry => entry.article);
@@ -39,7 +39,7 @@ export async function hydratePersonalArticles({db,articles,wanted,filterType,art
     for(const article of raw)if(!articleIsBlocked(article))linkMap.set(article.link,article);
     for(const article of smartArticles)linkMap.set(article.link,article);
     if(filterType==='board'){
-        const members=await db.get('cacheMembers',{type:'json'})||{};
+        const members=await db.get('cacheMembers',{type:'json',shared:true,feed:true})||{};
         const byOriginal = new Map();
         for (const article of linkMap.values()) {
             if (article.originalLink && article.originalLink !== article.link) byOriginal.set(normalizeStateUrl(article.originalLink), article);
@@ -55,4 +55,26 @@ export async function hydratePersonalArticles({db,articles,wanted,filterType,art
         }
     }
     return Array.from(linkMap.values());
+}
+
+export function createPersonalArticleHydrator(db) {
+    const cache = new Map();
+    return async input => {
+        if (!db.collectionRevisions) return hydratePersonalArticles({ db, ...input });
+        const { articles, wanted, filterType, keywordSignature } = input;
+        const keys = ['smartClusters', 'smartRawArticles'];
+        if (filterType === 'board') keys.push('cacheMembers');
+        const version = JSON.stringify(await db.collectionRevisions(keys));
+        const cached = cache.get(filterType);
+        if (cached?.articles === articles && cached.wanted === wanted && cached.version === version
+            && cached.keywordSignature === keywordSignature) return cached.result;
+        const result = hydratePersonalArticles({ db, ...input });
+        const entry = { articles, wanted, version, keywordSignature, result };
+        cache.set(filterType, entry);
+        try { return await result; }
+        catch (error) {
+            if (cache.get(filterType) === entry) cache.delete(filterType);
+            throw error;
+        }
+    };
 }

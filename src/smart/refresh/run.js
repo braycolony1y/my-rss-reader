@@ -41,7 +41,7 @@ export function createSmartRefresh({ db, helpers, headers, getSources, getSettin
     }
 
     running = true;
-    beginSmartRefresh();
+    const storiesBuilderStopped = beginSmartRefresh();
     let refreshLeaseActive = true;
 
     const startedAt =
@@ -132,6 +132,7 @@ export function createSmartRefresh({ db, helpers, headers, getSources, getSettin
     eventLoopDelay.enable();
 
     try {
+      await storiesBuilderStopped;
       smartSources =
         await getSources();
 

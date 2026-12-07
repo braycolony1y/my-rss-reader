@@ -33,6 +33,7 @@ export function createCacheFiles(db){
                 row.json=JSON.stringify(hydrateArchive(db,filename,envelope));}
             return row;},
         info:filename=>info.get(filename)||null,
+        infoMany:filenames=>filenames.map(filename=>info.get(filename)||null),
         list:prefix=>{const end=prefixEnd(prefix);return end===null?listUnbounded.all(prefix,prefix):list.all(prefix,end);},
         put(filename,json,modifiedAt=Date.now()){
             let parsed;try{parsed=JSON.parse(json);}catch{parsed=null;}

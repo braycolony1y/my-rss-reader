@@ -8,15 +8,15 @@ export function createIdentityLedger(db, retentionMs) {
             const result = await db.getChildEntries(KEY, ids, { fields: ['initialized_at'], children });
             return result && { ...result.fields, ...result.children };
         },
-        write({ articles = {}, dismissals = {}, removeDismissals = [], initializedAt, writes = {}, lightweight = false, expectedDigests }) {
+        write({ articles = {}, dismissals = {}, removeDismissals = [], initializedAt, writes = {}, maps = {}, arrays = {}, lightweight = false, foreground = false, expectedDigests }) {
             const fields = initializedAt === undefined ? {} : { initialized_at: initializedAt };
             const patches = {};
             if (initializedAt !== undefined || Object.keys(articles).length) patches.articles = { upsert: articles };
             if (initializedAt !== undefined || Object.keys(dismissals).length || removeDismissals.length) {
                 patches.dismissals = { upsert: dismissals, remove: removeDismissals };
             }
-            if (Object.keys(patches).length || expectedDigests) {
-                return db.patchChildEntries(KEY, patches, { fields, writes, lightweight, expectedDigests });
+            if (Object.keys(patches).length || expectedDigests || Object.keys(maps).length || Object.keys(arrays).length) {
+                return db.patchChildEntries(KEY, patches, { fields, writes, maps, arrays, lightweight, foreground, expectedDigests });
             }
             if (Object.keys(writes).length) return db.putMany(writes, { lightweight });
         },

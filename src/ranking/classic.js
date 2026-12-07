@@ -3,8 +3,9 @@ import { publisherId, storyMembers, storyText } from '../articles/story-ranking.
 import { canonicalSmartCategory } from '../utils/smart-destinations.js';
 import { FEEDS } from './features.js';
 import { LABEL_THRESHOLDS } from './config.js';
-import { scoreStories } from './score.js';
+import { scoreStorySteps } from './score.js';
 import { isAggregator, resolveAggregatorPublisher } from './outlets.js';
+import { runSynchronously, runYielding } from '../utils/yield-budget.js';
 
 const HOUR = 3600000;
 const headlineKey = a => storyText(a.title || a.link).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -50,26 +51,44 @@ export function hotnessLabel({ tier = 0, hot = false, hotness = 1, sourceCount =
   return '';
 }
 
+export function classicStoryFields(article, r, hasVector) {
+  const members = storyMembers(article);
+  const hotness = displayHotness(r.score);
+  const sourceCount = new Set(members.map(publisherId)).size;
+  const updatedAt = new Date(Math.max(0, ...members.map(a => Date.parse(a.pubDate) || 0))).toISOString();
+  const ranking = { score: hotness, model: 'nonai-ranker-v1', independentSources: sourceCount, distinctOutlets: r.outlets, updatedAt, tier: r.tier, hot: r.hot, hotOutlets: r.hotOutlets, routine: r.routine,
+    signals: { pElig: r.pElig, pTop: r.pTop, qHat: r.qHat, freshness: r.fresh, e5: hasVector } };
+  return { ranking, hotness, sourceCount, hotnessLabel: hotnessLabel({ tier: r.tier, hotness, sourceCount, fresh: r.fresh }) };
+}
+
 /**
  * Rank the stories of a Classic view with the deterministic ranker.
  * @param {object[]} articles stories (cluster head article + relatedArticles)
  * @param {object} [options] { destination, now, vectorOf(article)->Float32Array|null, history }
  * @returns stories sorted best first, each with ranking, hotness, hotnessLabel and sourceCount
  */
-export function rankClassicStories(articles, { destination = '', now = Date.now(), vectorOf = () => null, scorer = scoreStories } = {}) {
-  const clusters = articles.map(a => toRankingCluster(a, destination, vectorOf));
-  const { ranked } = scorer(clusters, { now });
-  const byId = new Map(articles.map((a, i) => [clusters[i].id, { article: a, cluster: clusters[i] }]));
+function* rankClassicStorySteps(articles, { destination = '', now = Date.now(), vectorOf = () => null, scorer } = {}) {
+  const clusters = [], byId = new Map();
+  for (const article of articles) {
+    const cluster = toRankingCluster(article, destination, vectorOf);
+    clusters.push(cluster);
+    byId.set(cluster.id, { article, cluster });
+    yield 'prepareClassicStory';
+  }
+  const { ranked } = scorer ? scorer(clusters, { now }) : yield* scoreStorySteps(clusters, { now });
   const out = [];
   for (const r of ranked) {
     const { article, cluster } = byId.get(r.id);
-    const members = storyMembers(article);
-    const hotness = displayHotness(r.score);
-    const sourceCount = new Set(members.map(publisherId)).size;
-    const updatedAt = new Date(Math.max(0, ...members.map(a => Date.parse(a.pubDate) || 0))).toISOString();
-    const ranking = { score: hotness, model: 'nonai-ranker-v1', independentSources: sourceCount, distinctOutlets: r.outlets, updatedAt, tier: r.tier, hot: r.hot, hotOutlets: r.hotOutlets, routine: r.routine,
-      signals: { pElig: r.pElig, pTop: r.pTop, qHat: r.qHat, freshness: r.fresh, e5: cluster.members.some(m => m.vec) } };
-    out.push({ ...article, ranking, hotness, sourceCount, hotnessLabel: hotnessLabel({ tier: r.tier, hotness, sourceCount, fresh: r.fresh }) });
+    out.push({ ...article, ...classicStoryFields(article, r, cluster.members.some(m => m.vec)) });
+    yield 'buildRankedStory';
   }
   return out;
+}
+
+export function rankClassicStories(articles, options) {
+  return runSynchronously(rankClassicStorySteps(articles, options));
+}
+
+export function rankClassicStoriesAsync(articles, options) {
+  return runYielding(rankClassicStorySteps(articles, options));
 }

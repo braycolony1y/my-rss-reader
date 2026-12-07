@@ -24,6 +24,7 @@ const noVectors = { get: () => null, warm: () => null, revision: 0 };
 const serve = async (state, rankingVectors = noVectors, query = {}) => {
     const presentation = createArticlePresentation({ generateBriefing: async () => { throw Error('briefings must not be needed to rank'); },
         rankingVectors, env: { RSS_DATA: { get: async key => state[key] } } });
+    await presentation.startStoriesRanking();
     let result;
     await presentation.serveSmartData({ query: { filterValue: 'news_global', smartMode: 'classic', ...query } }, { setHeader() {}, json(value) { result = value; } });
     return result;
@@ -72,23 +73,29 @@ test('the flag is read per request and anything other than legacy selects the ne
     assert.equal(result.articles[0].ranking.model, 'nonai-ranker-v1');
 });
 
-test('vectors are requested for every member, and a slow cache degrades instead of blocking', async () => {
-    const requested = [];
-    const slow = { get: () => null, revision: 0, warm: articles => { requested.push(articles.length); return new Promise(() => {}); } };
-    process.env.RANKING_VECTOR_WAIT_MS = '40';
-    const started = Date.now();
-    let result;
-    try { result = await withMode(undefined, () => serve(fixture(), slow)); } finally { delete process.env.RANKING_VECTOR_WAIT_MS; }
+test('the base builder warms every member and publishes when the vector cache is slow', { timeout: 3000 }, async t => {
+    const previous = process.env.RANKING_VECTOR_WAIT_MS;
+    process.env.RANKING_VECTOR_WAIT_MS = '10';
+    t.after(() => {
+        if (previous === undefined) delete process.env.RANKING_VECTOR_WAIT_MS;
+        else process.env.RANKING_VECTOR_WAIT_MS = previous;
+    });
+    const warmed = [];
+    const vectors = { get: () => assert.fail('timed-out vector loads are not used'), warm: articles => {
+        warmed.push(...articles);
+        return new Promise(() => {});
+    } };
+    const result = await withMode(undefined, () => serve(fixture(), vectors));
     assert.equal(result.articles.length, 3);
-    assert.deepEqual(requested, [8], 'all member articles of all stories (1 + 5 + 2) are warmed once');
-    assert.ok(Date.now() - started < 2000, 'did not wait for the stuck cache');
-    assert.equal(result.articles[0].ranking.signals.e5, false, 'no vector: e5 features neutral');
+    assert.equal(warmed.length, 8);
+    assert.equal(result.articles[0].ranking.signals.e5, false);
 });
 
 test('a pinned smartView keeps its order and pagination across requests', async () => {
     const state = fixture();
     const presentation = createArticlePresentation({ rankingVectors: noVectors, env: { RSS_DATA: { get: async key => state[key] } } });
     const request = async query => { let r; await presentation.serveSmartData({ query: { filterValue: 'news_global', smartMode: 'classic', limit: '2', ...query } }, { setHeader() {}, json(v) { r = v; } }); return r; };
+    await presentation.startStoriesRanking();
     const first = await request({});
     assert.equal(first.articles.length, 2);
     assert.equal(first.hasMore, true);

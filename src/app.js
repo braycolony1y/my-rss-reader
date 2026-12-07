@@ -41,6 +41,8 @@ import { createArticleParser } from './articles/parser.js';
 import { createArticlePipeline } from './articles/pipeline.js';
 import {articleFallbackAcquisition} from './articles/fallback-request.js';
 import { createArticlePresentation } from './articles/presentation.js';
+import { createStoriesRanking } from './ranking/story-ranking-service.js';
+import { getSharedVectorStore } from './ranking/vector-store.js';
 import { createArticleArchives } from './articles/archives.js';
 import { createArticlePrefetch } from './feeds/prefetch.js';
 import { createFeedSync } from './feeds/sync.js';
@@ -70,7 +72,7 @@ import { isSmartRefreshActive } from './smart/refresh/coordination.js';
 
 // Construct one owner per subsystem. Deferred callbacks below connect the
 // Smart engine and feed ingestion without module cycles or duplicate state.
-export async function createApplication({ isMainModule = false, databaseStore, sessionDataDir = DEFAULT_SESSION_DATA_DIR, openVerificationTab } = {}) {
+export async function createApplication({ isMainModule = false, warmFeedViews = isMainModule, databaseStore, sessionDataDir = DEFAULT_SESSION_DATA_DIR, openVerificationTab } = {}) {
     const config = loadConfiguration();
 
     const lifecycle = installProcessHandlers();
@@ -81,8 +83,14 @@ export async function createApplication({ isMainModule = false, databaseStore, s
     const articleTracer = isMainModule ? createArticleTracer(diagnosticsDirectory) : undefined;
 
     const database = databaseStore || createDatabaseStore();
-
+    const storiesRanking = createStoriesRanking({
+        db: database.env.RSS_DATA, vectors: getSharedVectorStore(), background: isMainModule
+    });
     await database.initializeWriterLock(!process.env.SKIP_DB_LOCK && isMainThread && isMainModule);
+    // Sweep interrupted ranking writes only after taking the database writer lock.
+    const storiesReaderReady = isMainModule && Promise.resolve().then(() => storiesRanking.prepareReader())
+        .catch(error => console.warn('[STORIES RANKING]', error.message));
+
     const password = database.env.ADMIN_PASSWORD;
     const legacyMode = process.env.RSS_AUTH_LEGACY_COOKIE;
     if (!password) console.warn('[AUTH] ADMIN_PASSWORD is unset. Sign-in is disabled.');
@@ -318,7 +326,8 @@ export async function createApplication({ isMainModule = false, databaseStore, s
         getLastKnownCachedArticle: cache.getLastKnownCachedArticle,
         getLastKnownCachedArticleImage: cache.getLastKnownCachedArticleImage,
         getCachedThreadCreationTime: cache.getCachedThreadCreationTime,
-        env: database.env
+        prefetchCardMetadata: cache.prefetchCardMetadata,
+        env: database.env, storiesRanking
     });
 
     const archives = createArticleArchives({
@@ -473,16 +482,14 @@ export async function createApplication({ isMainModule = false, databaseStore, s
         finishManualSyncProgress: sync.finishManualSyncProgress
     });
 
-    registerDataRoutes({
+    const feedViews = registerDataRoutes({
         app: http.app,
         serveSmartData: presentation.serveSmartData,
         env: database.env,
         prepareArticleForClient: presentation.prepareArticleForClient,
         prepareArticlesForClient: presentation.prepareArticlesForClient,
-        presentation,
         progress
     });
-
     registerFeedRoutes({
         app: http.app,
         setManualSyncProgress: sync.setManualSyncProgress,
@@ -569,6 +576,19 @@ export async function createApplication({ isMainModule = false, databaseStore, s
         app: http.app
     });
 
+    await storiesReaderReady;
+    if (isMainModule) await storiesRanking.warmDefaultView()
+        .catch(error => console.warn('[STORIES RANKING]', error.message));
+    if (warmFeedViews) {
+        let timer;
+        const deadline = new Promise(resolve => { timer = setTimeout(resolve, 15_000); });
+        try {
+            await Promise.race([
+                feedViews.warm().catch(error => console.warn('[FEED SNAPSHOT]', error.message)),
+                deadline
+            ]);
+        } finally { clearTimeout(timer); }
+    }
     return {
         app: http.app,
         port: config.PORT,
@@ -578,6 +598,7 @@ export async function createApplication({ isMainModule = false, databaseStore, s
             await Promise.all([verification.closeAll(reason), bridge.closeAll(reason, options)]);
         },
         startBackgroundServices: async () => {
+            presentation.startStoriesRanking();
             startVozWarmTab();
             if (articleTracer) startArticleStateSnapshot(diagnosticsDirectory, async () => ({
                 queues: getArticleOriginQueues(),

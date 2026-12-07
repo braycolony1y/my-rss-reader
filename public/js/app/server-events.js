@@ -11,6 +11,30 @@ const ReaderAppServerEvents = {
                 serverEventsFallbackTimer: null,
                 serverEventUserStateTimer: null,
 
+                async addStateCards(filterType, links) {
+                    if (!links.length || this.selectedFilterType !== filterType || (this.isMobile && this.currentPage !== 1) || this.searchQuery) return;
+                    const known = new Set(this.articles.flatMap(article => this.dedupeStateLinks([article.link, article.originalLink])));
+                    const requested = this.dedupeStateLinks(links).filter(link => !known.has(link)).slice(0, 25);
+                    if (!requested.length) return;
+                    const generation = this.articleRequestGeneration;
+                    const filterValue = this.selectedFilterValue;
+                    try {
+                        const response = await fetch('/api/data/state-cards', {
+                            method: 'POST', headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ filterType, filterValue, hideRead: this.hideRead, links: requested })
+                        });
+                        if (!response.ok) return;
+                        const { articles } = await response.json();
+                        if (!articles?.length || this.articleRequestGeneration !== generation || (this.isMobile && this.currentPage !== 1)
+                            || this.selectedFilterType !== filterType || this.selectedFilterValue !== filterValue) return;
+                        const current = new Set(this.articles.flatMap(article => this.dedupeStateLinks([article.link, article.originalLink])));
+                        this.articles = [...articles.filter(article => !this.dedupeStateLinks([article.link, article.originalLink])
+                            .some(link => current.has(link))), ...this.articles];
+                    } catch {
+                        // The next tab visit can still obtain the complete current page.
+                    }
+                },
+
                 startServerEvents() {
                     if (
                         !this.isLoggedIn ||
@@ -29,14 +53,19 @@ const ReaderAppServerEvents = {
                     this.serverEvents =
                         source;
 
-                    let checkingSession = false;
+                    let checkingSession = false, wasConnected = false;
                     const connected =
                         () => {
                             if (this.serverEvents !== source) return;
                             clearTimeout(this.serverEventSessionTimer);
                             this.serverEventSessionTimer = null;
-                            this.serverEventsConnected =
-                                true;
+                            if (wasConnected && !this.serverEventsConnected) {
+                                void this.syncUserStatesInBackground?.();
+                                void this.fetchContentFilterSettings?.();
+                                void this.loadCacheState?.();
+                            }
+                            wasConnected = true;
+                            this.serverEventsConnected = true;
                         };
 
                     source.onopen =
@@ -50,24 +79,6 @@ const ReaderAppServerEvents = {
                     source.addEventListener(
                         'user-state-changed',
                         event => {
-                            /*
-                             * SSE_STATE_DELTA_V1
-                             *
-                             * Apply the small server delta directly.
-                             * Do NOT call syncUserStatesInBackground()
-                             * here: that routine flushes pending writes,
-                             * which can publish another SSE event and
-                             * create a write -> event -> sync loop.
-                             *
-                             * A hidden tab intentionally defers updates;
-                             * the existing visibilitychange reconciliation
-                             * performs a full state refresh on return.
-                             */
-                            if (
-                                document.hidden
-                            ) {
-                                return;
-                            }
 
                             let data;
 
@@ -112,12 +123,9 @@ const ReaderAppServerEvents = {
                             }
 
                             if (data.kind === 'recent-read' && data.link) {
-                                this.recentReadAt = { ...this.recentReadAt, [data.link]: Number(data.at) || Date.now() };
-                                // A different device may have reopened an article that is
-                                // not present in this device's current seven-day list. Pull
-                                // the RAM-filtered recent view so membership as well as order
-                                // becomes universal immediately.
-                                if (this.selectedFilterType === 'recent') this.fetchData(false, false, true);
+                                const at = Math.max(Number(data.at) || 0, this.recentReadAt[data.link] || 0);
+                                this.recentReadAt = { ...this.recentReadAt, [data.link]: at };
+                                void this.addStateCards('recent', [data.link]);
                                 return;
                             }
 
@@ -149,75 +157,45 @@ const ReaderAppServerEvents = {
                                 return;
                             }
 
-                            if (
-                                data.list ===
-                                    'readStates'
-                            ) {
-                                const next =
-                                    new Set(
-                                        this.readStates
-                                    );
-
-                                for (
-                                    const change
-                                    of changes
-                                ) {
-                                    if (
-                                        change.present
-                                    ) {
-                                        next.add(
-                                            change.link
-                                        );
-                                    } else {
-                                        next.delete(
-                                            change.link
-                                        );
-                                    }
+                            if (data.list === 'readStates') {
+                                const previous = new Set(this.dedupeStateLinks([...this.readStates]));
+                                const next = new Set(previous);
+                                for (const { link, present } of changes) {
+                                    const normalized = this.normalizeStateLink(link);
+                                    if (present) next.add(normalized);
+                                    else next.delete(normalized);
                                 }
-
                                 for (const link of this.pendingReadLinks) next.add(link);
                                 for (const link of this.pendingUnreadLinks) next.delete(link);
                                 this.readStates = next;
-
+                                for (const list of ['savedStates', 'boardStates']) {
+                                    const bumped = data.reordered?.[list];
+                                    if (!bumped?.length) continue;
+                                    const links = new Set(bumped.map(link => this.normalizeStateLink(link)));
+                                    this[list] = this.applyPendingStateMutations(list, [
+                                        ...this[list].filter(link => !links.has(this.normalizeStateLink(link))), ...bumped
+                                    ]);
+                                }
+                                if (this.unreadCounts) {
+                                    for (const article of this.articles || []) {
+                                        const keys = [article.link, article.originalLink].map(link => this.normalizeStateLink(link)).filter(Boolean);
+                                        const before = keys.some(link => previous.has(link)), after = keys.some(link => next.has(link));
+                                        if (before !== after && !this.hasArticleState('hiddenStates', article)) this.adjustArticleUnreadCounts(article, after ? -1 : 1);
+                                    }
+                                }
+                                void this.addStateCards('recent', changes.filter(change => change.present).map(change => change.link));
                                 return;
                             }
 
-                            const applyArrayDelta =
-                                current => {
-                                    let next =
-                                        Array.isArray(
-                                            current
-                                        )
-                                            ? [
-                                                  ...current
-                                              ]
-                                            : [];
-
-                                    for (
-                                        const change
-                                        of changes
-                                    ) {
-                                        next =
-                                            next.filter(
-                                                link =>
-                                                    link !==
-                                                    change.link
-                                            );
-
-                                        if (
-                                            change.present
-                                        ) {
-                                            next.push(
-                                                change.link
-                                            );
-                                        }
-                                    }
-
-                                    next = this.applyPendingStateMutations(data.list, next);
-                                    return this.dedupeStateLinks(
-                                        next
-                                    );
-                                };
+                            const applyArrayDelta = current => {
+                                const next = new Set(this.dedupeStateLinks(current));
+                                for (const { link, present } of changes) {
+                                    const normalized = this.normalizeStateLink(link);
+                                    next.delete(normalized);
+                                    if (present) next.add(normalized);
+                                }
+                                return this.applyPendingStateMutations(data.list, [...next]);
+                            };
 
                             if (
                                 data.list ===
@@ -239,31 +217,61 @@ const ReaderAppServerEvents = {
                                 data.list ===
                                     'hiddenStates'
                             ) {
-                                this.hiddenStates =
-                                    applyArrayDelta(
-                                        this.hiddenStates
-                                    );
+                                const previous = new Set(this.dedupeStateLinks(this.hiddenStates));
+                                this.hiddenStates = applyArrayDelta(this.hiddenStates);
                                 this.mergeHiddenStateAliases?.();
+                                if (this.unreadCounts) {
+                                    for (const article of this.articles || []) {
+                                        if (this.hasArticleState('readStates', article)) continue;
+                                        const before = [article.link, article.originalLink]
+                                            .some(link => previous.has(this.normalizeStateLink(link)));
+                                        const after = this.hasArticleState('hiddenStates', article);
+                                        if (before !== after) this.adjustArticleUnreadCounts(article, after ? -1 : 1);
+                                    }
+                                }
                             }
+                            const type = { savedStates: 'saved', boardStates: 'board', hiddenStates: 'hidden' }[data.list];
+                            if (type) void this.addStateCards(type, changes.filter(change => change.present).map(change => change.link));
                         }
                     );
 
                     source.addEventListener('content-filter-changed', event => {
-                        if (document.hidden) return;
                         try {
                             const data = JSON.parse(event.data || '{}');
-                            this.blockedKeywords = this.normalizeKeywordList(data.keywords || []);
-                            if (!this.contentFilterSettingsOpen) this.blockedKeywordsDraft = [...this.blockedKeywords];
-                            if (!this.savingContentFilter) this.fetchData(false, false, this.selectedFilterType !== 'smart');
+                            if (Array.isArray(data.keywords)) this.applyFeedbackKeywordList(data.keywords, data.revision);
                         } catch {}
                     });
 
-                    source.addEventListener('board-cache-changed', () => {
-                        if (document.hidden) return;
-                        this.loadCacheState();
-                        this.syncUserStatesInBackground();
-                        if (this.selectedFilterType === 'board') this.fetchData(false, false, true);
+                    const boardDeltas = [];
+                    let boardSnapshotRequest = 0;
+                    const refreshLegacyBoardFolder = async () => {
+                        const request = ++boardSnapshotRequest;
+                        const version = this.boardMutationVersion;
+                        const state = await this.fetchUniversalUserStateSnapshot();
+                        if (!state || request !== boardSnapshotRequest || this.serverEvents !== source ||
+                            this.boardSavePending || version !== this.boardMutationVersion) return;
+                        if (state.boardStates) this.boardStates = this.applyPendingStateMutations('boardStates', state.boardStates);
+                        for (const key of ['boardFolders', 'boardFolderMappings']) {
+                            if (Object.hasOwn(state.userPreferences || {}, key)) this.userPreferences[key] = state.userPreferences[key];
+                        }
+                        if (!document.hidden) void this.loadCacheState();
+                    };
+                    source.addEventListener('board-cache-changed', event => {
+                        try {
+                            const { kind, folder, url, originalLink, threadId, cacheMember } = JSON.parse(event.data || '{}');
+                            if (kind === 'folder' && threadId) {
+                                const apply = () => {
+                                    if (!url) return void refreshLegacyBoardFolder();
+                                    boardSnapshotRequest++;
+                                    this.applyBoardFolderResult({ thread_id: threadId, url, folder, cacheMember }, { link: url, originalLink }, folder);
+                                    if (folder && (!this.selectedFilterValue || this.selectedFilterValue === folder)) void this.addStateCards('board', [url]);
+                                };
+                                if (!this.boardSavePending) apply();
+                                else boardDeltas.push(apply);
+                            } else if (!document.hidden) this.loadCacheState();
+                        } catch {}
                     });
+                    this.applyPendingBoardEvents = () => boardDeltas.splice(0).forEach(apply => apply());
 
                     source.onerror = () => {
                         if (this.serverEvents !== source) return;

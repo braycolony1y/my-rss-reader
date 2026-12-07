@@ -35,21 +35,26 @@ test('first filter modal opening hydrates from the startup request without reope
     assert.equal(app.contentFilterSettingsOpen, true);
 });
 
-test('filter save waits for acknowledgement, rejects duplicate saves, and survives a reload', async t => {
+test('filter save filters the current list before acknowledgement, rejects duplicate saves, and survives reload', async t => {
     const { app, window } = reader(t);
     const gate = deferred(); let writes = 0; let stored = ['old'];
     app.contentFilterLoaded = true;
     app.blockedKeywords = ['old'];
     app.openContentFilterSettings();
     app.blockedKeywordsDraft = ['new'];
-    window.fetch = async (_url, options) => {
+    window.fetch = async (url, options) => {
+        assert.equal(url, '/api/content-filter-settings/changes/v1');
         writes++;
         await gate.promise;
-        stored = JSON.parse(options.body).keywords;
-        return response(stored);
+        const { add, remove } = JSON.parse(options.body);
+        stored = [...stored.filter(keyword => !remove.includes(keyword)), ...add];
+        return { ok: true, json: async () => ({ ok: true, version: 1, keywords: stored, added: add }) };
     };
+    app.articles = [{ link: 'https://reader.test/new', title: 'new' }, { link: 'https://reader.test/old', title: 'old' }];
+    app.fetchData = () => assert.fail('filter changes must not reload the feed');
     const saving = app.saveContentFilterSettings();
     await app.saveContentFilterSettings();
+    assert.deepEqual(Array.from(app.displayedArticles, article => article.title), ['old']);
     assert.equal(writes, 1);
     assert.equal(app.savingContentFilter, true);
     assert.equal(app.contentFilterSettingsOpen, true);
@@ -77,19 +82,68 @@ test('failed filter save retains the draft and reports failure', async t => {
     assert.match(app.contentFilterError, /Could not save/);
 });
 
-test('filter route acknowledges only after durable storage and permits explicit clearing', async () => {
+test('filter route acknowledges only after durable storage and permits explicitly removing the final keyword', async () => {
     const routes = new Map(); const gate = deferred(); let stored; let acknowledged = false;
     registerContentFilterRoutes({ app: { get() {}, post: (url, ...handlers) => routes.set(url, handlers.at(-1)) },
-        env: { RSS_DATA: { put: async (key, value, options) => {
-            assert.equal(key, 'blockedArticleKeywords');
+        env: { RSS_DATA: { updateMany: async (keys, update, options) => {
+            assert.deepEqual(keys, ['blockedArticleKeywords']);
             assert.equal(options.allowLargeReduction, true);
-            await gate.promise; stored = JSON.parse(value);
+            await gate.promise;
+            stored = JSON.parse(update({ blockedArticleKeywords: ['old'] }).blockedArticleKeywords);
         } } } });
-    const saving = routes.get('/api/content-filter-settings')({ body: { keywords: [] } }, { json: () => { acknowledged = true; } });
+    const saving = routes.get('/api/content-filter-settings/changes/v1')({ body: { remove: ['old'] } }, { json: () => { acknowledged = true; } });
     assert.equal(acknowledged, false);
     gate.resolve(); await saving;
     assert.deepEqual(stored, []);
     assert.equal(acknowledged, true);
+});
+
+test('the new reader rolls back against a legacy or unknown keyword endpoint without a replacement write', async t => {
+    const { app, window } = reader(t);
+    const stored = Array.from({ length: 42 }, (_, i) => `keyword ${i}`);
+    app.applyFeedbackKeywordList(stored);
+    const requests = [];
+    const legacyHandler = (_url, request) => JSON.parse(request.body).keywords || [];
+    let oldDatabase = stored;
+    window.fetch = async (url, request) => {
+        requests.push(url);
+        if (url === '/api/content-filter-settings') oldDatabase = legacyHandler(url, request);
+        return { ok: false, status: 404 };
+    };
+    await assert.rejects(app.changeContentFilterKeywords({ add: ['new'] }), /server is still updating/);
+    assert.deepEqual(requests, ['/api/content-filter-settings/changes/v1']);
+    assert.equal(oldDatabase, stored);
+    assert.deepEqual([...app.blockedKeywords], stored);
+    assert.equal(app.blockedKeywordMutation, null);
+    window.fetch = async () => ({ ok: true, json: async () => ({ ok: true, version: 99, keywords: [], added: [] }) });
+    await assert.rejects(app.changeContentFilterKeywords({ remove: [stored[0]] }), /Could not save/);
+    assert.deepEqual([...app.blockedKeywords], stored);
+});
+
+test('duplicate keyword acknowledgements let the open tab restore server-filtered cards without a full reload', async t => {
+    const { app, window } = reader(t);
+    const kept = { link: 'https://reader.test/kept', title: 'Kept article' };
+    const restored = { link: 'https://reader.test/restored', title: 'Old filtered article' };
+    const cards = deferred();
+    const requests = [];
+    app.selectedFilterType = 'today';
+    app.articles = [kept];
+    app.contentFilterLoaded = true;
+    app.applyFeedbackKeywordList(['old'], 4);
+    app.fetchData = () => assert.fail('keyword changes must leave the current list request alone');
+    window.fetch = async path => {
+        requests.push(new URL(path, window.location.origin));
+        return cards.promise;
+    };
+    app.applyFeedbackKeywordList([], 5); // Server event.
+    app.applyFeedbackKeywordList([], 5); // The initiating request's acknowledgement.
+    cards.resolve({ ok: true, json: async () => ({ articles: [{ ...kept }, restored], hasMore: true }) });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].pathname, '/api/data');
+    assert.equal(requests[0].searchParams.get('cardsOnly'), '1');
+    assert.equal(app.articles[0], kept);
+    assert.equal(app.articles[1], restored);
 });
 
 test('Gemini accepts complete JSON with completion controls on the first poll', async () => {

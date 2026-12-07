@@ -49,3 +49,9 @@
             class="text-sm font-bold text-amber-600 dark:text-amber-400 hover:opacity-80 transition">Undo</button>
     </div>
 
+
+    <div x-show="stateSaveError" x-cloak role="status"
+        class="fixed left-4 bottom-20 z-[111] flex gap-3 items-center rounded-lg bg-white dark:bg-slate-900 border border-amber-500 p-3 text-sm">
+        <span x-text="stateSaveError"></span>
+        <button type="button" class="font-semibold text-amber-600" @click="syncUserStatesInBackground()">Retry</button>
+    </div>

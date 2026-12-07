@@ -9,9 +9,17 @@ export const CHILD_FIELDS = {
     topStoriesPublished: new Set(['articles']),
     smartProgressivePublication: new Set(['clusters']),
     cacheIdentityLedger: new Set(['articles','dismissals']),
+    smartTopPrefilterState: new Set(['records']),
 };
 export const STATE_KEYS = new Set(['readStates', 'savedStates', 'hiddenStates', 'recentReadAt']);
 export const CRITICAL_ARRAYS = new Set(['feeds', 'articles', 'smartRawArticles', 'smartClusters', 'blockedArticleKeywords']);
+export const SMART_PREFILTER_RECORDS = '$smartTopPrefilterState.records';
+export const SMART_GENERATION_ARRAYS = new Set(['smartClusters', 'smartRawArticles', 'smartClusteringInputs', 'smartCandidateLinks', SMART_PREFILTER_RECORDS]);
+export const SMART_GENERATIONS = new Set([...SMART_GENERATION_ARRAYS, 'smartTopPrefilterState']);
+export const SMART_GENERATION_PREFIX = '$smart-generation:';
+export function generationCollection(key) {
+    return key.startsWith(SMART_GENERATION_PREFIX) ? key.split(':')[1] : key;
+}
 export function describe(key, value) {
     let decoded = value, encoding = 'native';
     if (typeof value === 'string') {
@@ -26,6 +34,7 @@ export function describe(key, value) {
     return { encoding, shape, decoded };
 }
 export function tableFor(key) {
+    key = generationCollection(key);
     if (key === 'feeds' || key === 'smartSources') return 'feeds';
     if (ARTICLE_KEYS.has(key)) return 'articles';
     if (STATE_KEYS.has(key)) return 'reading_states';

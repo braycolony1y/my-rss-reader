@@ -753,15 +753,40 @@ const ReaderArticleOverlay = {
                     }
                 },
 
+                prepareArticleLinks(root) {
+                    for (const link of root.querySelectorAll('a[href]')) {
+                        const href = link.getAttribute('href').trim();
+                        if (!href || href.startsWith('#')) continue;
+
+                        let url;
+                        try {
+                            url = new URL(href, document.baseURI);
+                        } catch {
+                            continue;
+                        }
+                        if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
+
+                        const rel = link.getAttribute('rel') || '';
+                        const tokens = rel.split(/\s+/)
+                            .filter(token => token && !/^(opener|noopener|noreferrer)$/i.test(token));
+                        const safeRel = [...tokens, 'noopener', 'noreferrer'].join(' ');
+                        if (link.getAttribute('target') !== '_blank') link.setAttribute('target', '_blank');
+                        if (rel !== safeRel) link.setAttribute('rel', safeRel);
+                    }
+                },
+
                 handleArticleClick(e) {
                     if (this.toggleSourceTime(e)) return;
-                    const relatedLink = e.target.closest('.embedded-suggested-card a, a.styled-rel-card, a.tuoitre-event-stream__item-link');
-                    if (relatedLink?.href) {
-                        const matched = this.findArticleByRouteUrl(relatedLink.href);
+                    const link = e.target.closest('a[href]');
+                    const href = link?.getAttribute('href').trim();
+                    if (href && !href.startsWith('#')
+                        && link.matches('.embedded-suggested-card a, a.styled-rel-card, a.tuoitre-event-stream__item-link')) {
+                        if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+                        const matched = this.findArticleByRouteUrl(link.href);
                         this.openRelatedArticle(matched || {
-                            link: relatedLink.href,
-                            originalLink: relatedLink.href,
-                            title: relatedLink.textContent?.trim() || ''
+                            link: link.href,
+                            originalLink: link.href,
+                            title: link.textContent?.trim() || ''
                         }, e);
                         return;
                     }
@@ -769,13 +794,14 @@ const ReaderArticleOverlay = {
                     if (spoiler) {
                         spoiler.classList.toggle('revealed');
                     }
+                    if (link) return;
                     const unfurl = e.target.closest('.bbCodeBlock--unfurl, .fauxBlockLink');
                     if (unfurl) {
-                        const link = unfurl.getAttribute('data-url') || unfurl.querySelector('a')?.href;
-                        if (link) {
+                        const url = unfurl.getAttribute('data-url') || unfurl.querySelector('a')?.href;
+                        if (url) {
                             e.preventDefault();
                             e.stopPropagation();
-                            window.open(link, '_blank', 'noopener,noreferrer');
+                            window.open(url, '_blank', 'noopener,noreferrer');
                         }
                     }
                 },
