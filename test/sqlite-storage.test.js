@@ -391,6 +391,42 @@ test('legacy and versioned filter writes share the current SQLite list and rejec
     assert.deepEqual(await db.get('blockedArticleKeywords', { type: 'json' }), [...keywords.slice(1), 'new reader']);
 });
 
+test('blocked keyword cleanup keeps one spelling and protects it from stale exact-match clients', async t => {
+    const old = ['toà án', 'tòa án', 'giá vàng'];
+    const { open } = await fixture(t, { feeds: '[]', articles: '[]', blockedArticleKeywords: JSON.stringify(old) });
+    const db = open(), routes = new Map();
+    registerContentFilterRoutes({ env: { RSS_DATA: db }, app: {
+        get: (route, ...handlers) => routes.set('GET ' + route, handlers.at(-1)),
+        post: (route, ...handlers) => routes.set('POST ' + route, handlers.at(-1))
+    } });
+    const request = async (route, body) => {
+        const reply = { status: 200 };
+        const response = { status(code) { reply.status = code; return response; }, json(value) { reply.value = value; } };
+        await routes.get(route)({ body }, response);
+        return reply;
+    };
+    const settings = '/api/content-filter-settings';
+    const delta = 'POST ' + settings + '/changes/v1';
+    const list = () => db.get('blockedArticleKeywords', { type: 'json' });
+    const cleaned = ['tòa án', 'giá vàng'];
+
+    const results = await Promise.all([request('GET ' + settings), request('GET ' + settings)]);
+    for (const reply of results) assert.deepEqual(reply.value.keywords, cleaned);
+    const revisions = await db.collectionRevisions(['blockedArticleKeywords', 'blockedKeywordToneAliases']);
+    assert.deepEqual((await request('GET ' + settings)).value.keywords, cleaned);
+    assert.deepEqual(await db.collectionRevisions(['blockedArticleKeywords', 'blockedKeywordToneAliases']), revisions);
+    assert.deepEqual(await list(), cleaned);
+
+    assert.deepEqual((await request(delta, { remove: ['toà án'] })).value.keywords, cleaned);
+    assert.equal((await request(delta, { remove: ['tòa án'] })).status, 409);
+    assert.equal((await request('POST ' + settings, { keywords: ['giá vàng'] })).status, 409);
+    assert.deepEqual(await list(), cleaned);
+    assert.deepEqual((await request(delta, { add: ['toà án', 'cừơi'], tonePlacement: true })).value.added, ['cười']);
+    assert.deepEqual(await list(), [...cleaned, 'cười']);
+    assert.deepEqual((await request(delta, { remove: ['toà án'], tonePlacement: true })).value.keywords, ['giá vàng', 'cười']);
+    assert.deepEqual(await list(), ['giá vàng', 'cười']);
+});
+
 test('a held Smart snapshot keeps ordered members and lets interactive reads and writes finish', async t => {
     const rows = Array.from({ length: 1100 }, (_, i) => ({
         link: `https://example.test/${i}`, title: `"🪁 ${i},"`,

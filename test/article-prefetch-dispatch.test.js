@@ -10,7 +10,9 @@ test('next-article and idle prefetch actually dispatch allowed strategies in the
     let metadataReads = 0;
     let notify;
     const cached = new Promise(resolve => {notify = resolve;});
-    const env = {RSS_DATA: {get: async key => ['articles', 'universalPrefetchTargets'].includes(key) ? [article] : []}};
+    let matchVersion;
+    const env = {RSS_DATA: {get: async key => key === 'universalPrefetchMatchVersion'
+        ? matchVersion : ['articles', 'universalPrefetchTargets'].includes(key) ? [article] : []}};
     const service = createArticlePrefetch({env, progress: {activeForegroundRequests: 0}, googleNews: {},
         getCachedArticleMetadata: async () => { metadataReads++; return { fresh: false }; },
         getCachedArticle: async () => null, waitForHttpIdle: async () => {}, getArticleFetchPolicy: async () => policy,
@@ -29,6 +31,9 @@ test('next-article and idle prefetch actually dispatch allowed strategies in the
     try {
         await Promise.race([cached, new Promise((_, reject) => {timeout = setTimeout(() => reject(Error('Prefetch never dispatched')), 3000);})]);
     } finally {clearTimeout(timeout);}
+    await service.runUniversalTabPrefetch(env);
+    assert.equal(calls.length, 1, 'the pre-upgrade persisted queue is ignored');
+    matchVersion = 1;
     await service.runUniversalTabPrefetch(env);
     assert.deepEqual(calls, [
         {strategy: 'direct', link: article.link, lane: 'p2'},

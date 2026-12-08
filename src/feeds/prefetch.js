@@ -8,6 +8,8 @@ import { safeHttpUrl, normalizeStateUrl, isInvalidImage, isRedditUrl } from '../
 import sourceRegistry from '../sources/index.js';
 import { enhanceArticleResultForSource } from '../articles/source-results.js';
 import { withArticleFetchLane } from '../articles/fetch-lanes.js';
+import { readMany } from '../database/read-many.js';
+import VietnameseText from '../../public/js/vietnamese-text.cjs';
 
 export function createArticlePrefetch({
     getBestImage,
@@ -144,7 +146,10 @@ export function createArticlePrefetch({
         isUniversalPrefetching = true;
         try {
             await waitForHttpIdle();
-            const toProcess = await env.RSS_DATA.get('universalPrefetchTargets', { type: 'json' }) || [];
+            const { universalPrefetchTargets: toProcess, universalPrefetchMatchVersion: version } = await readMany(
+                env.RSS_DATA, ['universalPrefetchTargets', 'universalPrefetchMatchVersion']);
+            // The next full RSS publication atomically replaces the old queue.
+            if (version !== VietnameseText.version || !toProcess?.length) return;
             const prefetchedCache = await googleNews?.prefetchGoogleNewsCache?.(toProcess.map(art => art.link || art.originalLink)).catch(() => undefined);
             console.log(`[PREFETCH ENGINE] Loaded ${toProcess.length} unique top-5 articles from cache. Checking cache and prefetching...`);
 

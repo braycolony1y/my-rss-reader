@@ -598,7 +598,7 @@ export function createSqliteClient(options) {
                 ? ['readStates', 'savedStates', 'boardStates', 'googleNewsUrlCache']
                 : [command.list, 'googleNewsUrlCache']),
         bumpRecentRead: async (link, at) => (await foregroundWrite('bumpRecentRead', { link, at }, ['recentReadAt'])).value,
-        changeBlockedKeywords: command => foregroundWrite('changeBlockedKeywords', command, ['blockedArticleKeywords']),
+        changeBlockedKeywords: command => foregroundWrite('changeBlockedKeywords', command, ['blockedArticleKeywords', 'blockedKeywordToneAliases']),
         getMany:readMany,
         collectionRevisions: keys => readRequest(interactive, 'revisions', { keys }, keys),
         storiesSourceFilename: options.filename,

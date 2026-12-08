@@ -12,7 +12,12 @@ const GENERIC = new Set(`the a an and or of to in on at for with from by as is a
   thu hai ba tu nam sau bay chu nhat thang tin bai anh clip nong moi hom nay ngay`.split(/\s+/));
 
 // Upper-case tokens that are too generic to count as an acronym entity.
-const GENERIC_ACRONYMS = new Set(['AI', 'TV', 'CEO', 'USD', 'VND', 'EUR', 'GDP', 'PM', 'AM', 'FAQ', 'LIVE', 'VIDEO', 'NEWS', 'THE', 'AND', 'FOR', 'NEW']);
+const GENERIC_ACRONYMS = new Set(`ai tv ceo usd vnd eur gdp pm am faq live video news the and for new
+  tp csdt cqdt ubnd hdnd csgt bca ql kcn ttxvn pccc cnch thpt thcs dh gs ts pgs bs
+  vks vksnd tand tands bhxh bhyt atgt attp gddt hssv hs sv nd cp nxb`.split(/\s+/));
+const ACRONYM_PLACES = new Map([['tphcm', 'ho chi minh'], ['hcm', 'ho chi minh']]);
+const VI_SURNAMES = new Set('nguyen tran le pham hoang huynh phan vu vo dang bui do ho ngo duong ly truong dinh trinh'.split(' '));
+const VI_MIDDLE_NAMES = new Set('van thi huu duc minh ngoc thanh quang quoc dinh xuan trung gia bao anh tuan hoang khac tien cong'.split(' '));
 
 // Folded place names. Capitalised sequences are looked up here (1 to 3 words).
 const PLACES = new Set(`ha noi|ho chi minh|sai gon|da nang|hai phong|can tho|hue|quang ninh|quang nam|quang ngai|quang binh|quang tri|nghe an|thanh hoa|ha tinh|dong nai|binh duong|vung tau|ba ria|khanh hoa|nha trang|lam dong|da lat|dak lak|dak nong|gia lai|kon tum|binh thuan|binh phuoc|binh dinh|phu yen|ninh thuan|long an|tien giang|ben tre|tra vinh|vinh long|dong thap|ca mau|bac lieu|soc trang|hau giang|kien giang|phu quoc|an giang|tay ninh|bac giang|bac ninh|hai duong|hung yen|thai binh|nam dinh|ha nam|ninh binh|vinh phuc|phu tho|thai nguyen|lang son|cao bang|lao cai|yen bai|son la|dien bien|lai chau|hoa binh|ha giang|tuyen quang|bac kan|viet nam|vietnam|truong sa|hoang sa|bien dong|east sea|south china sea|
@@ -35,8 +40,12 @@ function sentenceTokens(text) {
   // [{ token, first }] where first marks the grammatical sentence start (capital letter is not evidence).
   const result = [];
   for (const sentence of String(text || '').split(/(?<=[.!?:;])\s+|\s[-–—|]\s|\n+/u)) {
-    const words = sentence.match(WORD) || [];
-    words.forEach((word, index) => result.push({ token: word.replace(/^[.'’&-]+|[.'’&-]+$/g, ''), first: index === 0 }));
+    const words = [...sentence.matchAll(WORD)];
+    words.forEach((word, index) => result.push({
+      token: word[0].replace(/^[.'’&-]+|[.'’&-]+$/g, ''),
+      first: index === 0,
+      adjacent: index > 0 && /^\s+$/u.test(sentence.slice(words[index - 1].index + words[index - 1][0].length, word.index))
+    }));
   }
   return result.filter(entry => entry.token);
 }
@@ -48,33 +57,59 @@ export function evidenceText(article) {
 }
 
 /**
- * @returns {{ phrases:Set<string>, tokens:Set<string>, acronyms:Set<string>, places:Set<string>,
+ * @returns {{ phrases:Set<string>, runs:Map<string,Set<string>>, tokens:Set<string>, acronyms:Set<string>, places:Set<string>,
  *            numbers:Map<string,'money'|'percent'|'plain'> }}
  */
 export function extractEvidence(article) {
   const text = evidenceText(article);
   const entries = sentenceTokens(text);
   const phrases = new Set(), tokens = new Set(), acronyms = new Set(), places = new Set();
+  const runs = new Map();
 
   for (let i = 0; i < entries.length; i++) {
-    const { token, first } = entries[i];
+    const { token } = entries[i];
     if (!isUpper(token)) continue;
-    const key = fold(token);
-    const acronym = isAcronym(token) && !GENERIC_ACRONYMS.has(token.toUpperCase());
-    if (acronym) { acronyms.add(key); if (PLACES.has(key)) places.add(key); continue; }
-    if (isAcronym(token)) continue;
-    if (!first && key.length >= 3 && !GENERIC.has(key)) tokens.add(key);
-    // Capitalised runs (1 to 3 words): places by lookup, entity phrases from adjacent pairs.
-    const run = [key];
-    for (let j = i + 1; j < entries.length && j < i + 3 && !entries[j].first && isUpper(entries[j].token) && !isAcronym(entries[j].token); j++) run.push(fold(entries[j].token));
-    for (let length = 1; length <= run.length; length++) if (PLACES.has(run.slice(0, length).join(' '))) places.add(run.slice(0, length).join(' '));
-    if (run.length >= 2 && !run.slice(0, 2).some(word => GENERIC.has(word))) phrases.add(`${run[0]} ${run[1]}`);
+    if (isAcronym(token)) {
+      const key = fold(token).replace(/[.-]/g, '');
+      const place = ACRONYM_PLACES.get(key);
+      if (place) places.add(place);
+      else if (!GENERIC_ACRONYMS.has(key)) {
+        acronyms.add(key);
+        if (PLACES.has(key)) places.add(key);
+      }
+      continue;
+    }
+    const start = i;
+    while (entries[i + 1]?.adjacent && isUpper(entries[i + 1].token) && !isAcronym(entries[i + 1].token)) i++;
+    const run = entries.slice(start, i + 1).map(entry => fold(entry.token));
+    const runKey = run.join(' ');
+    const genericNameWords = new Set();
+    for (let j = 0; j < run.length; j++) {
+      for (let length = 1; length <= 3 && j + length <= run.length; length++) {
+        const place = run.slice(j, j + length).join(' ');
+        if (PLACES.has(place)) places.add(place);
+      }
+      if (j + 1 === run.length) continue;
+      const [left, right] = run.slice(j, j + 2);
+      if (VI_SURNAMES.has(left) && VI_MIDDLE_NAMES.has(right)) {
+        genericNameWords.add(j);
+        genericNameWords.add(j + 1);
+      } else if (!GENERIC.has(left) && !GENERIC.has(right)) {
+        const phrase = `${left} ${right}`;
+        phrases.add(phrase);
+        if (!runs.has(phrase)) runs.set(phrase, new Set());
+        runs.get(phrase).add(runKey);
+      }
+    }
+    for (const [j, key] of run.entries()) {
+      if (!entries[start + j].first && key.length >= 3 && !GENERIC.has(key) && !genericNameWords.has(j)) tokens.add(key);
+    }
   }
   // A place is not an "entity" too: keep the two channels separate so a shared city cannot double count.
   for (const place of places) { tokens.delete(place); for (const part of place.split(' ')) tokens.delete(part); }
   for (const phrase of [...phrases]) if (places.has(phrase) || phrase.split(' ').every(part => places.has(part))) phrases.delete(phrase);
 
-  return { phrases, tokens, acronyms, places, numbers: extractNumbers(text) };
+  return { phrases, runs, tokens, acronyms, places, numbers: extractNumbers(text) };
 }
 
 function normalizeAmount(raw) {

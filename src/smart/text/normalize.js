@@ -228,4 +228,5 @@ function tokenOverlapCount(left, right) {
   return shared;
 }
 
+export const batchStopTokenKey = () => [...batchStopTokens].sort().join(' ');
 export { stripHtml, normalizeText, containsNormalizedPhrase, cleanTitleForScoring, updateBatchStopTokens, titleTokens, tokenSimilarity, tokenOverlapCount };

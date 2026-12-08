@@ -11,6 +11,10 @@ import path from 'node:path';
 import { archivePage, renderArchive } from './presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalIdentity, canonicalUrl, reconcilePosts, upgradeArchiveTimes } from './thread-model.js';
+import VietnameseText from '../../public/js/vietnamese-text.cjs';
+
+const ruleKeyword = value => VietnameseText.canonicalizeNfc(VietnameseText.boardKeyword(value));
+const ruleKeywords = values => [...new Set(values.map(ruleKeyword).filter(Boolean))];
 
 export function createBoardCache({ env, fetchPage, writeJson, directory = './article_cache/threads', loadLegacy = async () => [], now = () => Date.now(), retentionMs = Number(process.env.CACHE_DISMISSAL_RETENTION_DAYS || 30) * 86400000 }) {
     const fs = createCacheFilesystem(env.RSS_DATA);
@@ -479,9 +483,9 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
     }
 
     function matchesCacheRule(article, rules) {
-        const title = String(article.title || '').normalize('NFKC').toLowerCase();
+        const title = ruleKeyword(article.title);
         return rules.some(rule => rule.enabled && (!rule.source || rule.source === article.feedUrl)
-            && rule.keywords.some(word => title.includes(word.normalize('NFKC').toLowerCase())));
+            && rule.keywords.some(word => title.includes(ruleKeyword(word))));
     }
     async function clearPending(id) {
         await locked(async () => {
@@ -879,7 +883,7 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         if (!Array.isArray(rules) || rules.length > 100) throw new Error('Use up to 100 rules');
         const cleaned = rules.map(r => {
             if (!Array.isArray(r.keywords) || r.keywords.length > 100) throw new Error('Use up to 100 keywords per rule');
-            const keywords = [...new Set(r.keywords.map(k => String(k).normalize('NFKC').toLowerCase().trim()).filter(Boolean))];
+            const keywords = ruleKeywords(r.keywords);
             if (!keywords.length || keywords.some(k => k.length > 200)) throw new Error('Each rule needs a keyword or phrase (up to 200 characters)');
             return { id: typeof r.id === 'string' ? r.id : randomUUID(), keywords, source: String(r.source || ''), enabled: r.enabled !== false };
         });
@@ -887,7 +891,8 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         return cleaned;
     }
     return { initialize, cleanup, observe, reconcileMembership, scheduleMembershipReconciliation, tick, syncOne, touchView, clearView, setActive, setFolder, saveRules, updatePreference,
-        status: async () => ({ rules: await get('cacheAutoRules', []), members: await get('cacheMembers', {}) }),
+        status: async () => ({ rules: (await get('cacheAutoRules', [])).map(rule => ({ ...rule, keywords: ruleKeywords(rule.keywords) })),
+            members: await get('cacheMembers', {}) }),
         articlePage,
         archive: async url => { const id = canonicalIdentity(url); const record = await read(id); if (record) upgradeArchiveTimes(record); return record ? { ...record, active_caching: (await get('cacheMembers', {}))[id]?.active_caching === true } : null; },
         managed: async url => (await getMember(identity(url)))?.in_cache === true,

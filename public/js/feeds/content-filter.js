@@ -40,7 +40,7 @@ const ReaderFeedsContentFilter = {
                             }
                             this.contentFilterLoaded = true;
                             if (!this.contentFilterSettingsOpen || JSON.stringify(this.blockedKeywordsDraft) === draftBeforeLoad) {
-                                this.blockedKeywordsDraft = [...this.blockedKeywords];
+                                this.blockedKeywordsDraft = this.normalizeBlockedKeywordDraft(this.blockedKeywords);
                                 this.contentFilterDraftBase = [...this.blockedKeywords];
                             }
                         } catch (error) {
@@ -90,7 +90,7 @@ const ReaderFeedsContentFilter = {
                 },
 
                 openContentFilterSettings() {
-                    this.blockedKeywordsDraft = [...this.blockedKeywords];
+                    this.blockedKeywordsDraft = this.normalizeBlockedKeywordDraft(this.blockedKeywords);
                     this.contentFilterDraftBase = [...this.blockedKeywords];
                     this.contentFilterSettingsOpen = true;
                     this.mobileSidebarOpen = false;
@@ -111,17 +111,23 @@ const ReaderFeedsContentFilter = {
                 },
 
                 draftBlockedKeywords() {
-                    return this.normalizeKeywordList(this.blockedKeywordsDraft);
+                    return this.normalizeBlockedKeywordDraft(this.blockedKeywordsDraft);
+                },
+
+                normalizeBlockedKeywordDraft(values) {
+                    const byKey = new Map();
+                    for (const value of ReaderSmartFeedback.savedList(values)) {
+                        const key = ReaderSmartFeedback.plain(value);
+                        if (key && (!byKey.has(key) || value === key)) byKey.set(key, value);
+                    }
+                    return [...byKey.values()];
                 },
 
                 scheduleContentFilterPreview(keyword = '') {
                     const keywords = this.draftBlockedKeywords();
-                    const normalized = this.normalizeKeywordPhrase(keyword);
-
-                    this.contentFilterPreviewKeyword =
-                        normalized && keywords.includes(normalized)
-                            ? normalized
-                            : (keywords[keywords.length - 1] || '');
+                    const key = ReaderSmartFeedback.plain(keyword);
+                    this.contentFilterPreviewKeyword = keywords.find(value => ReaderSmartFeedback.plain(value) === key)
+                        || keywords[keywords.length - 1] || '';
 
                     /*
                      * Do not automatically scan articles after editing.
@@ -143,7 +149,7 @@ const ReaderFeedsContentFilter = {
                 addContentFilterKeyword(input) {
                     // CONTENT_FILTER_KEYWORD_UI_V4
                     const value =
-                        this.normalizeKeywordPhrase(
+                        ReaderSmartFeedback.savedSpelling(
                             input.value
                         );
 
@@ -156,19 +162,7 @@ const ReaderFeedsContentFilter = {
                     }
 
                     this.blockedKeywordsDraft =
-                        this.normalizeKeywordList(
-                            this.blockedKeywordsDraft
-                        );
-
-                    if (
-                        !this.blockedKeywordsDraft.includes(
-                            value
-                        )
-                    ) {
-                        this.blockedKeywordsDraft.push(
-                            value
-                        );
-                    }
+                        this.normalizeBlockedKeywordDraft([...this.blockedKeywordsDraft, value]);
 
                     input.value = '';
 
@@ -177,7 +171,7 @@ const ReaderFeedsContentFilter = {
 
                 editContentFilterKeyword(index, input) {
                     const value =
-                        this.normalizeKeywordPhrase(
+                        ReaderSmartFeedback.savedSpelling(
                             input.value
                         );
 
@@ -195,7 +189,7 @@ const ReaderFeedsContentFilter = {
                     }
 
                     this.blockedKeywordsDraft =
-                        this.normalizeKeywordList(
+                        this.normalizeBlockedKeywordDraft(
                             this.blockedKeywordsDraft
                         );
 
@@ -204,17 +198,18 @@ const ReaderFeedsContentFilter = {
 
                 removeContentFilterKeyword(index) {
                     this.blockedKeywordsDraft.splice(index, 1);
-                    this.blockedKeywordsDraft = this.normalizeKeywordList(this.blockedKeywordsDraft);
+                    this.blockedKeywordsDraft = this.normalizeBlockedKeywordDraft(this.blockedKeywordsDraft);
                     this.scheduleContentFilterPreview();
                 },
 
                 contentFilterPreviewCount(keyword) {
-                    return this.contentFilterPreviewKeywordTotals.find(item => item.keyword === keyword)?.total || 0;
+                    const key = ReaderSmartFeedback.plain(keyword);
+                    return this.contentFilterPreviewKeywordTotals.find(item => ReaderSmartFeedback.plain(item.keyword) === key)?.total || 0;
                 },
 
                 selectContentFilterPreviewKeyword(keyword) {
                     const normalized =
-                        this.normalizeKeywordPhrase(
+                        ReaderSmartFeedback.savedSpelling(
                             keyword
                         );
 
@@ -245,7 +240,8 @@ const ReaderFeedsContentFilter = {
                         this.contentFilterPreviewLoading = false;
                         return;
                     }
-                    if (!keywords.includes(this.contentFilterPreviewKeyword)) this.contentFilterPreviewKeyword = keywords[keywords.length - 1];
+                    const selectedKey = ReaderSmartFeedback.plain(this.contentFilterPreviewKeyword);
+                    this.contentFilterPreviewKeyword = keywords.find(keyword => ReaderSmartFeedback.plain(keyword) === selectedKey) || keywords[keywords.length - 1];
                     const offset = append ? this.contentFilterPreview.length : 0;
                     if (!append) {
                         this.contentFilterPreview = [];
@@ -265,7 +261,9 @@ const ReaderFeedsContentFilter = {
                         const matches = Array.isArray(data.matches) ? data.matches : [];
                         this.contentFilterPreview = append ? [...this.contentFilterPreview, ...matches] : matches;
                         this.contentFilterPreviewTotal = Number(data.total) || 0;
-                        this.contentFilterPreviewKeyword = data.selectedKeyword || this.contentFilterPreviewKeyword;
+                        const returnedKey = ReaderSmartFeedback.plain(data.selectedKeyword);
+                        this.contentFilterPreviewKeyword = keywords.find(keyword => ReaderSmartFeedback.plain(keyword) === returnedKey)
+                            || this.contentFilterPreviewKeyword;
                         this.contentFilterPreviewKeywordTotals = Array.isArray(data.keywordTotals) ? data.keywordTotals : [];
                     } catch (error) {
                         if (requestId === this.contentFilterPreviewRequest) this.contentFilterPreviewError = error.message;
@@ -283,10 +281,12 @@ const ReaderFeedsContentFilter = {
                     this.contentFilterPreviewRequest++;
                     try {
                         const base = this.contentFilterDraftBase;
-                        const add = keywords.filter(keyword => !base.includes(keyword));
-                        const remove = base.filter(keyword => !keywords.includes(keyword));
+                        const baseKeys = new Set(base.map(ReaderSmartFeedback.plain));
+                        const draftKeys = new Set(keywords.map(ReaderSmartFeedback.plain));
+                        const add = keywords.filter(keyword => !baseKeys.has(ReaderSmartFeedback.plain(keyword)));
+                        const remove = base.filter(keyword => !draftKeys.has(ReaderSmartFeedback.plain(keyword)));
                         if (add.length || remove.length) await this.changeContentFilterKeywords({ add, remove });
-                        this.blockedKeywordsDraft = [...this.blockedKeywords];
+                        this.blockedKeywordsDraft = this.normalizeBlockedKeywordDraft(this.blockedKeywords);
                         this.contentFilterSettingsOpen = false;
                     } catch (error) {
                         this.contentFilterError = error.message;

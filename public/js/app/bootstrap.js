@@ -100,8 +100,8 @@ const ReaderAppBootstrap = {
                                 const state = JSON.parse(saved);
                                 const age = Date.now() - (state.savedAt || 0);
                                 if (state.articles && state.articles.length > 0) {
+                                    const currentMatching = state.keywordMatchingVersion === ReaderVietnameseText.version;
                                     this.feeds = state.feeds || [];
-                                    this.articles = state.articles || [];
                                     this.pendingReadLinks = new Set(this.dedupeStateLinks(state.pendingReadLinks));
                                     this.pendingUnreadLinks = new Set(this.dedupeStateLinks(state.pendingUnreadLinks));
                                     this.pendingRecentReadLinks = new Set(state.pendingRecentReadLinks || []);
@@ -132,28 +132,34 @@ const ReaderAppBootstrap = {
                                         this.selectedFilterValue = Object.prototype.hasOwnProperty.call(universalView || {}, 'value') ? universalView.value : (state.selectedFilterValue || 'news_vietnam');
                                         window.history.replaceState(null, null, `#${this.selectedFilterType}${this.selectedFilterValue ? '/' + this.selectedFilterValue : ''}`);
                                     }
-                                    cacheMatchesSmartDefault = this.selectedFilterType === state.selectedFilterType && this.selectedFilterValue === state.selectedFilterValue;
-                                    this.currentPage = state.currentPage || 1;
-                                    ReaderFeedPageSession.restore(this, state.feedPageSession);
-                                    this.hasMore = state.hasMore !== undefined ? state.hasMore : true;
                                     this.expandedCategories = state.expandedCategories || this.categories.map(c => c.name);
-                                    restoredFromCache = true;
-                                    // Robust multi-stage scroll position restoration (handles lazy image loading and viewport shifts on mobile)
-                                    const scrollY = cacheMatchesSmartDefault ? (state.scrollY || 0) : 0;
-                                    this.lastSavedScrollY = scrollY;
-                                    const restoreScroll = () => {
-                                        const sc = document.getElementById('scroll-container');
-                                        if (sc && scrollY > 0) sc.scrollTop = scrollY;
-                                    };
-                                    this.$nextTick(restoreScroll);
-                                    setTimeout(restoreScroll, 50);
-                                    setTimeout(restoreScroll, 200);
-                                    setTimeout(restoreScroll, 500);
-                                    // If state is older than 5 min, only update sync status right away without overwriting this.articles or resetting scroll
-                                    if (age > 5 * 60 * 1000) {
-                                        const bgRefresh = () => this.fetchSyncStatus();
-                                        if ('requestIdleCallback' in window) requestIdleCallback(bgRefresh);
-                                        else setTimeout(bgRefresh, 500);
+                                    if (!currentMatching) {
+                                        await this.fetchData();
+                                    } else {
+                                        this.articles = state.articles;
+                                        this.articleKeywordMatchingVersion = state.keywordMatchingVersion;
+                                        cacheMatchesSmartDefault = this.selectedFilterType === state.selectedFilterType && this.selectedFilterValue === state.selectedFilterValue;
+                                        this.currentPage = state.currentPage || 1;
+                                        ReaderFeedPageSession.restore(this, state.feedPageSession);
+                                        this.hasMore = state.hasMore !== undefined ? state.hasMore : true;
+                                        restoredFromCache = true;
+                                        // Robust multi-stage scroll position restoration (handles lazy image loading and viewport shifts on mobile)
+                                        const scrollY = cacheMatchesSmartDefault ? (state.scrollY || 0) : 0;
+                                        this.lastSavedScrollY = scrollY;
+                                        const restoreScroll = () => {
+                                            const sc = document.getElementById('scroll-container');
+                                            if (sc && scrollY > 0) sc.scrollTop = scrollY;
+                                        };
+                                        this.$nextTick(restoreScroll);
+                                        setTimeout(restoreScroll, 50);
+                                        setTimeout(restoreScroll, 200);
+                                        setTimeout(restoreScroll, 500);
+                                        // If state is older than 5 min, only update sync status right away without overwriting this.articles or resetting scroll
+                                        if (age > 5 * 60 * 1000) {
+                                            const bgRefresh = () => this.fetchSyncStatus();
+                                            if ('requestIdleCallback' in window) requestIdleCallback(bgRefresh);
+                                            else setTimeout(bgRefresh, 500);
+                                        }
                                     }
                                 } else {
                                     // Empty articles in cache — fetch fresh

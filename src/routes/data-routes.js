@@ -9,6 +9,7 @@ import { normalizeBlockedKeywordEntries, articleContentFilterMatches } from '../
 import { NormalizedSet, NormalizedMap, mapWithConcurrency, hasArticleState, getArticleState } from '../utils/article-utils.js';
 import { createFilteredFeedSnapshot, createForumViews } from '../feeds/tab-view-cache.js';
 import { createYielder } from '../utils/yield-budget.js';
+import VietnameseText from '../../public/js/vietnamese-text.cjs';
 
 const EMPTY_ARRAY = Object.freeze([]);
 const EMPTY_OBJECT = Object.freeze({});
@@ -156,6 +157,7 @@ export function registerDataRoutes({
         progress.activeForegroundRequests++;
         try {
         const startedAt = performance.now();
+        res.setHeader?.('X-Keyword-Matching-Version', String(VietnameseText.version));
         const filterType = req.query.filterType || 'today';
         // Stories is the only view. Old links used filterType smart (with smartMode top or classic),
         // or the view names below; they all open Stories.
@@ -177,8 +179,6 @@ export function registerDataRoutes({
         const timeline = recentReadAt || EMPTY_OBJECT;
 
         const hideRead = req.query.hideRead === 'true';
-        const searchQuery = req.query.searchQuery ? req.query.searchQuery.toLowerCase() : '';
-
         const simpleStreamingView = filterType === 'category' || filterType === 'feed';
         const orderedFeedView = simpleStreamingView || filterType === 'today';
         const forum = FORUM_FILTER_TYPES.has(filterType);
@@ -249,8 +249,8 @@ export function registerDataRoutes({
             }
         }
 
-        if (!orderedFeedView && searchQuery) {
-            const matchesSearch = value => String(value || '').toLowerCase().includes(searchQuery);
+        const matchesSearch = !orderedFeedView && VietnameseText.searchMatcher(req.query.searchQuery);
+        if (matchesSearch) {
             filteredArticles = filteredArticles.filter(a =>
                 matchesSearch(a.title) ||
                 matchesSearch(a.feedTitle) ||

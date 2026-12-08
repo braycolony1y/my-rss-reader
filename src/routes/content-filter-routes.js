@@ -1,12 +1,12 @@
 import { authMiddleware } from '../middleware/auth.js';
-import { normalizeBlockedKeywordEntries, articleContentFilterMatches, contentFilterPreviewLinkKey, normalizeBlockedText, combineContentFilterMatchDetails } from '../filters/content-filter.js';
+import { normalizeBlockedKeywordEntries, articleContentFilterMatches, contentFilterPreviewLinkKey, normalizeBlockedText, combineContentFilterMatchDetails, plainBlockedText } from '../filters/content-filter.js';
 import { cleanStoredCluster } from '../../smart-news.js';
 import { normalizeArticleTitle } from '../../feed-parsers.js';
 import { safeHttpUrl, normalizeStateUrl } from '../utils/article-utils.js';
 import { publishAppEvent } from '../events.js';
 import { articlesByLinks } from '../database/article-lookups.js';
 import { createIdfProvider, suggestKeywords, suggestionInputFor, SUGGESTION_LIMIT } from '../filters/keyword-suggestions.js';
-import { blockedKeywordChanges } from '../database/user-state.js';
+import { blockedKeywordChanges, BLOCKED_KEYWORD_TONE_ALIASES } from '../database/user-state.js';
 
 export function registerContentFilterRoutes({
     app,
@@ -74,24 +74,46 @@ export function registerContentFilterRoutes({
 
     app.get('/api/content-filter-settings', authMiddleware, async (req, res) => {
         const stored = await env.RSS_DATA.get('blockedArticleKeywords', { type: 'json' }) || [];
-        res.json({ keywords: normalizeBlockedKeywordEntries(stored).map(entry => entry.keyword) });
+        const keywords = normalizeBlockedKeywordEntries(stored).map(entry => entry.keyword);
+        if (JSON.stringify(keywords) === JSON.stringify(stored)) return res.json({ keywords });
+
+        // The running server already matches both spellings. Re-read under the
+        // writer transaction so cleanup cannot overwrite concurrent edits.
+        const result = await updateKeywords({});
+        if (result.changed?.includes('blockedArticleKeywords')) publishKeywords(result);
+        res.json({ keywords: result.keywords, revision: result.revision });
     });
+
+    async function updateKeywords(command) {
+        if (env.RSS_DATA.changeBlockedKeywords) return env.RSS_DATA.changeBlockedKeywords(command);
+        const key = 'blockedArticleKeywords';
+        let result;
+        await env.RSS_DATA.updateMany([key, BLOCKED_KEYWORD_TONE_ALIASES], current => {
+            const previousAliases = current[BLOCKED_KEYWORD_TONE_ALIASES] || [];
+            const { keywords, added, aliases } = blockedKeywordChanges(current[key], command, previousAliases);
+            const writes = {};
+            if (JSON.stringify(current[key] || []) !== JSON.stringify(keywords)) writes[key] = JSON.stringify(keywords);
+            if (JSON.stringify(previousAliases) !== JSON.stringify(aliases)) writes[BLOCKED_KEYWORD_TONE_ALIASES] = JSON.stringify(aliases);
+            result = { keywords, added, changed: Object.keys(writes) };
+            return writes;
+        }, { allowLargeReduction: true }); // The transaction checked the user's explicit changes above.
+        return result;
+    }
+
+    function publishKeywords(result) {
+        _contentFilterPreviewCache = null;
+        publishAppEvent('content-filter-changed', { keywords: result.keywords, revision: result.revision });
+    }
 
     async function saveKeywords(command, res, version) {
         let result;
         try {
-            if (env.RSS_DATA.changeBlockedKeywords) result = await env.RSS_DATA.changeBlockedKeywords(command);
-            else await env.RSS_DATA.updateMany(['blockedArticleKeywords'], current => {
-                result = blockedKeywordChanges(current.blockedArticleKeywords, command);
-                const json = JSON.stringify(result.keywords);
-                return JSON.stringify(current.blockedArticleKeywords) === json ? {} : { blockedArticleKeywords: json };
-            }, { allowLargeReduction: true }); // The transaction checked the user's explicit changes above.
+            result = await updateKeywords(command);
         } catch (error) {
             if (error.code === 'BLOCKED_KEYWORDS_REDUCTION') return res.status(409).json({ error: error.message });
             throw error;
         }
-        _contentFilterPreviewCache = null;
-        publishAppEvent('content-filter-changed', { keywords: result.keywords, revision: result.revision });
+        publishKeywords(result);
         res.json({ ok: true, version, keywords: result.keywords, added: result.added, revision: result.revision });
     }
 
@@ -103,11 +125,11 @@ export function registerContentFilterRoutes({
     });
 
     app.post('/api/content-filter-settings/changes/v1', authMiddleware, (req, res) => {
-        const { add = [], remove = [], keywords } = req.body || {};
+        const { add = [], remove = [], keywords, tonePlacement } = req.body || {};
         if (keywords !== undefined || !validList(add) || !validList(remove) || (!add.length && !remove.length)) {
             return res.status(400).json({ error: 'Keyword additions or removals are required.' });
         }
-        return saveKeywords({ add, remove }, res, 1);
+        return saveKeywords({ add, remove, tonePlacement: tonePlacement === true }, res, 1);
     });
 
     let _contentFilterPreviewCache = null;
@@ -161,7 +183,7 @@ export function registerContentFilterRoutes({
                 const linkKey = contentFilterPreviewLinkKey(article.link || '');
                 const originalKey = contentFilterPreviewLinkKey(article.originalLink || '');
                 const timeKey = Number.isFinite(Date.parse(pubDate)) ? Math.floor(Date.parse(pubDate) / 60000) : '';
-                const signature = [normalizeBlockedText(title), normalizeBlockedText(feedTitle), timeKey].join('|');
+                const signature = [plainBlockedText(title).toLowerCase(), plainBlockedText(feedTitle).toLowerCase(), timeKey].join('|');
                 let record = byLink.get(linkKey) || byLink.get(originalKey) || bySignature.get(signature);
                 if (!record) {
                     record = {

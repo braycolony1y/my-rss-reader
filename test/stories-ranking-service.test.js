@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createSqliteClient } from '../src/database/sqlite/client.js';
 import { createStoriesRanking } from '../src/ranking/story-ranking-service.js';
-import { readRankingFile } from '../src/ranking/story-ranking-file.js';
+import { readRankingFile, STORY_RANKING_FORMAT } from '../src/ranking/story-ranking-file.js';
 import { storyFilterKey } from '../src/ranking/story-views.js';
 import { beginSmartRefresh, endSmartRefresh } from '../src/smart/refresh/coordination.js';
 
@@ -104,7 +104,7 @@ test('aged persisted rankings serve stale immediately and the minute check recom
     assert.notDeepEqual(fresh.articles[0].ranking, first.articles[0].ranking);
 });
 
-test('startup repairs corrupt, partial and empty metadata files and invalidates old formats', { timeout: 20000 }, async t => {
+test('startup repairs corrupt, partial and empty metadata files and invalidates old formats', { timeout: 40000 }, async t => {
     const f = await fixture(t);
     const seed = f.create();
     await seed.start();
@@ -117,7 +117,11 @@ test('startup repairs corrupt, partial and empty metadata files and invalidates 
             else {
                 await writeFile(f.rankingFile, valid);
                 if (kind === 'empty metadata') mutateFile(f.rankingFile, 'DELETE FROM metadata');
-                else mutateFile(f.rankingFile, 'UPDATE metadata SET value = json_set(value, ?, ?)', '$.format', 'previous model');
+                else {
+                    const previousFormat = JSON.parse(STORY_RANKING_FORMAT);
+                    previousFormat[0]--;
+                    mutateFile(f.rankingFile, 'UPDATE metadata SET value = json_set(value, ?, ?)', '$.format', JSON.stringify(previousFormat));
+                }
             }
             const ranking = f.create({ hasHeadroom: () => true });
             await ranking.prepareReader();

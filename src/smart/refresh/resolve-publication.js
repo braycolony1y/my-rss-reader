@@ -1,5 +1,5 @@
 import { performance } from 'node:perf_hooks';
-import { buildPublicationClusterSnapshotAsync } from '../clustering/publication-snapshot.js';
+import { buildPublicationClusterSnapshotAsync, canRepairRetainedCoverage } from '../clustering/publication-snapshot.js';
 import { mergeRelationshipSteps } from '../clustering/relationships.js';
 import { resolveAmbiguousGroupsAsync } from '../clustering/resolver.js';
 import { pruneReviewGroup } from '../prefilter/boundaries.js';
@@ -37,6 +37,11 @@ export async function resolveSmartCandidates(context) {
           const pause = yielder.maybeYield('collectReviewArticles');
           if (pause) await pause;
         }
+      }
+      for (const cluster of existingClusters) {
+        if (canRepairRetainedCoverage(cluster, targetCategory)) articles.push(cluster, ...cluster.relatedArticles);
+        const pause = yielder.maybeYield('collectRetainedCoverage');
+        if (pause) await pause;
       }
       if (vectors.warmAsync) {
         await vectors.warmAsync(articles, yielder);
@@ -81,7 +86,8 @@ export async function resolveSmartCandidates(context) {
         isTargeted,
         targetCategory,
         storyIdRetentionClusters,
-        storyRelationships: mergedStoryRelationships
+        storyRelationships: mergedStoryRelationships,
+        vectorOf: article => article._vec || vectors.get(article)
       }, yielder)
     );
 

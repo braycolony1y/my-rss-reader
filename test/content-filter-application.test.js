@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createArticlePresentation } from '../src/articles/presentation.js';
 import { registerContentFilterRoutes } from '../src/routes/content-filter-routes.js';
+import { articleContentFilterMatches, normalizeBlockedKeywordEntries } from '../src/filters/content-filter.js';
 import { registerDataRoutes } from '../src/routes/data-routes.js';
 
 const image = 'https://example.com/photo.jpg';
 const recent = () => new Date().toISOString();
 const cluster = (id, title, extra = {}) => ({ clusterId: id, isCluster: true, link: `https://example.com/${id}`, title, smartCategory: 'news_global', pubDate: recent(), image, relatedArticles: [], ...extra });
 
-async function stories(blocked, clusters, overrides = {}) {
+async function stories(blocked, clusters, overrides = {}, query = {}) {
     const state = { smartClusters: clusters, smartRawArticles: [], smartClusterVersion: 'fixture', hiddenStates: [], readStates: [], blockedArticleKeywords: blocked, ...overrides };
     const presentation = createArticlePresentation({
         env: { RSS_DATA: { get: async key => state[key] } },
@@ -16,13 +17,13 @@ async function stories(blocked, clusters, overrides = {}) {
     });
     await presentation.startStoriesRanking();
     let result;
-    await presentation.serveSmartData({ query: { filterValue: 'news_global' } }, { setHeader() {}, json(data) { result = data; } });
+    await presentation.serveSmartData({ query: { filterValue: 'news_global', ...query } }, { setHeader() {}, json(data) { result = data; } });
     return result.articles;
 }
 
 const storyIds = articles => articles.map(article => article.clusterId).sort();
 
-async function list(blocked, articles) {
+async function list(blocked, articles, query = {}) {
     const state = { articles, blockedArticleKeywords: blocked, readStates: [] };
     let handler;
     registerDataRoutes({
@@ -31,7 +32,7 @@ async function list(blocked, articles) {
         prepareArticleForClient: async article => ({ link: article.link }),
     });
     let result;
-    await handler({ query: { filterType: 'category', filterValue: 'World' } }, { json: data => { result = data; } });
+    await handler({ query: { filterType: 'category', filterValue: 'World', ...query } }, { json: data => { result = data; } });
     return result.articles.map(article => article.link);
 }
 
@@ -42,6 +43,29 @@ const fixtures = () => [
     cluster('mixed', 'Tesla giảm giá xe điện', { relatedArticles: [{ link: 'https://example.com/m2', title: 'Hãng xe Mỹ điều chỉnh giá bán' }] }),
     cluster('other', 'Giá vàng hôm nay tăng'),
 ];
+
+test('filters collapse alternate spellings while snippets retain the source spelling and offsets', async () => {
+    const keys = normalizeBlockedKeywordEntries(['CƯỜI', 'cừơi'.normalize('NFD'), 'toà án', 'tòa án']);
+    assert.deepEqual(keys.map(entry => entry.keyword), ['cười', 'tòa án']);
+    const title = 'hoà '.repeat(50) + 'cừơi' + ' tạm biệt'.repeat(25);
+    assert.deepEqual(articleContentFilterMatches({ title }, keys, true), [{
+        field: 'title', fieldLabel: 'Title', keyword: 'cười', snippet: '…' + title.slice(110, 334) + '…'
+    }]);
+    assert.equal(articleContentFilterMatches({ title: 'toa án' }, keys), false);
+    assert.deepEqual(await list(['cười'], [{ title, link: 'https://example.com/match', feedCategory: 'World' }]), []);
+    assert.deepEqual(await stories(['tòa án'], [cluster('match', 'TOÀ ÁN'), cluster('unmarked', 'Toa án')]).then(storyIds), ['unmarked']);
+});
+
+test('search keeps partial queries working on ordered feeds, other lists and Stories', async () => {
+    const items = [cluster('court', 'Toà án'), cluster('partial', 'An toàn'), cluster('unmarked', 'Toa tàu')]
+        .map(article => ({ ...article, feedCategory: 'World' }));
+    for (const searchQuery of ['tòa', 'toà']) {
+        const links = items.slice(0, 2).map(article => article.link);
+        assert.deepEqual(await list([], items, { searchQuery }), links);
+        assert.deepEqual(await list([], items, { searchQuery, filterType: 'all' }), links);
+        assert.deepEqual(storyIds(await stories([], items, {}, { searchQuery })), ['court', 'partial']);
+    }
+});
 
 test('Stories sections hide clusters whose title or snippet matches a Content filter keyword, ignoring case', async () => {
     const shown = storyIds(await stories(['vinfast'], fixtures()));

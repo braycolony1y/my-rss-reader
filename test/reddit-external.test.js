@@ -25,6 +25,7 @@ test('mixed and persisted prefetch queues exclude Reddit before cache or network
     const news = 'https://publisher.example/article';
     const seen = [];
     const env = { RSS_DATA: { get: async key => key === 'articles' ? [{ link: reddit }, { link: news }]
+        : key === 'universalPrefetchMatchVersion' ? 1
         : key === 'universalPrefetchTargets' ? [{ link: reddit }] : [] } };
     const prefetch = createArticlePrefetch({ env, getCachedArticle: async url => { seen.push(url); return null; }, waitForHttpIdle: async () => {} });
     const next = await prefetch.triggerNextFiveArticlesPrefetch(news, true, [reddit, news]);

@@ -18,7 +18,15 @@ const ReaderSmartFeedback = {
                 return decoder.textContent;
             });
         }
-        return text.normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
+        return ReaderVietnameseText.canonicalize(text.replace(/\s+/g, ' ').trim().toLowerCase());
+    },
+    savedList(values) {
+        // Keep the spellings acknowledged by the server for exact v1 removals
+        // against versions that still store each spelling separately.
+        return [...new Set(values.map(ReaderSmartFeedback.savedSpelling).filter(Boolean))];
+    },
+    savedSpelling(value) {
+        return String(value || '').normalize('NFC').toLowerCase().trim();
     },
     keyword(value) {
         return String(value || '').normalize('NFC').replace(/\s+/g, ' ').trim().toLocaleLowerCase('vi-VN').slice(0, ReaderSmartFeedback.maxKeywordLength);
@@ -40,7 +48,10 @@ const ReaderSmartFeedback = {
         if (!article || !keywords.length) return false;
         const leadTexts = article.contentFilterLeadTexts;
         if (!leadTexts) return ReaderSmartFeedback.matches(article, keywords);
-        if (leadTexts.some(text => keywords.some(keyword => text.includes(keyword)))) return true;
+        if (leadTexts.some(text => {
+            const key = ReaderVietnameseText.canonicalizeNfc(text);
+            return keywords.some(keyword => key.includes(keyword));
+        })) return true;
         // A manual hide has already removed the stored lead from this card.
         return ReaderSmartFeedback.matches(article, keywords)
             && (article.relatedArticles || []).every(member => ReaderSmartFeedback.matches(member, keywords));
@@ -102,8 +113,13 @@ const ReaderSmartFeedback = {
                     if (!response.ok) throw new Error('Could not load suggestions.');
                     const data = await response.json();
                     if (this.feedbackSession?.token !== session.token) return;
-                    const known = new Set(session.chips.map(chip => chip.keyword));
-                    const suggested = (data.suggestions || []).map(item => ReaderSmartFeedback.keyword(item.keyword)).filter(keyword => keyword && !known.has(keyword));
+                    const known = new Set([...this.blockedKeywords, ...session.chips.map(chip => chip.keyword)].map(ReaderSmartFeedback.plain));
+                    const suggested = (data.suggestions || []).map(item => ReaderSmartFeedback.keyword(item.keyword)).filter(keyword => {
+                        const key = ReaderSmartFeedback.plain(keyword);
+                        if (!key || known.has(key)) return false;
+                        known.add(key);
+                        return true;
+                    });
                     session.chips = [...suggested.map(keyword => ({ keyword, typed: false, selected: false })), ...session.chips];
                     if (!suggested.length && !session.chips.length) this.feedbackMessage = 'No suggestions for this story. Type your own words below.';
                 } catch (error) {
@@ -143,7 +159,8 @@ const ReaderSmartFeedback = {
                 for (const part of String(session.input || '').split(',')) {
                     const keyword = ReaderSmartFeedback.keyword(part);
                     if (!keyword) continue;
-                    const existing = session.chips.find(chip => chip.keyword === keyword);
+                    const key = ReaderSmartFeedback.plain(keyword);
+                    const existing = session.chips.find(chip => ReaderSmartFeedback.plain(chip.keyword) === key);
                     if (existing) { existing.selected = true; count++; continue; }
                     if (session.chips.filter(chip => chip.typed).length >= ReaderSmartFeedback.maxKeywords) {
                         this.feedbackMessage = `You can add up to ${ReaderSmartFeedback.maxKeywords} words at a time.`;
@@ -211,10 +228,10 @@ const ReaderSmartFeedback = {
                     this.blockedKeywordRevision = revision;
                 }
                 const previous = this.blockedKeywords;
-                const next = this.normalizeKeywordList(keywords);
+                const next = ReaderSmartFeedback.savedList(keywords);
                 if (previous.length === next.length && previous.every((keyword, index) => keyword === next[index])) return;
                 this.blockedKeywords = next;
-                if (!this.contentFilterSettingsOpen) this.blockedKeywordsDraft = [...this.blockedKeywords];
+                if (!this.contentFilterSettingsOpen) this.blockedKeywordsDraft = [...next];
                 const current = new Set(this.blockedKeywords.map(ReaderSmartFeedback.plain));
                 if (previous.some(keyword => !current.has(ReaderSmartFeedback.plain(keyword)))) {
                     void this.reconcileKeywordCards?.();
@@ -232,7 +249,7 @@ const ReaderSmartFeedback = {
                 try {
                     const response = await fetch('/api/content-filter-settings/changes/v1', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ add, remove }), keepalive: true
+                        body: JSON.stringify({ add, remove, tonePlacement: true }), keepalive: true
                     });
                     if (response.status === 404 || response.status === 405) {
                         throw Error('Could not save filters. This server is still updating. Please try again.');
@@ -274,7 +291,9 @@ const ReaderSmartFeedback = {
                         this.showFeedbackToast({ kind: 'story', article: { link: article.link, originalLink: article.originalLink }, message: 'Story hidden.' });
                         return;
                     }
-                    const { added = [] } = await this.changeContentFilterKeywords({ add: keywords });
+                    const saved = new Set(this.blockedKeywords.map(ReaderSmartFeedback.plain));
+                    const add = keywords.filter(keyword => !saved.has(ReaderSmartFeedback.plain(keyword)));
+                    const { added = [] } = add.length ? await this.changeContentFilterKeywords({ add }) : {};
                     this.feedbackBusy = false;
                     this.cancelSmartFeedback();
                     const quoted = keywords.map(keyword => `“${keyword}”`).join(', ');

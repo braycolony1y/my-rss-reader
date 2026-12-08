@@ -7,7 +7,7 @@ import { createRepository, measureCollection } from './repository.js';
 import { createCacheFiles } from './cache-files.js';
 import { openSqlite } from './connection.js';
 import { ARTICLE_KEYS, SMART_GENERATION_ARRAYS, SMART_PREFILTER_RECORDS } from './codec.js';
-import { articleStateChanges, blockedKeywordChanges, ARTICLE_STATE_LISTS, ARTICLE_STATE_LIMIT, RECENT_READ_LIMIT } from '../user-state.js';
+import { articleStateChanges, blockedKeywordChanges, BLOCKED_KEYWORD_TONE_ALIASES, ARTICLE_STATE_LISTS, ARTICLE_STATE_LIMIT, RECENT_READ_LIMIT } from '../user-state.js';
 import { normalizeStateUrl } from '../../utils/state-url.js';
 
 const readOnly = workerData.lane !== 'writer' && Boolean(workerData.lane);
@@ -352,9 +352,15 @@ async function dispatch(action,args,{ phases, keys, cpu }, transfer) {
                 }
                 if (action === 'changeBlockedKeywords') {
                     const key = 'blockedArticleKeywords';
-                    const result = blockedKeywordChanges(readJson(key), args);
-                    const changed = measureCollection(keys, key, timing => repository.patchOrderedArray(key, result.keywords, timing));
-                    return { ...result, revision: descriptor(key).revision, changed: changed ? [key] : [] };
+                    const current = readJson(key) || [];
+                    const previousAliases = readJson(BLOCKED_KEYWORD_TONE_ALIASES) || [];
+                    const { keywords, added, aliases } = blockedKeywordChanges(current, args, previousAliases);
+                    const changed = [];
+                    for (const [name, before, after] of [[key, current, keywords], [BLOCKED_KEYWORD_TONE_ALIASES, previousAliases, aliases]]) {
+                        if (JSON.stringify(before) !== JSON.stringify(after) &&
+                            measureCollection(keys, name, timing => repository.patchOrderedArray(name, after, timing))) changed.push(name);
+                    }
+                    return { keywords, added, revision: descriptor(key)?.revision, changed };
                 }
                 const { list, links, forceAdd } = args;
                 if (!ARTICLE_STATE_LISTS.includes(list)) throw Error('Invalid article state collection');

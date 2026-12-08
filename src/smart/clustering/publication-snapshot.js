@@ -9,6 +9,7 @@ import { hostFromUrl } from '../sources/identity.js';
 import { buildCluster, cleanStoredCluster } from './cluster.js';
 import { attachBroaderStorySteps } from './relationships.js';
 import { integrateReviewSteps } from './review-groups.js';
+import { eligibleCoverageSize, splitCoverageBridgeSteps } from './bridge-repair.js';
 import { runSynchronously, runYielding } from '../../utils/yield-budget.js';
 
 function* assertCandidateMembership(candidates, rawGroups) {
@@ -60,6 +61,13 @@ function getLatestClusterCoverageTime(cluster) {
   return Number.isFinite(latest) ? latest : NaN;
 }
 
+export function canRepairRetainedCoverage(cluster, targetCategory, now = Date.now()) {
+  if (targetCategory && cluster.smartCategory !== targetCategory) return false;
+  if (!eligibleCoverageSize((cluster.relatedArticles?.length || 0) + 1)) return false;
+  const age = now - getLatestClusterCoverageTime(cluster);
+  return age > 72 * HOUR_MS && age <= 7 * DAY_MS;
+}
+
 function* buildPublicationClusterSteps({
   candidates,
   autoMergedClusters,
@@ -71,7 +79,8 @@ function* buildPublicationClusterSteps({
   isTargeted,
   targetCategory,
   storyIdRetentionClusters,
-  storyRelationships = []
+  storyRelationships = [],
+  vectorOf
 }) {
   const decisions = capturePrefilterDecisions();
   const integrated = yield* integrateReviewSteps(autoMergedClusters, reviewedClusters, reviewGroups);
@@ -85,10 +94,22 @@ function* buildPublicationClusterSteps({
   existingClusters = yield* survivingClusterSteps(existingClusters, buildCluster, decisions);
   yield* assertCandidateMembership(candidates, rawGroups);
 
+  const repairedIds = new Map();
+  for (const group of autoMergedClusters) {
+    if (group.repairedHeadKey) repairedIds.set(group.repairedHeadKey, group.clusterId);
+    yield 'indexRepairedStoryIds';
+  }
+  const preferredIds = new Map();
   const newClusters = [];
   for (const group of rawGroups) {
     const cluster = buildCluster(group.articles, { validated: true, verification: group.verification });
-    if (cluster) newClusters.push(cluster);
+    if (cluster) {
+      newClusters.push(cluster);
+      if (repairedIds.size) {
+        const head = group.articles.find(article => repairedIds.has(article.articleKey));
+        if (head) preferredIds.set(cluster.link, repairedIds.get(head.articleKey));
+      }
+    }
     yield 'buildClusters';
   }
   const currentLinks = new Set();
@@ -98,27 +119,30 @@ function* buildPublicationClusterSteps({
   }
 
   const sevenDaysAgo = Date.now() - 7 * DAY_MS;
-  const untouched = [];
+  let clusters = [];
   for (const source of [clusterVersionChanged ? [] : existingClusters, contentFilteredClusters]) {
     for (const cluster of source) {
       yield 'selectOldClusters';
       if (cluster?.link && currentLinks.has(cluster.link)) continue;
       if (Array.isArray(cluster?.relatedArticles) &&
           cluster.relatedArticles.some(article => article.link && currentLinks.has(article.link))) continue;
-      if (isTargeted && targetCategory && cluster.smartCategory !== targetCategory) {
-        untouched.push(cluster);
-        continue;
+      const otherCategory = isTargeted && targetCategory && cluster.smartCategory !== targetCategory;
+      if (!otherCategory && !(getLatestClusterCoverageTime(cluster) >= sevenDaysAgo)) continue;
+      const repair = vectorOf && source === existingClusters && canRepairRetainedCoverage(cluster, targetCategory);
+      const parts = repair && (yield* splitCoverageBridgeSteps([cluster, ...cluster.relatedArticles], vectorOf));
+      if (parts) {
+        for (const part of parts) {
+          const child = buildCluster(part, { validated: true, verification: cluster.verification });
+          preferredIds.set(child.link, part.includes(cluster) && cluster.clusterId ? cluster.clusterId : child.clusterId);
+          clusters.push(child);
+          yield 'buildRepairedRetainedCoverage';
+        }
+      } else {
+        const cleaned = cleanStoredCluster(cluster);
+        if (cleaned) clusters.push(cleaned);
       }
-      const at = getLatestClusterCoverageTime(cluster);
-      if (Number.isFinite(at) && at >= sevenDaysAgo) untouched.push(cluster);
+      yield 'repairOldClusters';
     }
-  }
-
-  let clusters = [];
-  for (const cluster of untouched) {
-    const cleaned = cleanStoredCluster(cluster);
-    if (cleaned) clusters.push(cleaned);
-    yield 'repairOldClusters';
   }
   for (const cluster of newClusters) {
     clusters.push(cluster);
@@ -144,7 +168,7 @@ function* buildPublicationClusterSteps({
   );
   yield 'sortClusters';
 
-  clusters = yield* retainStoryIdSteps(clusters, storyIdRetentionClusters);
+  clusters = yield* retainStoryIdSteps(clusters, storyIdRetentionClusters, preferredIds);
   const activeRelationships = [];
   if (storyRelationships.length) {
     const activeIds = new Set();

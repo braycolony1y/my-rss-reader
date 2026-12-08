@@ -191,6 +191,17 @@ test('A/B/P/Q/R/S refresh, deterministic resolution, failure retention and expli
     );
     assert.equal(steps.length, 1);
     assert.match(steps[0], /rebind=.*reviewPrep=.*warm=.*prune=.*resolver=.*relationships=.*snapshot=.*inputs=.*longestSync=\w+:[\d.]+ms$/);
+
+    const beforePolicyChange = workerCalls;
+    values.smartAiConfig = values.smartAiConfig.replace('deterministic-resolver-v2', 'deterministic-resolver-v1');
+    result = await engine.sync(progress, category);
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.skipped, undefined);
+    assert.equal(result.metrics.unchangedArticles, 2);
+    assert.equal(result.metrics.rebuildReason, null);
+    assert.equal(workerCalls, beforePolicyChange + 1);
+    assert.equal((await engine.sync(progress, category)).skipped, true);
+    assert.equal(workerCalls, beforePolicyChange + 1);
   } finally {
     global.fetch=oldFetch;
     if(oldWebEnabled===undefined)delete process.env.GEMINI_WEB_ENABLED;else process.env.GEMINI_WEB_ENABLED=oldWebEnabled;

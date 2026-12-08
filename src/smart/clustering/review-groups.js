@@ -112,12 +112,13 @@ function* prepareReviewGroups(groups, automatic) {
     yield 'prepareReviewGroups';
   }
 
-  // Structural groups sharing a component must be partitioned together.
+  // Review requests sharing a component must be decided together. Applying
+  // two separate pair decisions would let their shared article bridge them.
   for (let i = 0; i < result.length; i++) {
     for (let j = i + 1; j < result.length;) {
       yield 'combineReviewGroups';
       const ids = new Set(result[i].articles.map(getArticleId));
-      if ((result[i].fullRepartition || result[j].fullRepartition) && result[j].articles.some(a => ids.has(getArticleId(a)))) {
+      if (result[j].articles.some(a => ids.has(getArticleId(a)))) {
         const merged = yield* indexArticles([...result[i].articles, ...result[j].articles]);
         const touched = new Set(
           [...merged.keys()]

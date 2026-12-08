@@ -5,6 +5,10 @@ import {
   isPairWithinComparisonScope,
   MatchDecision
 } from './src/smart/clustering/similarity.js';
+import { eligibleCoverageSize, splitCoverageBridge } from './src/smart/clustering/bridge-repair.js';
+import { coverageSupport, independentSupportSteps } from './src/smart/clustering/resolver.js';
+import { stableId as storyId } from './src/smart/articles/identity.js';
+import { createYielder, runYielding } from './src/utils/yield-budget.js';
 
 const { HierarchicalNSW } = hnswlib;
 
@@ -205,7 +209,7 @@ function extractExistingState(
       )
     ];
 
-    const memberKeys = [
+    const storedKeys = [
       ...new Set(
         candidateMembers
           .map(member =>
@@ -213,13 +217,12 @@ function extractExistingState(
               member?.articleKey || member?.link
             )
           )
-          .filter(
-            key =>
-              key &&
-              activeArticlesByKey.has(key) && activeArticlesByKey.get(key)._status !== 'MODIFIED'
-          )
+          .filter(Boolean)
       )
     ];
+    const memberKeys = storedKeys.filter(key =>
+      activeArticlesByKey.has(key) && activeArticlesByKey.get(key)._status !== 'MODIFIED'
+    );
 
     if (!memberKeys.length) {
       continue;
@@ -252,8 +255,10 @@ function extractExistingState(
         memberKeys: [],
         representativeKey:
           memberKeys[0],
-        original: cluster
+        original: cluster,
+        complete: true
       };
+    descriptor.complete &&= storedKeys.length === memberKeys.length;
 
     descriptor.memberKeys.push(
       ...memberKeys
@@ -363,6 +368,7 @@ class UnionFind {
       new Map();
     this.existingClusterIds =
       new Map();
+    this.samples = new Map();
 
     for (
       const articleKey
@@ -387,6 +393,7 @@ class UnionFind {
         articleKey,
         new Set()
       );
+      this.samples.set(articleKey, [articleKey]);
     }
   }
 
@@ -517,6 +524,8 @@ class UnionFind {
     );
 
     this.size.delete(rootB);
+    this.samples.set(rootA, [...this.samples.get(rootA), ...this.samples.get(rootB)].slice(0, 8));
+    this.samples.delete(rootB);
 
     this.existingClusterIds.set(
       rootA,
@@ -1011,6 +1020,29 @@ export async function runIncrementalHnswClustering(
       activeArticlesByKey,
       activeArticles.length
     );
+  const yielder = createYielder();
+  const repairedHeads = new Map();
+  const descriptors = [];
+  let repairedStoredClusters = 0;
+  for (const descriptor of previousState.descriptors) {
+    const parts = descriptor.complete && eligibleCoverageSize(descriptor.memberKeys.length)
+      ? await splitCoverageBridge(descriptor.memberKeys.map(key => activeArticlesByKey.get(key)), yielder)
+      : null;
+    if (!parts) {
+      descriptors.push(descriptor);
+    } else {
+      repairedStoredClusters++;
+      for (const part of parts) {
+        const memberKeys = part.map(article => article.articleKey);
+        const id = memberKeys.includes(descriptor.representativeKey) ? descriptor.id : storyId(part.map(article => article.link).sort().join('|'));
+        repairedHeads.set(id, memberKeys[0]);
+        descriptors.push({ ...descriptor, id, memberKeys, representativeKey: memberKeys[0] });
+        previousState.previousClustersById.set(id, descriptor.original);
+      }
+    }
+    const pause = yielder.maybeYield('repairStoredCoverage');
+    if (pause) await pause;
+  }
 
   console.log(
     '[HNSW DEBUG] Existing state',
@@ -1145,7 +1177,7 @@ export async function runIncrementalHnswClustering(
    */
   for (
     const descriptor
-    of previousState.descriptors
+    of descriptors
   ) {
     const [
       firstArticleKey,
@@ -1623,18 +1655,20 @@ export async function runIncrementalHnswClustering(
           )
           : null;
 
-      if (
-        representativeResult
-          ?.decision !==
-        MatchDecision.AUTO_MERGE
-      ) {
+      const sample = root => unionFind.samples.get(root).map(key => activeArticlesByKey.get(key));
+      const representativesMatch = representativeResult?.decision === MatchDecision.AUTO_MERGE;
+      const independentlySupported = representativesMatch && await runYielding(
+        independentSupportSteps(sample(rootA), sample(rootB), edge.articleA, edge.articleB,
+          (a, b) => isPairWithinComparisonScope(a, b) && coverageSupport(a, b)), yielder
+      );
+      if (!independentlySupported) {
         addBestEdge(
           reviewEdges,
           createReviewEdge(
             edge.articleA,
             edge.articleB,
             edge.similarity,
-            'component_representatives_do_not_auto_merge',
+            representativesMatch ? 'component_link_has_no_independent_support' : 'component_representatives_do_not_auto_merge',
             representativeResult
               ?.conflicts ||
             edge.conflicts,
@@ -1748,6 +1782,7 @@ export async function runIncrementalHnswClustering(
       id: clusterId,
       established: existingIds.length > 0,
       clusterId,
+      ...(repairedHeads.has(clusterId) ? { repairedHeadKey: repairedHeads.get(clusterId) } : {}),
       articles: members,
 
       verified:
@@ -1954,6 +1989,7 @@ export async function runIncrementalHnswClustering(
     autoMergedClusters,
     ambiguousGroups,
     metrics: { existingMembershipsReused: activeArticles.length - queryArticles.length,
+      repairedStoredClusters,
       affectedClustersReconsidered: new Set(queryArticles.map(a => unionFind.find(a.articleKey))).size,
       deterministicMatches: decisionStats.auto, deterministicNonMatches: decisionStats.reject }
   };

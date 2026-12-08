@@ -20,6 +20,8 @@ test('event token matching ignores filler words and numbers', () => {
     const different = eventMatch('Central bank announces interest rate cut', 'Volcano erupts near island resort');
     assert.ok(same.similarity > different.similarity);
     assert.equal(different.shared, 0);
+    assert.deepEqual(eventMatch('Toà án xét xử', 'Tòa án xét xử'), { shared: 4, similarity: 1 });
+    assert.equal(eventMatch('hoa', 'hòa').shared, 0);
 });
 
 test('configured source destinations drive eligibility', () => {

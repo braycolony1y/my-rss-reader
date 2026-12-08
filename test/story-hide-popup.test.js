@@ -37,6 +37,7 @@ async function setup({ keywords = ['giá vàng'], suggestions = [{ keyword: 'vin
     const context = vm.createContext({ console, crypto, AbortController, setTimeout, clearTimeout, fetch, URLSearchParams,
         window: { innerWidth: 1440, innerHeight: 900 }, document: { querySelector: () => null, activeElement: null } });
     vm.runInContext(await readFile('public/js/feeds/reading-state.js', 'utf8'), context);
+    vm.runInContext(await readFile('public/js/vietnamese-text.cjs', 'utf8'), context);
     vm.runInContext(await readFile('public/js/smart/feedback-picker.js', 'utf8') + '\nthis.factory = ReaderSmartFeedback;', context);
     const ui = context.factory.create();
     const states = vm.runInContext('ReaderFeedsReadingState.create()', context);
@@ -189,6 +190,8 @@ test('preview uses server normalization for decimal, hex and named entities and 
     ui.feedbackSession.input = 'TÔN VINH BẢN SẮC VĂN HÓA'.normalize('NFD');
     assert.equal(ui.feedbackPreviewText, '1 story in view would be hidden');
     ui.feedbackSession.input = 'tôn vinh bản sắc văn hoá';
+    assert.equal(ui.feedbackPreviewText, '1 story in view would be hidden');
+    ui.feedbackSession.input = 'tôn vinh bản sắc văn hoa';
     assert.equal(ui.feedbackPreviewText, '0 stories in view would be hidden');
     ui.feedbackSession.input = 't&ocirc;n vinh bản sắc văn hóa';
     assert.equal(ui.feedbackPreviewText, '1 story in view would be hidden');
@@ -225,7 +228,7 @@ test('confirm adds only new keywords to Content filters, hides cards at once and
     assert.equal(ui.feedbackSession, null);
     assert.deepEqual(stored(), ['giá vàng', 'vinfast', 'hà tĩnh', 'nhà máy']);
     const post = calls.find(call => call.method === 'POST');
-    assert.deepEqual(post.body, { add: ['vinfast', 'hà tĩnh', 'nhà máy'], remove: [] });
+    assert.deepEqual(post.body, { add: ['vinfast', 'hà tĩnh', 'nhà máy'], remove: [], tonePlacement: true });
     assert.equal(calls.some(call => call.path === '/api/content-filter-settings' && call.method === 'GET'), false);
     assert.deepEqual(JSON.parse(JSON.stringify(ui.feedbackToast.added)), ['hà tĩnh', 'nhà máy']);
     assert.match(ui.feedbackToast.message, /Content filters applied for/);

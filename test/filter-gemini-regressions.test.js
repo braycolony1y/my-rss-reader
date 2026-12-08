@@ -86,7 +86,7 @@ test('filter route acknowledges only after durable storage and permits explicitl
     const routes = new Map(); const gate = deferred(); let stored; let acknowledged = false;
     registerContentFilterRoutes({ app: { get() {}, post: (url, ...handlers) => routes.set(url, handlers.at(-1)) },
         env: { RSS_DATA: { updateMany: async (keys, update, options) => {
-            assert.deepEqual(keys, ['blockedArticleKeywords']);
+            assert.deepEqual(keys, ['blockedArticleKeywords', 'blockedKeywordToneAliases']);
             assert.equal(options.allowLargeReduction, true);
             await gate.promise;
             stored = JSON.parse(update({ blockedArticleKeywords: ['old'] }).blockedArticleKeywords);
@@ -118,6 +118,34 @@ test('the new reader rolls back against a legacy or unknown keyword endpoint wit
     window.fetch = async () => ({ ok: true, json: async () => ({ ok: true, version: 99, keywords: [], added: [] }) });
     await assert.rejects(app.changeContentFilterKeywords({ remove: [stored[0]] }), /Could not save/);
     assert.deepEqual([...app.blockedKeywords], stored);
+});
+
+test('a new reader preserves both saved spellings against a server with exact v1 matching', async t => {
+    const { app, window } = reader(t);
+    let stored = ['toà án', 'tòa án', 'giá vàng'];
+    const writes = [];
+    window.fetch = async (url, options) => {
+        assert.equal(url, '/api/content-filter-settings/changes/v1');
+        const { add, remove } = JSON.parse(options.body);
+        writes.push({ add, remove });
+        stored = [...stored.filter(keyword => !remove.includes(keyword)), ...add];
+        return { ok: true, json: async () => ({ ok: true, version: 1, keywords: stored, added: add }) };
+    };
+    app.applyFeedbackKeywordList(stored);
+    app.contentFilterLoaded = true;
+    app.openContentFilterSettings();
+    assert.deepEqual([...app.blockedKeywordsDraft], ['tòa án', 'giá vàng']);
+    app.editContentFilterKeyword(0, { value: 'toà án' });
+    app.addContentFilterKeyword({ value: 'cừơi' });
+    await app.saveContentFilterSettings();
+    assert.deepEqual(writes, [{ add: ['cừơi'], remove: [] }]);
+    assert.deepEqual(stored, ['toà án', 'tòa án', 'giá vàng', 'cừơi']);
+
+    app.openContentFilterSettings();
+    app.removeContentFilterKeyword(0);
+    await app.saveContentFilterSettings();
+    assert.deepEqual(writes[1], { add: [], remove: ['toà án', 'tòa án'] });
+    assert.deepEqual(stored, ['giá vàng', 'cừơi']);
 });
 
 test('duplicate keyword acknowledgements let the open tab restore server-filtered cards without a full reload', async t => {

@@ -233,6 +233,12 @@ async fetchData(isLoadMore = false, skipPageReset = false, keepVisible = false, 
                                 }
                             }
                             this.hasMore = data.hasMore !== undefined ? data.hasMore : false;
+                            const matchingVersion = Number(res.headers?.get?.('X-Keyword-Matching-Version')) || 0;
+                            if ((keepVisible || isLoadMore) && previousCount && this.articleKeywordMatchingVersion !== matchingVersion) {
+                                this.articleKeywordMatchingVersion = 0;
+                            } else {
+                                this.articleKeywordMatchingVersion = matchingVersion;
+                            }
                             ReaderFeedPageSession.accept(this, feedPageTransaction, data);
                             const result = { ok: true, page: requestedPage, added: isLoadMore ? this.articles.length - previousCount : this.articles.length };
                             this._lastArticlePageResult = result;

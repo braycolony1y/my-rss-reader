@@ -411,6 +411,20 @@ test('keywords normalize on save only, with case-insensitive deduplication', asy
     assert.deepEqual(rules[0].keywords,['vinfast','green sm']);
 });
 
+test('an existing Board rule matches Vietnamese tone variants and saves a single standard keyword', async t => {
+    const rule = { id: 'old', keywords: ['CỪƠI', 'cười'], enabled: true, source: 'feed-A' };
+    const { service, values } = await fixture(t, { values: { cacheAutoRules: [rule] } });
+    assert.deepEqual((await service.status()).rules[0].keywords, ['cười']);
+    assert.deepEqual(values.cacheAutoRules[0].keywords, ['CỪƠI', 'cười']);
+    const fresh = { link: url, title: 'CỪƠI cùng bạn', feedUrl: 'feed-A', pubDate: '2026-09-06T00:01:00Z' };
+    await service.observe([fresh,
+        { ...fresh, link: 'https://voz.vn/t/other.456/', feedUrl: 'feed-B' },
+        { ...fresh, link: 'https://voz.vn/t/untoned.789/', title: 'cươi cùng bạn' }]);
+    assert.deepEqual(values.boardStates, [canonicalUrl(url)]);
+    assert.deepEqual((await service.saveRules([rule]))[0].keywords, ['cười']);
+    assert.deepEqual(values.cacheAutoRules[0].keywords, ['cười']);
+});
+
 test('post resume resolves the archived permanent ID even after renumbering', async()=>{
     const {archivePage}=await import('../src/board/presentation.js');
     const record={thread_id:id,url,posts:{10:post(10),30:post(30,'Moved',79,4)},legacy_snapshots:[]};

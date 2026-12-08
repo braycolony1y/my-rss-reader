@@ -7,6 +7,7 @@ import { integrateIncrementalReviews, prepareIncrementalReviewGroups, prepareInc
 import { buildPublicationClusterSnapshot, buildPublicationClusterSnapshotAsync } from '../src/smart/clustering/publication-snapshot.js';
 import { canReuseSmartSnapshot } from '../src/smart/refresh/reuse-policy.js';
 import { createYielder } from '../src/utils/yield-budget.js';
+import { hanoiCoverage } from './helpers/smart-bridge-fixture.js';
 
 const T0 = Date.parse('2026-11-20T08:00:00.000Z');
 const at = hours => new Date(T0 + hours * 3600_000).toISOString();
@@ -26,12 +27,64 @@ const boeingB = article('wire-b', 'Justice Department reaches $4.3 billion settl
 test('evidence extraction finds entities, money, percent and places and folds diacritics', () => {
   const evidence = extractEvidence(article('x', 'Thủ tướng Phạm Minh Chính thăm Hà Nội, cam kết 25 tỷ USD', { language: 'vi' }));
   assert.ok(evidence.places.has('ha noi'));
-  assert.ok([...evidence.phrases].some(phrase => phrase.startsWith('pham minh')));
+  assert.ok(evidence.phrases.has('minh chinh'));
+  assert.ok(!evidence.phrases.has('pham minh'));
   assert.equal(extractNumbers('25 tỷ USD').has('money:25000000000'), true);
   assert.equal(extractNumbers('$25 billion').has('money:25000000000'), true);
   assert.equal(extractNumbers('Giá tăng 3,5%').has('percent:3.5'), true);
   assert.equal(extractNumbers('năm 2026 và 12 người').size, 0);
   assert.equal(extractNumbers('1.250.000 đồng').has('money:1250000'), true);
+});
+
+test('Vietnamese institutional abbreviations and common name prefixes give no entity point', () => {
+  const a = article('x', 'TP HCM, UBND, HĐND, CSĐT, CQĐT, CSGT, BCA, QL, KCN, TTXVN, PCCC, THPT, THCS, ĐH, GS, TS, PGS, BS: Nguyễn Văn Nam', { language: 'vi' });
+  const b = article('y', 'TP.HCM, UBND, HDND, CSDT, CQDT, CSGT, BCA, QL, KCN, TTXVN, PCCC, THPT, THCS, DH, GS, TS, PGS, BS: Nguyễn Văn Sơn', { language: 'vi' });
+  assert.equal(extractEvidence(a).acronyms.size, 0);
+  const score = scorePair(a, b, { vectorOf: pairVectors(a, b, 0.92) });
+  assert.equal(score.entityPoints, 0);
+  assert.equal(score.placePoints, 1);
+  assert.equal(score.merge, false);
+});
+
+test('overlapping names and their repeated mentions count once, independent entities count twice', () => {
+  const a = article('x', 'Vụ nổ phố Nguyễn Văn Tuyết tại Hà Nội', { language: 'vi', description: 'Phố Nguyễn Văn Tuyết tại Hà Nội.' });
+  const b = article('y', 'Điều tra vụ nổ phố Nguyễn Văn Tuyết', { language: 'vi', description: 'Phố Nguyễn Văn Tuyết tại Hà Nội.' });
+  const points = (a, b) => scorePair(a, b, { vectorOf: pairVectors(a, b, 0.92) }).entityPoints;
+  assert.equal(points(a, b), 1);
+  a.description += ' Phạm Minh Chính phát biểu.';
+  b.description += ' Phạm Minh Chính chủ trì cuộc họp.';
+  assert.equal(points({ ...a }, { ...b }), 2);
+  const c = article('z', 'Tin mới về New York Stock Exchange', { description: 'New York Stock Exchange giao dịch sáng nay.' });
+  assert.equal(points(c, { ...c, link: 'https://another.test/story' }), 1);
+});
+
+test('roundup review can attach to either story but cannot bridge the two across refreshes', () => {
+  const { gas, fraud, roundup } = hanoiCoverage();
+  for (const first of [gas, fraud]) {
+    const other = first === gas ? fraud : gas;
+    const stored = { articles: first, established: true };
+    const pending = [{ articles: [first[0], roundup] }];
+    const automatic = [stored, { articles: [roundup] }];
+    const requests = prepareIncrementalReviewGroups(pending, automatic);
+    const { clusters } = resolveAmbiguousGroups(requests);
+    assert.equal(scorePair(first[0], roundup).merge, true);
+    assert.equal(scorePair(other[0], roundup).merge, true);
+    assert.equal(scorePair(first[0], other[0]).merge, false);
+    const joined = integrateIncrementalReviews(automatic, clusters, requests);
+    assert.deepEqual(joined.map(group => group.articles.length), [3]);
+    const next = [...joined, { articles: other, established: true }];
+    const laterRequests = prepareIncrementalReviewGroups([{ articles: [roundup, other[0]] }], next);
+    const later = resolveAmbiguousGroups(laterRequests);
+    assert.equal(later.mergedComponentPairs, 0);
+    assert.deepEqual(integrateIncrementalReviews(next, later.clusters, laterRequests).map(group => group.articles.length), [3, 2]);
+  }
+
+  const automatic = [{ articles: gas }, { articles: [roundup] }, { articles: fraud }];
+  const requests = prepareIncrementalReviewGroups([{ articles: [gas[0], roundup] }, { articles: [fraud[0], roundup] }], automatic);
+  assert.equal(requests.length, 1);
+  const resolved = resolveAmbiguousGroups(requests);
+  assert.equal(resolved.mergedComponentPairs, 1);
+  assert.deepEqual(integrateIncrementalReviews(automatic, resolved.clusters, requests).map(group => group.articles.length).sort(), [2, 3]);
 });
 
 test('strong shared evidence merges: shared entity plus money amount plus close timestamps', () => {
@@ -125,6 +178,16 @@ test('resolver output integrates into the established clusters', () => {
   assert.equal(groups.length, 1);
   assert.equal(groups[0].articles.length, 2);
   assert.equal(groups[0].verification.method, 'deterministic_resolver');
+});
+
+test('two established groups still merge when different articles corroborate the event', () => {
+  const left = [boeingA, { ...boeingA, link: 'https://wire-third.test/story' }];
+  const right = [boeingB, { ...boeingB, link: 'https://wire-fourth.test/story' }];
+  const vectorOf = row => left.includes(row) ? [1, 0] : unitAt(0.92);
+  const group = { id: 'confirmed', articles: [...left, ...right], fullRepartition: true, deferredComponents: [left, right] };
+  const { partitions, merges } = resolveReviewGroup(group, { vectorOf });
+  assert.equal(merges.length, 1);
+  assert.deepEqual(partitions.map(partition => partition.articles.length), [4]);
 });
 
 test('a merge that fails structural validation is skipped instead of failing the refresh', () => {

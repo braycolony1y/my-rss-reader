@@ -7,7 +7,7 @@ import { EMBEDDING_CACHE_VERSION, EMBEDDING_MODEL } from '../smart/embeddings/co
 import { markUnavailableSmartSources } from './story-views.js';
 
 // Bump for persisted layout or scoring changes, including lexicon and routine rules.
-const SCORING_VERSION = 4;
+const SCORING_VERSION = 5; // Sections and ready views store keyword comparison results.
 const modelDigest = createHash('sha256')
     .update(readFileSync(new URL('./model.json', import.meta.url)))
     .update(readFileSync(new URL('./centroids.json', import.meta.url)))

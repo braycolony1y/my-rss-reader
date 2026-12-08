@@ -218,7 +218,7 @@ test('server state refresh merges local and server aliases and prunes unhidden p
     assert.equal(app.hiddenArticleCount(), 1);
 });
 
-test('startup restores persisted aliases alongside the server snapshot and pending hide writes', async () => {
+async function restoreStartupStateWithPendingHide({ versioned = true } = {}) {
     const local = { link: 'https://example.com/local', originalLink: 'https://news.google.com/read/local' };
     const server = { link: 'https://example.com/server', originalLink: 'https://news.google.com/read/server' };
     const storage = new Map();
@@ -239,24 +239,45 @@ test('startup restores persisted aliases alongside the server snapshot and pendi
         return { ok: false };
     };
     const app = readingState(fetch, context);
+    vm.runInContext(readFileSync(new URL('../public/js/vietnamese-text.cjs', import.meta.url), 'utf8'), context);
     for (const path of ['app/persistence', 'app/bootstrap', 'feeds/page-session']) loadClientModule(context, path);
     Object.assign(app, vm.runInContext('ReaderAppPersistence.create()', context), {
-        isLoggedIn: true, articles: [server], selectedFilterType: 'smart', selectedFilterValue: 'news_global'
+        isLoggedIn: true, articles: [server], selectedFilterType: 'smart', selectedFilterValue: 'news_global',
+        articleKeywordMatchingVersion: versioned ? vm.runInContext('ReaderVietnameseText.version', context) : undefined
     });
     await app.toggleState('hiddenStates', local);
-    assert.equal(JSON.parse(storage.get('rssAppState')).hiddenStateAliases[local.originalLink], local.link);
+    const savedState = JSON.parse(storage.get('rssAppState'));
+    assert.equal(savedState.hiddenStateAliases[local.originalLink], local.link);
 
+    let fetchDataCalls = 0;
     const restored = vm.runInContext('Object.assign(ReaderFeedsReadingState.create(), ReaderAppBootstrap.create())', context);
     Object.assign(restored, {
-        categories: [], $watch() {}, $nextTick() {}, installTooltipDismissListeners() {}, loadCacheState() {},
+        articles: [], categories: [], $watch() {}, $nextTick() {}, installTooltipDismissListeners() {}, loadCacheState() {},
         fetchContentFilterSettings() {}, fetchSmartSettings() {}, fetchSmartSources() {}, startServerEvents() {},
         fetchSyncStatus() {}, fetchGeminiDebugStats() {}, getFilterFromHash: () => ({ type: 'smart', value: 'news_global' }),
-        fetchData() { assert.fail('Expected to restore the cached cards'); }
+        fetchData() { fetchDataCalls++; }
     });
     await restored.initApp();
+    return { restored, local, server, savedState, fetchDataCalls };
+}
+
+test('startup restores persisted aliases alongside the server snapshot and pending hide writes', async () => {
+    const { restored, local, server, fetchDataCalls } = await restoreStartupStateWithPendingHide();
+    assert.equal(fetchDataCalls, 0);
+    assert.deepEqual(Array.from(restored.articles, article => article.link), [server.link]);
     assert.deepEqual({ ...restored.hiddenStateAliases }, { [local.originalLink]: local.link, [server.originalLink]: server.link });
     assert.equal(restored.hiddenStates.includes(local.link), true);
     assert.equal(restored.hiddenArticleCount(), 2);
+});
+
+test('startup with an unversioned cache fetches cards and restores pending hides and aliases', async () => {
+    const { restored, local, server, savedState, fetchDataCalls } = await restoreStartupStateWithPendingHide({ versioned: false });
+    assert.equal(Object.hasOwn(savedState, 'keywordMatchingVersion'), false);
+    assert.equal(fetchDataCalls, 1);
+    assert.equal(restored.articles.length, 0);
+    assert.equal(restored.hiddenStates.includes(local.link), true);
+    assert.deepEqual(structuredClone(restored.pendingStateMutations), savedState.pendingStateMutations);
+    assert.deepEqual({ ...restored.hiddenStateAliases }, { [local.originalLink]: local.link, [server.originalLink]: server.link });
 });
 
 test('hidden state events keep a pair until its last hidden link is removed', () => {

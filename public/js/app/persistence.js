@@ -91,6 +91,7 @@ const ReaderAppPersistence = {
                         selectedFilterValue: app.selectedFilterValue,
                         currentPage: app.currentPage,
                         feedPageSession: ReaderFeedPageSession.snapshot(app),
+                        keywordMatchingVersion: app.articleKeywordMatchingVersion,
                         hasMore: app.hasMore,
                         expandedCategories: app.expandedCategories,
                         scrollY: sc ? sc.scrollTop : (app.lastSavedScrollY || 0),

@@ -44,4 +44,5 @@ test('RSS publication preserves current feed edits, removals, additions and curr
     assert.deepEqual(read('readStates'), ['current']); assert.deepEqual(read('hiddenStates'), ['current']);
     assert.ok(read('universalPrefetchTargets').some(row => row.url === 'fetched'));
     assert.ok(!read('universalPrefetchTargets').some(row => row.url === 'obsolete'));
+    assert.equal(read('universalPrefetchMatchVersion'), 1);
 });

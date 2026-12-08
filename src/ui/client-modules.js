@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 // existing /script.js response so rssApp exists before deferred Alpine starts.
 // No browser imports, extra requests, transpilation or build step are involved.
 export const READER_CLIENT_MODULES = [
+    'vietnamese-text.cjs',
     'app/component.js',
     'article/prefetch-lifecycle.js',
     'app/paint-persistence.js',

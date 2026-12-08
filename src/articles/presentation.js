@@ -74,7 +74,7 @@ export function createArticlePresentation({
             const result = await storiesRanking.page({
                 destination: smartDestination(req.query.filterValue, req.query.smartRegion),
                 hideRead: req.query.hideRead === 'true',
-                searchQuery: String(req.query.searchQuery || '').toLowerCase(),
+                searchQuery: String(req.query.searchQuery || ''),
                 smartView: req.query.smartView,
                 requestedVersion: req.query.smartVersion,
                 latestVersion: latestSmartVersion,

@@ -8,11 +8,11 @@ import { applyHotFloor } from './hot-floor.js';
 import { loadModel } from './model.js';
 import { prepareStoryFeatures, rescoreStoryNovelty, scorePreparedStory } from './score.js';
 import { indexStoryNeighbors, noveltyFromNeighbors, sameNoveltyInput, storyViewNovelty } from './story-neighbors.js';
+import VietnameseText from '../../public/js/vietnamese-text.cjs';
 
 const urlKeys = member => [...new Set([normalizeStateUrl(member.link), normalizeStateUrl(member.originalLink)].filter(Boolean))];
 const blockedTexts = member => contentFilterFieldValues(member).map(field => field.normalized);
 const hasState = (set, keys) => keys.some(key => set.has(key));
-const lower = value => String(value || '').toLowerCase();
 
 const legacyFields = (article, section, now) => {
     const ranking = rankStory(storyMembers(article), section, now, null);
@@ -65,7 +65,7 @@ function orderStories(selected, mode) {
 const promote = (article, members) => ({
     ...article, ...members[0], isCluster: true, clusterId: article.clusterId,
     relatedArticles: members.slice(1), clusterCount: members.length,
-    ...(members[0] !== article && { contentFilterLeadTexts: blockedTexts(article) })
+    ...(members[0] !== article && { contentFilterLeadTexts: contentFilterFieldValues(article).map(field => field.text.toLowerCase()) })
 });
 
 function withMemberSubset(entry, original, indices, destination, now, model) {
@@ -89,7 +89,7 @@ export function* filterStorySection(section, { hiddenSet, readSet, keywords, sea
     const model = mode === 'legacy' ? null : loadModel();
     const selected = new Array(entries.length), changed = [];
     const blocked = keywords.length ? new RegExp(keywords.map(escapePattern).join('|'), 'u') : null;
-    const matches = value => lower(value).includes(searchQuery);
+    const matches = VietnameseText.searchMatcher(searchQuery);
     let removed = 0, edited = 0;
     for (let index = 0; index < entries.length; index++) {
         const entry = entries[index];
@@ -105,7 +105,7 @@ export function* filterStorySection(section, { hiddenSet, readSet, keywords, sea
         }
         const modified = keep.length !== entry.memberKeys.length;
         const row = modified ? withMemberSubset(entry, loadArticle(section, index), keep, destination, now, model) : entry;
-        if (searchQuery) {
+        if (matches) {
             const article = row.article || loadArticle(section, index);
             if (!matches(article.title) && !matches(article.feedTitle) && !matches(article.content) &&
                 !article.relatedArticles?.some(related => matches(related.title) || matches(related.feedTitle))) {

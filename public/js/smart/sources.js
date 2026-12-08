@@ -58,11 +58,11 @@ const ReaderSmartSources = {
                 },
 
                 filteredSmartSources() {
-                    const query = this.smartSourceSearch.trim().toLocaleLowerCase();
+                    const matchesSearch = ReaderVietnameseText.searchMatcher(this.smartSourceSearch.trim());
                     return [...this.smartSources]
                         .filter(source => this.smartSourceKindFor(source) === this.smartSourceKind)
                         .filter(source => this.smartSourceView === 'disabled' ? source.enabled === false : source.enabled !== false)
-                        .filter(source => !query || [source.title, source.url, this.smartSourceCategoryLabel(source)].join(' ').toLocaleLowerCase().includes(query))
+                        .filter(source => !matchesSearch || matchesSearch([source.title, source.url, this.smartSourceCategoryLabel(source)].join(' ')))
                         .sort((a, b) => {
                             if (this.smartSourceSort === 'score') {
                                 const weightA = typeof a.weight === 'number' ? a.weight : 0;

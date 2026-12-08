@@ -1,4 +1,5 @@
 import { hasArticleState } from '../utils/article-utils.js';
+import VietnameseText from '../../public/js/vietnamese-text.cjs';
 
 // Live mobile pages exclude committed identities before taking a page. Numeric
 // offsets remain available to existing clients and desktop infinite scrolling.
@@ -23,7 +24,7 @@ function keyList(value) {
 
 export function selectFeedPage({ articles, query, body, hiddenSet, readSet, page, limit }) {
     const { filterType, filterValue = '' } = query;
-    const search = String(query.searchQuery || '').toLowerCase();
+    const matchesSearch = VietnameseText.searchMatcher(query.searchQuery);
     const live = query.feedPageMode === 'unseen';
     const seen = new Set(live ? keyList(body?.seenArticleKeys || []) : []);
     const fixedKeys = live && body?.pageArticleKeys !== undefined ? keyList(body.pageArticleKeys) : null;
@@ -35,8 +36,7 @@ export function selectFeedPage({ articles, query, body, hiddenSet, readSet, page
         if (hasArticleState(hiddenSet, article) || (query.hideRead === 'true' && hasArticleState(readSet, article))) continue;
         if (filterType === 'feed' ? article.feedUrl !== filterValue
             : filterType === 'category' && !(article.feedCategory === filterValue || (filterValue === 'Others' && !article.feedCategory))) continue;
-        if (search && ![article.title, article.feedTitle, article.content]
-            .some(value => String(value || '').toLowerCase().includes(search))) continue;
+        if (matchesSearch && ![article.title, article.feedTitle, article.content].some(matchesSearch)) continue;
         if (live) {
             const key = feedPageKey(article);
             if (unique.has(key)) continue;

@@ -96,7 +96,7 @@ const ReaderBoardCache = {
                     this.cacheRules.push({ id: crypto.randomUUID(), keywords: [], source: '', enabled: true });
                 },
                 normalizeKeywordPhrase(value) {
-                    return String(value || '').normalize('NFKC').toLowerCase().trim();
+                    return ReaderVietnameseText.boardKeyword(value);
                 },
                 normalizeKeywordList(values) {
                     return [...new Set((Array.isArray(values) ? values : []).map(value => this.normalizeKeywordPhrase(value)).filter(Boolean))];
@@ -104,13 +104,18 @@ const ReaderBoardCache = {
                 addCacheKeyword(rule, input) {
                     const value = this.normalizeKeywordPhrase(input.value);
                     rule.keywords = this.normalizeKeywordList(rule.keywords);
-                    if (value && !rule.keywords.includes(value)) rule.keywords.push(value);
+                    const key = ReaderVietnameseText.canonicalizeNfc(value);
+                    if (key && !rule.keywords.some(word => ReaderVietnameseText.canonicalizeNfc(word) === key)) rule.keywords.push(value);
                     input.value = '';
                 },
                 editCacheKeyword(rule, index, input) {
                     const value = this.normalizeKeywordPhrase(input.value);
-                    if (value) rule.keywords.splice(index, 1, value);
-                    else rule.keywords.splice(index, 1);
+                    const key = ReaderVietnameseText.canonicalizeNfc(value);
+                    const current = ReaderVietnameseText.canonicalizeNfc(this.normalizeKeywordPhrase(rule.keywords[index]));
+                    if (key === current) return;
+                    if (key && !rule.keywords.some(word => ReaderVietnameseText.canonicalizeNfc(word) === key)) {
+                        rule.keywords.splice(index, 1, value);
+                    } else rule.keywords.splice(index, 1);
                     rule.keywords = this.normalizeKeywordList(rule.keywords);
                 },
                 async saveCacheRules() {

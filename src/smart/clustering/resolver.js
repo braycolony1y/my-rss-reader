@@ -12,9 +12,9 @@
 //           count double), shared place (1), publication within `closeHours` (1)
 //   merge   points >= `minPoints`, at least one entity point, and at least one number or place point
 //
-// Merges are agglomerative (strongest link first). A merge is refused when any sampled cross pair
-// has a hard conflict, the cluster would exceed `maxClusterArticles`, or the merged set fails the
-// structural validation that the publication step applies anyway.
+// Merges are agglomerative (strongest link first). Two multi-article groups
+// need independent witnesses on both sides. Size, conflicts and structural
+// validation can also veto a merge.
 import { getArticleId, createGroupId } from '../articles/identity.js';
 import { detectArticleLanguage } from '../articles/language.js';
 import { SMART_NEWS_CLUSTER_CONFIG, HOUR_MS } from '../config.js';
@@ -23,7 +23,7 @@ import { detectEventConflicts } from './event-evidence.js';
 import { validatePartitionSteps } from './partition-validation.js';
 import { deferredReviewPartitions } from './review-groups.js';
 import { extractEvidence, BROAD_PLACES } from './resolver-evidence.js';
-import { cosineSimilarity } from './similarity.js';
+import { classifyE5Match, cosineSimilarity, MatchDecision } from './similarity.js';
 import { runSynchronously, runYielding } from '../../utils/yield-budget.js';
 
 export const RESOLVER_CONFIG = Object.freeze({
@@ -42,6 +42,20 @@ const evidenceOf = article => {
   return evidence;
 };
 const intersection = (left, right) => [...left].filter(value => right.has(value));
+
+function countEntities(a, b) {
+  const phrases = intersection(a.phrases, b.phrases);
+  const acronyms = intersection(a.acronyms, b.acronyms);
+  const inSharedRun = new Set(phrases.flatMap(phrase => [...a.runs.get(phrase), ...b.runs.get(phrase)].flatMap(run => run.split(' '))));
+  const singles = intersection(a.tokens, b.tokens).filter(token => !inSharedRun.has(token));
+  if (!phrases.length && !acronyms.length) return singles.length >= 2 ? 1 : 0;
+  if (singles.length || acronyms.length >= 2 || (phrases.length && acronyms.length)) return 2;
+  const distinctRuns = (article, first, second) =>
+    [...article.runs.get(first)].every(run => !article.runs.get(second).has(run));
+  if (phrases.some((first, i) => phrases.slice(i + 1).some(second =>
+    distinctRuns(a, first, second) && distinctRuns(b, first, second)))) return 2;
+  return 1;
+}
 
 /**
  * Evidence points for one pair of articles. Pure and synchronous; the vectors are injected.
@@ -66,11 +80,7 @@ export function scorePair(left, right, { vectorOf = article => article._vec, con
   if (cosine < SMART_NEWS_CLUSTER_CONFIG.thresholds.sameLanguage.review + config.cosineMargin) return reject('below_review_band', { cosine });
 
   const a = evidenceOf(left), b = evidenceOf(right);
-  const phrases = intersection(a.phrases, b.phrases);
-  const units = new Set([...phrases, ...intersection(a.acronyms, b.acronyms)]);
-  const inPhrase = new Set(phrases.flatMap(phrase => phrase.split(' ')));
-  const singles = intersection(a.tokens, b.tokens).filter(token => !inPhrase.has(token));
-  const entityPoints = units.size >= 2 ? 2 : units.size === 1 ? (singles.length >= 1 ? 2 : 1) : (singles.length >= 2 ? 1 : 0);
+  const entityPoints = countEntities(a, b);
 
   const sharedNumbers = intersection(new Set(a.numbers.keys()), new Set(b.numbers.keys()));
   const numberPoints = sharedNumbers.length ? (sharedNumbers.some(key => a.numbers.get(key) !== 'plain') ? 2 : 1) : 0;
@@ -80,6 +90,40 @@ export function scorePair(left, right, { vectorOf = article => article._vec, con
   const points = entityPoints + numberPoints + placePoints + timePoints;
   const merge = points >= config.minPoints && entityPoints >= 1 && numberPoints + placePoints >= 1;
   return { merge, reason: merge ? 'strong_shared_evidence' : 'insufficient_evidence', points, cosine, entityPoints, numberPoints, placePoints, timePoints };
+}
+
+// The normal E5 review band can corroborate a link but still needs a strict
+// resolver or auto-merge pair to anchor a new union.
+export function coverageSupport(left, right, { vectorOf = article => article._vec, config = RESOLVER_CONFIG, tolerant = false } = {}) {
+  const cosine = cosineSimilarity(vectorOf(left), vectorOf(right));
+  const { review, autoMerge } = SMART_NEWS_CLUSTER_CONFIG.thresholds.sameLanguage;
+  if (cosine < review) return 0;
+  const match = classifyE5Match(left, right, cosine);
+  if (match.decision !== MatchDecision.REJECT) return cosine;
+  // A very close paraphrase can lack headline overlap. Preserve existing
+  // coverage on that basis, or on concrete evidence at the review boundary.
+  if (tolerant && match.evidence && !match.evidence.reason &&
+      (cosine >= autoMerge - 0.01 || match.evidence.score >= 2)) return cosine;
+  return scorePair(left, right, { vectorOf, config }).merge ? cosine : 0;
+}
+
+// When both components have other articles, the supporting pairs must
+// include at least two different articles on each side.
+export function* independentSupportSteps(left, right, anchorLeft, anchorRight, supports) {
+  if (left.length < 2 || right.length < 2) return true;
+  let replacesLeft = false, replacesRight = false;
+  for (const a of left) {
+    for (const b of right) {
+      if (a === anchorLeft && b === anchorRight) continue;
+      yield 'checkIndependentCoverage';
+      if (!supports(a, b)) continue;
+      if (a !== anchorLeft && b !== anchorRight) return true;
+      if (a !== anchorLeft) replacesLeft = true;
+      if (b !== anchorRight) replacesRight = true;
+      if (replacesLeft && replacesRight) return true;
+    }
+  }
+  return false;
 }
 
 function sampleOf(articles, size) {
@@ -109,14 +153,15 @@ function* resolveReviewGroupSteps(group, { vectorOf, config = RESOLVER_CONFIG } 
       for (const left of samples[i]) {
         for (const right of samples[j]) {
           const score = scorePair(left, right, { vectorOf, config });
-          if (score.merge && (!best || score.points > best.points || (score.points === best.points && score.cosine > best.cosine))) best = score;
+          if (score.merge && (!best || score.points > best.points || (score.points === best.points && score.cosine > best.cosine))) best = { ...score, left, right };
           yield 'scoreReviewPairs';
         }
       }
       if (best) links.push({ i, j, ...best });
     }
   }
-  links.sort((x, y) => y.points - x.points || y.cosine - x.cosine || x.i - y.i || x.j - y.j);
+  const linkKey = link => [getArticleId(link.left), getArticleId(link.right)].sort().join('|');
+  links.sort((x, y) => y.points - x.points || y.cosine - x.cosine || linkKey(x).localeCompare(linkKey(y)));
   yield 'sortReviewLinks';
 
   const owner = components.map((_, index) => index);       // component -> cluster id
@@ -129,6 +174,10 @@ function* resolveReviewGroupSteps(group, { vectorOf, config = RESOLVER_CONFIG } 
     const left = members.get(ci), right = members.get(cj);
     const articles = [...left, ...right].flatMap(index => components[index]);
     if (articles.length > config.maxClusterArticles) continue;
+    if (!(yield* independentSupportSteps(
+      left.flatMap(index => components[index]), right.flatMap(index => components[index]),
+      link.left, link.right, (a, b) => coverageSupport(a, b, { vectorOf, config })
+    ))) continue;
     // Every sampled cross pair must be free of hard conflicts, not just the linking pair.
     let conflicted = false;
     conflictCheck:

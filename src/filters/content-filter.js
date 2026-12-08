@@ -1,4 +1,5 @@
 import { decodeHTMLEntities } from '../../feed-parsers.js';
+import VietnameseText from '../../public/js/vietnamese-text.cjs';
 
 function plainBlockedText(value) {
     return decodeHTMLEntities(String(value || '').replace(/<[^>]+>/g, ' '))
@@ -8,7 +9,7 @@ function plainBlockedText(value) {
 }
 
 function normalizeBlockedText(value) {
-    return plainBlockedText(value).toLowerCase();
+    return VietnameseText.canonicalizeNfc(plainBlockedText(value).toLowerCase());
 }
 
 const BLOCKED_ARTICLE_FIELDS = [
@@ -22,15 +23,18 @@ const BLOCKED_ARTICLE_FIELDS = [
     { key: 'content', label: 'Article excerpt' }
 ];
 
-function normalizeBlockedKeywordEntries(input) {
+function normalizeBlockedKeywordEntries(input, { tonePlacement = true } = {}) {
     const seen = new Set();
     return (Array.isArray(input) ? input : [])
         .map(value => {
-            const keyword = String(value || '')
+            const spelling = String(value || '')
                 .trim()
                 .normalize('NFC')
                 .toLocaleLowerCase('vi-VN');
-            return { keyword, normalized: normalizeBlockedText(keyword) };
+            const plain = plainBlockedText(spelling).toLowerCase();
+            return tonePlacement
+                ? { keyword: VietnameseText.canonicalizeNfc(spelling), normalized: VietnameseText.canonicalizeNfc(plain) }
+                : { keyword: spelling, normalized: plain };
         })
         .filter(entry => {
             if (!entry.normalized || seen.has(entry.normalized)) return false;
@@ -46,7 +50,7 @@ function contentFilterFieldValues(article) {
         const signature = field.label + '\0' + text;
         if (!text || seen.has(signature)) return null;
         seen.add(signature);
-        return { ...field, text, normalized: text.toLowerCase() };
+        return { ...field, text, normalized: VietnameseText.canonicalizeNfc(text.toLowerCase()) };
     }).filter(Boolean);
 }
 

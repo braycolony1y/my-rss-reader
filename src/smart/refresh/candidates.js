@@ -336,7 +336,7 @@ async function prepareCandidates({ db, smartSources, getSettings, setStatus, get
       source.url, source.category, source.region, source.weight, source.enabled, JSON.stringify(source.fetchMethods || [])
     ].join('|')).sort().join('\n'));
     const currentAiConfiguration = [
-      EMBEDDING_MODEL, EMBEDDING_CACHE_VERSION, 'deterministic-resolver-v1', JSON.stringify(RESOLVER_CONFIG),
+      EMBEDDING_MODEL, EMBEDDING_CACHE_VERSION, 'deterministic-resolver-v2', JSON.stringify(RESOLVER_CONFIG),
       SMART_CLUSTER_VERSION, ...prefilterConfiguration(), sourceSignature, JSON.stringify(settings),
       [...dynamicExcludedUrls].sort().join(',')
     ].join('|');

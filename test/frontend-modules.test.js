@@ -250,6 +250,45 @@ test('an unauthenticated session shows login and never restores the private app 
     assert.match(document.cookie, /^auth=; Max-Age=0; Path=\//);
 });
 
+test('an old matching snapshot reloads cards and retains pending user actions', async () => {
+    const { app, context, window } = authBootstrap(async () => Response.json({ authenticated: true }));
+    vm.runInContext(readFileSync(new URL('../public/js/vietnamese-text.cjs', import.meta.url), 'utf8'), context);
+    const saved = {
+        articles: [{ link: 'https://article.test/old' }], savedStates: [], readStates: [],
+        keywordMatchingVersion: 0, currentPage: 3, pendingReadLinks: ['https://article.test/pending']
+    };
+    context.sessionStorage.getItem = () => JSON.stringify(saved);
+    window.history = { replaceState() {} };
+    let fetched = 0;
+    Object.assign(app, {
+        articles: [],
+        dedupeStateLinks: values => values || [],
+        normalizeStateLink: value => value,
+        applyPendingStateMutations: (_, values) => values,
+        fetchData() {
+            fetched++;
+            assert.equal(this.articles.length, 0);
+            assert.equal(this.readStates.has(saved.pendingReadLinks[0]), true);
+        }
+    });
+    await app.initApp();
+    assert.equal(fetched, 1);
+    assert.equal(app.currentPage, undefined);
+});
+
+test('Board rule editing rejects an alternate Vietnamese spelling without rewriting a legacy rule', () => {
+    const context = vm.createContext({});
+    for (const name of ['vietnamese-text.cjs', 'board/cache.js']) {
+        vm.runInContext(readFileSync(new URL('../public/js/' + name, import.meta.url), 'utf8'), context);
+    }
+    const app = vm.runInContext('ReaderBoardCache.create()', context);
+    const rule = { keywords: ['cừơi'] };
+    app.addCacheKeyword(rule, { value: 'CƯỜI' });
+    app.editCacheKeyword(rule, 0, { value: 'cười' });
+    app.addCacheKeyword(rule, { value: 'cươi' });
+    assert.deepEqual([...rule.keywords], ['cừơi', 'cươi']);
+});
+
 test('a late unauthorized head prefetch sends the reader back to login', async () => {
     const pending = Promise.withResolvers();
     const early = { promise: pending.promise };

@@ -2,9 +2,11 @@ import { selectUniversalPrefetchTargets } from './prefetch-targets.js';
 import { createPublicationUrlMemo, reconcileFeedPublication } from './publication.js';
 import { serializeFeedPublication } from './publication-order.js';
 import { measureLoopStage } from '../observability/loop-gap.js';
+import VietnameseText from '../../public/js/vietnamese-text.cjs';
 
 export const FEED_PUBLICATION_KEYS = ['feeds', 'articles', 'savedStates', 'boardStates',
-    'readStates', 'hiddenStates', 'smartClusters', 'smartRawArticles', 'blockedArticleKeywords', 'universalPrefetchTargets'];
+    'readStates', 'hiddenStates', 'smartClusters', 'smartRawArticles', 'blockedArticleKeywords', 'universalPrefetchTargets',
+    'universalPrefetchMatchVersion'];
 
 export function publishFeedResults(db, articles, feeds, includePrefetch = false, order = null, applyHistory) {
     return serializeFeedPublication(db, () => publishNow(db, articles, feeds, includePrefetch, order, applyHistory));
@@ -26,12 +28,13 @@ async function publishNow(db, articles, feeds, includePrefetch, order, applyHist
                 const targets = measureLoopStage('rss.prefetch-selection', () => selectUniversalPrefetchTargets(
                     publication.articles, current.smartClusters || [], current.blockedArticleKeywords || []));
                 publication.changes.universalPrefetchTargets = measureLoopStage('rss.stringify', () => JSON.stringify(targets));
+                publication.changes.universalPrefetchMatchVersion = VietnameseText.version;
             } catch (error) { console.error('[PREFETCH ENGINE] Target computation failed:', error.message); }
         }
         return publication.changes;
     }, {
         loopStage: 'rss.writer',
-        readKeys: FEED_PUBLICATION_KEYS.filter(key => key !== 'universalPrefetchTargets'
+        readKeys: FEED_PUBLICATION_KEYS.filter(key => key !== 'universalPrefetchTargets' && key !== 'universalPrefetchMatchVersion'
             && (includePrefetch || key !== 'blockedArticleKeywords')),
         readProjections: { smartClusters: 'links', smartRawArticles: 'links' }
     });

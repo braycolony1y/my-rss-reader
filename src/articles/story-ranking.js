@@ -50,7 +50,7 @@ export function rankStory(articles, tab = '', now = Date.now(), editorial = null
 
 // Only inherit an identity once when a previous cluster splits. When events
 // merge, the largest overlapping identity wins; the revision still invalidates prose.
-export function* retainStoryIdSteps(clusters, previous) {
+export function* retainStoryIdSteps(clusters, previous, preferred = new Map()) {
     const byLink = new Map();
     for (const old of previous) {
         if (old.clusterId) for (const member of storyMembers(old)) {
@@ -58,13 +58,13 @@ export function* retainStoryIdSteps(clusters, previous) {
             yield 'indexPreviousStoryIds';
         }
     }
-    const claimed = new Set();
+    const claimed = new Set(preferred.values());
     const retained = [];
     for (const cluster of clusters) {
         const counts = new Map();
         for (const member of storyMembers(cluster)) { const id = byLink.get(member.link); if (id) counts.set(id, (counts.get(id) || 0) + 1); }
         const match = [...counts].sort((a,b) => b[1]-a[1] || a[0].localeCompare(b[0])).find(([id]) => !claimed.has(id));
-        const clusterId = match?.[0] || cluster.clusterId;
+        const clusterId = preferred.get(cluster.link) || match?.[0] || cluster.clusterId;
         claimed.add(clusterId);
         retained.push({ ...cluster, clusterId });
         yield 'retainStoryIds';
