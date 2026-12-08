@@ -446,7 +446,7 @@ export async function createApplication({ isMainModule = false, warmFeedViews = 
         http
     });
 
-    const resourceMonitor = isMainModule ? startResourceMonitor({ collect: () => ({
+    const resourceMonitor = isMainModule ? startResourceMonitor({ monitorLoopGaps: true, collect: () => ({
         articleQueues: getArticleFetchQueueState(), browserBudget: getBrowserFetchBudget(),
         browser: { ...getOpenCliResourceState(), gemini: getGeminiWebResourceState() }, ai: getGlobalAiSchedulerState(),
         localCompute: getLocalComputeState(), smartRunning: isSmartRefreshActive(),

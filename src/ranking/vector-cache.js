@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { setImmediate } from 'node:timers/promises';
 import { boundedWorkerOptions } from '../observability/memory-budget.js';
+import { measureLoopStage } from '../observability/loop-gap.js';
 
 let tail = Promise.resolve();
 
@@ -23,7 +24,9 @@ async function request(file, keys, importEntry) {
           finish();
         } else {
           try {
-            for (const [key, encoded] of message.batch) importEntry(key, encoded);
+            measureLoopStage('smart.vector-warm-receive', () => {
+              for (const [key, encoded] of message.batch) importEntry(key, encoded);
+            });
             // Keep worker delivery and decoding bounded even when disk is fast.
             await setImmediate();
             worker.postMessage({ type: 'ack' });

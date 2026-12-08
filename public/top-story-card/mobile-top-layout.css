@@ -71,6 +71,16 @@
     max-width: var(--mobile-coverage-width, 0px); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; gap: 0; flex-wrap: nowrap; z-index: 5;
 }
 .theme-glass-light #scroll-container .article-card.has-story-briefing[data-story-blend][data-mobile-clean="1"] .story-coverage-orb + .story-coverage-orb { margin-left: -15px; }
+/* Badges stop before the feedback button (44px + 8px inset + gap); the source orbs get their own row under the badges. */
+.theme-glass-light #scroll-container .article-card.has-story-briefing[data-story-blend][data-mobile-clean="1"] .article-metadata { max-width: calc(100% - var(--mobile-meta-start) - 60px); }
+.theme-glass-light #scroll-container .article-card.has-story-briefing[data-story-blend][data-mobile-clean="1"] .story-coverage-orbs {
+    top: calc(var(--mobile-meta-top) + var(--mobile-meta-row-height) + 8px) !important; left: var(--mobile-meta-left) !important;
+    transform: none; max-width: calc(100% - var(--mobile-meta-left) - 60px); overflow: visible;
+}
+.theme-glass-light #scroll-container .article-card.has-story-briefing[data-story-blend][data-mobile-clean="1"][data-story-image-missing="true"]:has(.story-coverage-orbs:not([style*="display: none"])) .article-card-heading { padding-top: 100px !important; }
+/* 29px visible circle, ~35x41px tap area for the "+N" Full Coverage toggle. */
+.theme-glass-light #scroll-container .article-card.has-story-briefing[data-story-blend][data-mobile-clean="1"] .story-coverage-orb.story-coverage-more { overflow: visible; z-index: 1; }
+.theme-glass-light #scroll-container .article-card.has-story-briefing[data-story-blend][data-mobile-clean="1"] .story-coverage-orb.story-coverage-more::after { content: ""; position: absolute; inset: -6px -6px -6px 0; border-radius: 50%; }
 .theme-glass-light #scroll-container .article-card.has-story-briefing[data-story-blend][data-mobile-clean="1"] .article-entity-row { order: 2; }
 .theme-glass-light #scroll-container .article-card.has-story-briefing[data-story-blend][data-mobile-clean="1"] :is(.article-card-panel, .article-panel-content, .article-top-story-content) { background: transparent; }
 

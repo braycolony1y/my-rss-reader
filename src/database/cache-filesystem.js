@@ -1,6 +1,7 @@
 import nativeFs from 'node:fs/promises';
 import path from 'node:path';
 import { cacheFilePath } from './sqlite/cache-files.js';
+import { measureLoopStage } from '../observability/loop-gap.js';
 
 // Keep existing archive retention/rendering while JSON records move to SQLite.
 // Binary media and PDFs continue using ordinary file I/O.
@@ -42,6 +43,10 @@ export function createCacheFilesystem(db,{root=process.cwd()}={}){
 export async function writeCacheJson(db,filename,value,fallback,{root=process.cwd()}={}){
     const relative=cacheFilePath(root,filename);
     if(!relative||!db?.cachePut)return fallback(filename,value);
-    const json=typeof value==='string'?value:JSON.stringify(value);JSON.parse(json);
+    const archive = relative.startsWith('article_cache/threads/');
+    const stringify = () => typeof value === 'string' ? value : JSON.stringify(value);
+    const json = archive ? measureLoopStage('board.archive-stringify', stringify) : stringify();
+    if (archive) measureLoopStage('board.archive-decode', () => JSON.parse(json));
+    else JSON.parse(json);
     return db.cachePut(relative,json);
 }

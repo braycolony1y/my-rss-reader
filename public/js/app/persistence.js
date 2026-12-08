@@ -155,6 +155,7 @@ const ReaderAppPersistence = {
                             if (res.ok && this.pendingPreferences[key] === value) {
                                 let returned = null;
                                 try { returned = await res.json(); } catch {}
+                                if (this.pendingPreferences[key] !== value) return;
                                 delete this.pendingPreferences[key];
                                 if (returned && Object.prototype.hasOwnProperty.call(returned, 'value')) {
                                     this.userPreferences = { ...this.userPreferences, [key]: returned.value };

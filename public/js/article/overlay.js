@@ -326,6 +326,8 @@ const ReaderArticleOverlay = {
                     const requestId = 'article-method-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
                     this.releaseArticleReaderSession();
                     this.overlayRequestId = requestId;
+                    this.vozInitialThreadLoad = this.vozResumePending = false;
+                    this.vozResumePosition = null;
                     this.remoteVerificationRetried = false;
                     this.overlayProgress = { message: 'Rejecting this result and choosing the next reader method…' };
                     if (this.overlayProgressInterval) clearInterval(this.overlayProgressInterval);
@@ -458,6 +460,7 @@ const ReaderArticleOverlay = {
                         return;
                     }
                     const startedAt = globalThis.performance?.now();
+                    const waitingForVozSync = this.isLoadingOverlay && this.vozResumePending && !this.vozResumePosition;
                     ReaderOverlayLifecycle.cancel(this);
                     this.releaseArticleReaderSession();
                     if (this.articlePdfState === 'preparing') this.cancelArticlePdf({ silent: true });
@@ -466,90 +469,27 @@ const ReaderArticleOverlay = {
                     this.articlePdfState = 'idle';
                     this.articlePdfProgress = { current: 0, total: 0, message: '' };
                     this.hideTooltip();
-                    const shouldStack = options.stack === true && this.articleOverlayOpen && this.overlayArticle;
+                    const shouldStack = options.stack === true && this.articleOverlayOpen && this.overlayArticle
+                        && !waitingForVozSync;
                     if (shouldStack) this.articleOverlayStack.push(this.captureArticleOverlay());
                     else if (!this.articleOverlayOpen) this.articleOverlayStack = [];
-                    if (options.updateHistory !== false) this.updateArticleRoute(article);
                     const requestId = 'article-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
                     let targetUrl = this.articleReaderUrl(article);
+                    const requestedUrl = targetUrl;
                     const timing = ReaderOverlayRequest.timing?.(targetUrl, startedAt);
                     const renderTiming = outcome => {
                         try { timing?.render(this, requestId, outcome); } catch {}
                     };
-                    let resumePage = null;
-                    const explicitPageNumber = this.vozThreadPageNumberFromUrl(targetUrl);
-                    const hasExplicitPage = Number.isSafeInteger(explicitPageNumber) && explicitPageNumber > 0;
-                    const isVoz = targetUrl.includes('voz.vn') || article.siteName === 'VOZ';
-                    if (isVoz && !hasExplicitPage && !/\/post-\d+(?:[/?#]|$)/i.test(targetUrl)) {
-                        const threadMatch = targetUrl.match(/threads\/[^\/.]+\.(\d+)/i) || targetUrl.match(/\b(\d{5,8})\b/);
-                        const threadId = threadMatch ? threadMatch[1] : targetUrl;
-                        const prefKey = 'voz_last_read_post_' + threadId;
-                        const lastReadRaw = this.vozReadingPositionRaw(prefKey);
-                        
-                        let lastRead = null;
-                        let lastReadAbsId = null;
-                        if (lastReadRaw) {
-                            if (lastReadRaw.startsWith('{')) {
-                                try {
-                                    const parsed = JSON.parse(lastReadRaw);
-                                    lastRead = parsed.index;
-                                    lastReadAbsId = parsed.absId;
-                                    resumePage = Number(parsed.page) || (String(parsed.index) !== String(parsed.absId)
-                                        ? Math.ceil(Number(parsed.index) / 20) : null);
-                                } catch(e) {}
-                            } else {
-                                lastRead = lastReadRaw;
-                            }
-                        }
-
-                        if (lastReadAbsId) {
-                            // VOZ_DIRECT_SAVED_PAGE_V5
-                            //
-                            // page + absId are saved together. Load the known page
-                            // directly so /post-ID redirect verification is not on
-                            // the critical open path. absId is still used below by
-                            // checkVozThreadPosition() for the exact in-page jump.
-                            if (Number.isSafeInteger(resumePage) && resumePage > 0) {
-                                // VOZ_CANONICAL_SAVED_PAGE_V6
-                                //
-                                // Last-read resume uses one stable page key.
-                                // Do not let /unread become ?page=N here because
-                                // the existing VOZ page cache/read-ahead commonly
-                                // uses /page-N.
-                                const baseThreadUrl = targetUrl
-                                    .split(/[?#]/)[0]
-                                    .replace(
-                                        /\/(?:unread|latest|page-\d+|post-\d+)\/?$/i,
-                                        ''
-                                    )
-                                    .replace(/\/+$/, '');
-
-                                targetUrl = resumePage > 1
-                                    ? baseThreadUrl + '/page-' + resumePage
-                                    : baseThreadUrl;
-                            } else {
-                                const baseThreadUrl = targetUrl
-                                    .split(/[?#]/)[0]
-                                    .replace(/\/unread\/?(?:[?#].*)?$/i, '')
-                                    .replace(/\/(?:page-\d+|post-\d+|unread|latest)\/?$/, '')
-                                    .replace(/\/$/, '');
-
-                                targetUrl =
-                                    baseThreadUrl + '/post-' + lastReadAbsId;
-                            }
-                        } else if (lastRead && Number(lastRead) > 1) {
-                            const targetPage = Number.isSafeInteger(resumePage) && resumePage > 0
-                                ? resumePage : Math.ceil(Number(lastRead) / 20);
-                            if (targetPage > 1) {
-                                targetUrl = this.vozThreadPageUrlFrom(targetUrl, targetPage);
-                            }
-                        }
-                    }
+                    const explicitPage = this.vozThreadPageNumberFromUrl(requestedUrl);
+                    const isVoz = requestedUrl.includes('voz.vn') || article.siteName === 'VOZ';
+                    const postId = isVoz && requestedUrl.match(/\/post-(\d+)(?:[/?#]|$)/i)?.[1];
+                    const canResume = isVoz && options.resumeVozRoute !== false
+                        && (!explicitPage || options.resumeVozRoute === true) && !postId;
                     this.stopArticleSpeech();
                     this.articleOverlayOpen = true;
                     this.isLoadingOverlay = true;
-                    this.vozInitialThreadLoad = !hasExplicitPage;
-                    this.vozResumePending = this.vozInitialThreadLoad;
+                    this.vozInitialThreadLoad = false;
+                    this.vozResumePending = canResume || Boolean(postId);
                     this.overlayContent = null;
                     this.overlayPagination = null;
                     this.overlayError = null;
@@ -573,8 +513,6 @@ const ReaderArticleOverlay = {
                     this.lastTrackedVozPost = '';
                     const articleScroll = document.getElementById('overlay-scroll-container');
                     if (articleScroll) articleScroll.scrollTop = 0;
-                    this.markAsReadExplicit(article);
-                    this.recordRecentlyRead(article.link);
                     document.body.style.overflow = 'hidden';
 
                     // AI Summary: reset and fetch
@@ -591,6 +529,56 @@ const ReaderArticleOverlay = {
                     } else {
                         this.aiSummary = { status: 'manual' }; // Default to manual state without checking cache
                     }
+
+                    const sync = canResume && this.userStatesSyncPromise;
+                    if (sync) {
+                        const hash = window.location.hash;
+                        let timeout;
+                        try {
+                            await Promise.race([sync, new Promise(resolve => { timeout = setTimeout(resolve, 500); })]);
+                        } catch {
+                            // A failed sync still leaves the device cursor available.
+                        } finally {
+                            clearTimeout(timeout);
+                        }
+                        if (!this.articleOverlayOpen || this.overlayRequestId !== requestId
+                            || (window.location.hash !== hash
+                                && this.articleRouteUrl(this.getFilterFromHash()?.articleUrl) !== requestedUrl)) {
+                            if (this.overlayRequestId === requestId) this.vozResumePending = false;
+                            timing?.error('aborted');
+                            return;
+                        }
+                    }
+
+                    let resumePage = null;
+                    if (canResume) {
+                        const key = this.vozReadingPositionKey(requestedUrl);
+                        const position = this.parseVozReadingPosition(this.vozReadingPositionRaw(key));
+                        // A plain number can be a legacy global post ID.
+                        // Only use it as a page hint for the original card flow.
+                        const page = position?.page || (position?.structured && position.index
+                            ? Math.ceil(position.index / 20) : null);
+                        if ((position?.absId || (position?.structured ? position.index > 0 : position?.index > 1))
+                            && (!explicitPage || page >= explicitPage || (!page && position.absId))) {
+                            this.vozResumePosition = position;
+                            if (position.absId || position.structured) {
+                                resumePage = page;
+                                if (page !== explicitPage || !page) {
+                                    const base = this.vozThreadPageUrlFrom(requestedUrl.split(/[?#]/)[0], 1);
+                                    targetUrl = page ? this.vozThreadPageUrlFrom(base, page) : base + '/post-' + position.absId;
+                                }
+                            } else {
+                                const legacyPage = Math.ceil(position.index / 20);
+                                if (legacyPage > 1) targetUrl = this.vozThreadPageUrlFrom(requestedUrl, legacyPage);
+                            }
+                        }
+                    }
+                    this.vozInitialThreadLoad = Boolean(this.vozResumePosition);
+                    if (postId) this.vozResumePosition = { absId: postId, exact: true };
+                    this.vozResumePending = Boolean(this.vozResumePosition);
+                    if (options.updateHistory !== false) this.updateArticleRoute(article);
+                    this.markAsReadExplicit(article);
+                    this.recordRecentlyRead(article.link);
 
                     const sourceArray = this.displayedArticles || [];
                     const currentIndex = sourceArray.findIndex(a => (a.originalLink || a.link || a.id) === targetUrl || a.link === article.link);
@@ -629,24 +617,28 @@ const ReaderArticleOverlay = {
                         this.prefetchNextAfter(article);
                     }
 
-                    const resumePostId = targetUrl.match(/\/post-(\d+)\/?$/)?.[1];
-                    if (resumePostId && Number.isSafeInteger(resumePage) && resumePage > 0) {
-                        // Prefer the saved page over a publisher post redirect,
-                        // but only display it if the permanent post ID is present.
-                        const hintedUrl = this.vozThreadPageUrlFrom(targetUrl, resumePage);
-                        try {
-                            const hinted = await this.fetchThreadPage(hintedUrl, article.feedUrl || '');
-                            if (!this.articleOverlayOpen || this.overlayRequestId !== requestId) {
-                                timing?.error('aborted');
-                                return;
+                    const shouldUseRequestedPage = (data, ok = true) => {
+                        if (!explicitPage || targetUrl === requestedUrl || resumePage) return false;
+                        const returnedPage = Number(data?.pagination?.currentPage)
+                            || this.vozThreadPageNumberFromUrl(data?.url)
+                            || (/\/(?:t|threads)\/[^/?#]+\/?(?:[?#].*)?$/i.test(data?.url || '') ? 1 : null);
+                        return !ok || data?.error || (returnedPage && returnedPage < explicitPage);
+                    };
+                    const useRequestedPage = () => {
+                        targetUrl = requestedUrl;
+                        this.vozResumePosition = null;
+                        this.vozInitialThreadLoad = this.vozResumePending = false;
+                    };
+                    if (shouldUseRequestedPage(this.articleContentCache?.get(targetUrl))) useRequestedPage();
+                    const applyOpenData = data => {
+                        if (this.vozInitialThreadLoad && targetUrl !== requestedUrl) {
+                            const page = Number(data.pagination?.currentPage) || resumePage;
+                            if (!data.url || (page && /\/post-\d+\/?(?:[?#]|$)/i.test(data.url))) {
+                                data = { ...data, url: page ? this.vozThreadPageUrlFrom(targetUrl, page) : targetUrl };
                             }
-                            if (new RegExp('data-absolute-post-id=["\x27]' + resumePostId + '["\x27]').test(hinted.content || '')) targetUrl = hintedUrl;
-                        } catch { /* A moved post or failed hint falls back to its permanent redirect. */ }
-                        if (!this.articleOverlayOpen || this.overlayRequestId !== requestId) {
-                            timing?.error('aborted');
-                            return;
                         }
-                    }
+                        this.applyOverlayArticleData(data, article);
+                    };
 
                     if (this.isMismatchedThreadPage(targetUrl, this.articleContentCache?.get(targetUrl))) {
                         this.articleContentCache.delete(targetUrl);
@@ -662,10 +654,13 @@ const ReaderArticleOverlay = {
                         }));
                         
                         try {
-                            this.applyOverlayArticleData(cachedData, article);
+                            applyOpenData(cachedData);
                         } catch (error) {
+                            this.vozResumePending = false;
                             timing?.error('render-error');
                             throw error;
+                        } finally {
+                            if (!this.overlayContent) this.vozResumePending = false;
                         }
                         renderTiming('local-cache');
                         this.isLoadingOverlay = false;
@@ -701,20 +696,26 @@ const ReaderArticleOverlay = {
                         if (prefetchTargets.length > 0) {
                             params.set('prefetchTargets', JSON.stringify(prefetchTargets));
                         }
-                        const res = await ReaderOverlayRequest.fetch(this, requestId, '/api/article-content?' + params.toString());
-                        timing?.response(res);
-                        if (this.overlayRequestId !== requestId || !this.articleOverlayOpen) {
-                            timing?.error('aborted');
-                            return;
-                        }
-                        if (res.ok) {
-                            const data = await res.json();
+                        let res, data;
+                        while (true) {
+                            res = await ReaderOverlayRequest.fetch(this, requestId, '/api/article-content?' + params.toString());
+                            timing?.response(res);
+                            if (this.overlayRequestId !== requestId || !this.articleOverlayOpen) {
+                                timing?.error('aborted');
+                                return;
+                            }
+                            data = await (res.ok ? res.json() : res.json().catch(() => null));
                             timing?.downloaded();
                             if (this.overlayRequestId !== requestId || !this.articleOverlayOpen) {
                                 timing?.error('aborted');
                                 return;
                             }
-                            ReaderPublisherVerification.apply(this, data);
+                            if (!shouldUseRequestedPage(data, res.ok)) break;
+                            useRequestedPage();
+                            params.set('url', targetUrl);
+                        }
+                        ReaderPublisherVerification.apply(this, data);
+                        if (res.ok) {
                             if (data.error) {
                                 timing?.error('article-error');
                                 this.overlayError = data.error;
@@ -722,7 +723,7 @@ const ReaderArticleOverlay = {
                             } else {
                                 this.currentPrefetchQueue = data.prefetchQueue || [];
                                 try {
-                                    this.applyOverlayArticleData(data, article);
+                                    applyOpenData(data);
                                 } catch (error) {
                                     timing?.error('render-error');
                                     throw error;
@@ -730,24 +731,21 @@ const ReaderArticleOverlay = {
                                 renderTiming(data.openExternally ? 'external' : 'rendered');
                             }
                         } else {
-                            const data = await res.json().catch(() => null);
-                            timing?.downloaded();
-                            if (this.overlayRequestId !== requestId || !this.articleOverlayOpen) {
-                                timing?.error('aborted');
-                                return;
-                            }
                             timing?.error('http-error');
-                            ReaderPublisherVerification.apply(this, data);
                             this.overlayError = data?.error || 'Failed to load article content.';
                         }
                     } catch (e) {
                         timing?.error(e.name === 'AbortError' || this.overlayRequestId !== requestId ? 'aborted' : 'network-error');
-                        if (this.overlayRequestId === requestId) this.overlayError = 'Network error: ' + e.message;
+                        if (this.overlayRequestId === requestId) {
+                            this.vozResumePending = false;
+                            this.overlayError = 'Network error: ' + e.message;
+                        }
                     } finally {
                         if (this.overlayRequestId === requestId) {
                             if (this.overlayProgressInterval) clearInterval(this.overlayProgressInterval);
                             this.overlayProgressInterval = null;
                             this.isLoadingOverlay = false;
+                            if (!this.overlayContent) this.vozResumePending = false;
                             ReaderPublisherVerification.finishRemote(this, requestId);
                         }
                     }

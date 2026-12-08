@@ -12,6 +12,8 @@ const ReaderOverlayLifecycle = {
         this.pending.delete(app.__readerOwner || app);
         this.generations.set(app.__readerOwner || app, this.generation(app) + 1);
         app.articleOverlayClosing = false;
+        app.vozInitialThreadLoad = app.vozResumePending = false;
+        app.vozResumePosition = null;
     },
     close(app, options = {}) {
         if (Object.keys(app.pendingPreferences || {}).some(key => key.startsWith('voz_last_read_post_'))) {

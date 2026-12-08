@@ -15,6 +15,7 @@ export function verifyArticleCardStyleOwnership(html, script) {
     }
     const css = readFileSync(new URL('../../public/top-story-card/card.css', import.meta.url), 'utf8');
     assert.doesNotMatch(css, /!important|11\.5rem/);
+    assert.match(css, /\.article-card-panel:not\(\[data-expanded="true"\]\) \{ display: none; \}/, 'closed Full Coverage panel must stay hidden on Top Story cards');
     assert.doesNotMatch(html, /article-card-media/);
     assert.match(script, /url\.startsWith\('\/api\/og-image'\)[\s\S]*versioned\.searchParams\.set\('v', '32'\)/);
 }

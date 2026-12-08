@@ -1,6 +1,7 @@
 import { selectUniversalPrefetchTargets } from './prefetch-targets.js';
-import { reconcileFeedPublication } from './publication.js';
+import { createPublicationUrlMemo, reconcileFeedPublication } from './publication.js';
 import { serializeFeedPublication } from './publication-order.js';
+import { measureLoopStage } from '../observability/loop-gap.js';
 
 export const FEED_PUBLICATION_KEYS = ['feeds', 'articles', 'savedStates', 'boardStates',
     'readStates', 'hiddenStates', 'smartClusters', 'smartRawArticles', 'blockedArticleKeywords', 'universalPrefetchTargets'];
@@ -15,16 +16,21 @@ async function publishNow(db, articles, feeds, includePrefetch, order, applyHist
     await db.updateMany(FEED_PUBLICATION_KEYS, current => {
         const selected = order?.select(articles, feeds) || {articles, feeds};
         admitted = selected.articles;
-        const refreshed = applyHistory ? applyHistory(selected.articles, current.articles || []) : selected.articles;
-        publication = reconcileFeedPublication(current, refreshed, selected.feeds);
+        const normalizeUrl = createPublicationUrlMemo();
+        const refreshed = applyHistory
+            ? measureLoopStage('rss.writer.history', () => applyHistory(selected.articles, current.articles || [], normalizeUrl))
+            : selected.articles;
+        publication = reconcileFeedPublication(current, refreshed, selected.feeds, normalizeUrl);
         if (includePrefetch) {
             try {
-                publication.changes.universalPrefetchTargets = JSON.stringify(selectUniversalPrefetchTargets(
+                const targets = measureLoopStage('rss.prefetch-selection', () => selectUniversalPrefetchTargets(
                     publication.articles, current.smartClusters || [], current.blockedArticleKeywords || []));
+                publication.changes.universalPrefetchTargets = measureLoopStage('rss.stringify', () => JSON.stringify(targets));
             } catch (error) { console.error('[PREFETCH ENGINE] Target computation failed:', error.message); }
         }
         return publication.changes;
     }, {
+        loopStage: 'rss.writer',
         readKeys: FEED_PUBLICATION_KEYS.filter(key => key !== 'universalPrefetchTargets'
             && (includePrefetch || key !== 'blockedArticleKeywords')),
         readProjections: { smartClusters: 'links', smartRawArticles: 'links' }

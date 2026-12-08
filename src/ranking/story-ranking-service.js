@@ -1,3 +1,4 @@
+import { measureLoopStage } from '../observability/loop-gap.js';
 import { randomUUID } from 'node:crypto';
 import { rm, stat } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
@@ -50,7 +51,12 @@ function createRankingReader(rankingFile, mode, onInvalid) {
                 started.resolve();
                 if (!pending.size) instance.unref();
             } else if (invalid) onInvalid(invalid);
-            else pending.get(id)?.finish(error && Error(error), result);
+            else {
+                const task = pending.get(id);
+                if (task?.reload) {
+                    measureLoopStage('stories.reload-receive', () => task.finish(error && Error(error), result));
+                } else task?.finish(error && Error(error), result);
+            }
         });
         return instance;
     }
@@ -69,10 +75,14 @@ function createRankingReader(rankingFile, mode, onInvalid) {
                 if (error) reject(error);
                 else resolve(result);
             };
-            pending.set(id, { finish });
+            const reload = type === 'refresh' || type === 'clear';
+            pending.set(id, { finish, reload });
             signal?.addEventListener('abort', cancel, { once: true });
             instance.ref();
-            try { instance.postMessage({ id, type, query }); }
+            try {
+                if (reload) measureLoopStage('stories.reload-send', () => instance.postMessage({ id, type, query }));
+                else instance.postMessage({ id, type, query });
+            }
             catch (error) { finish(error); }
         });
     }
@@ -133,7 +143,9 @@ function createInMemorySource(db, vectors) {
         const metadata = { version, now, allSections: prepared.allSections };
         await reader.afterViews(() => {
             signal.throwIfAborted();
-            reader.install({ metadata, load: name => sections.has(name) && { section: sections.get(name), bytes: 0 }, close() {} });
+            measureLoopStage('stories.reload-install', () => reader.install({
+                metadata, load: name => sections.has(name) && { section: sections.get(name), bytes: 0 }, close() {}
+            }));
         });
         prior = { metadata, clusters, raw, mode };
         return { metadata };

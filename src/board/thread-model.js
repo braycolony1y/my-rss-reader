@@ -1,3 +1,4 @@
+import { measureLoopStage } from '../observability/loop-gap.js';
 import { absoluteTimestamp } from '../articles/source-time.js';
 import { normalizeArticleMediaMarkup } from '../../article-media.js';
 import { createHash } from 'node:crypto';
@@ -108,6 +109,10 @@ export function extractThreadSnapshot(html, url) {
     return { thread_id, currentPage: page, pageCount, posts, complete };
 }
 export function reconcilePosts(record, posts, complete, timestamp = new Date().toISOString(), options = {}) {
+    return measureLoopStage('board.archive-reconcile', () => reconcileArchive(record, posts, complete, timestamp, options));
+}
+
+function reconcileArchive(record, posts, complete, timestamp, options) {
     record.posts ||= {};
     const seen = new Set();
     const freezeBefore = Number(options.freezeBefore);

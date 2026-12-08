@@ -5,19 +5,19 @@ const MAX_SAMPLES = 30_000;
 
 // Sample before dispatch so a worker's timing message can arrive after a stall.
 // Both isolates share Node's monotonic time origin.
-export function observeMainLoop() {
+export function observeMainLoop({ onSample, retainSamples = true } = {}) {
     const gaps = [];
     let next = 0;
     let previous = performance.now();
-    let previousCpu = process.threadCpuUsage();
+    let previousCpu = process.threadCpuUsage?.();
 
     function sample() {
         const endedAt = performance.now();
-        const cpu = process.threadCpuUsage();
+        const cpu = process.threadCpuUsage?.();
         const gap = {
             startedAt: previous,
             endedAt,
-            cpuMs: (cpu.user - previousCpu.user + cpu.system - previousCpu.system) / 1000
+            cpuMs: cpu ? (cpu.user - previousCpu.user + cpu.system - previousCpu.system) / 1000 : null
         };
         previous = endedAt;
         previousCpu = cpu;
@@ -25,8 +25,12 @@ export function observeMainLoop() {
     }
 
     const record = () => {
-        gaps[next] = sample();
-        next = (next + 1) % MAX_SAMPLES;
+        const gap = sample();
+        if (retainSamples) {
+            gaps[next] = gap;
+            next = (next + 1) % MAX_SAMPLES;
+        }
+        onSample?.(gap);
     };
     const timer = setInterval(record, INTERVAL_MS);
     timer.unref();

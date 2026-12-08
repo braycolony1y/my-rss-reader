@@ -7,6 +7,7 @@ import { traceEvent } from '../../diagnostics/article-trace.js';
 import { createYielder } from '../../utils/yield-budget.js';
 import { ARTICLE_KEYS, SMART_GENERATION_ARRAYS, SMART_PREFILTER_RECORDS } from './codec.js';
 import { smartArrayBatches } from './smart-publication.js';
+import { measureLoopStage, recordLoopStage } from '../../observability/loop-gap.js';
 
 const BULK_READ_KEYS = new Set([...ARTICLE_KEYS, 'smartTopPrefilterState', 'smartDeferredReviewGroups',
     'topStoriesPublished', 'smartProgressivePublication', 'storyBriefings', 'cacheIdentityLedger',
@@ -213,6 +214,8 @@ function createWorkerLane(options, lane, onFailure, beforeStart) {
                     if (message.fatal) { fatal(Object.assign(Error(message.fatal.message), message.fatal)); return; }
                     const callback = pending.get(message.id);
                     if (!callback) return;
+                    const beginStage = callback.action === 'begin' && callback.diagnostics.loopStage;
+                    const deliveredAt = beginStage ? performance.now() : 0;
                     if (callback.action === 'close' && !message.error) closeAcknowledged = true;
                     clearTimeout(callback.heapTimer);
                     pending.delete(message.id);
@@ -220,6 +223,7 @@ function createWorkerLane(options, lane, onFailure, beforeStart) {
                     collectTiming(callback.diagnostics, message.timing);
                     if (message.error) callback.reject(Object.assign(Error(message.error.message), message.error));
                     else callback.resolve(message.result);
+                    if (beginStage) recordLoopStage(beginStage + '.begin-delivery', deliveredAt);
                 });
                 instance.on('error', fatal);
                 instance.on('exit', code => {
@@ -273,12 +277,18 @@ function createWorkerLane(options, lane, onFailure, beforeStart) {
                 if (!pending.size) worker.unref();
                 reject(error);
             } finally {
-                diagnostics.postMs += performance.now() - started;
+                const ended = performance.now();
+                diagnostics.postMs += ended - started;
+                if (action === 'commit' && diagnostics.loopStage) {
+                    recordLoopStage(diagnostics.loopStage + '.commit-send', started, ended);
+                } else if (action === 'stageSmartRows') {
+                    recordLoopStage('smart.stage-batch-send', started, ended);
+                }
             }
         });
     }
-    function run(action, operation, keys, encodeMs, priority) {
-        const diagnostics = { workerMs: 0, postMs: 0, phases: {}, keys: new Map(), cpu: {}, encodeMs, collectionKeys: keys };
+    function run(action, operation, keys, encodeMs, priority, loopStage) {
+        const diagnostics = { workerMs: 0, postMs: 0, phases: {}, keys: new Map(), cpu: {}, encodeMs, collectionKeys: keys, loopStage };
         return queue.run(() => operation((...args) => sendRequest(diagnostics, ...args)), { action, keys, diagnostics, priority });
     }
     const request = (action, args, keys = args?.key ? [args.key] : undefined) =>
@@ -450,12 +460,13 @@ export function createSqliteClient(options) {
             return decodeResults(result, retained);
         }, keys);
     }
-    async function mutate(action,keys,updater,writeOptions={},readCurrent=true,encoded) {
+    async function mutate(action,keys,updater,{loopStage, ...writeOptions}={},readCurrent=true,encoded) {
         return writer.run(action,async request=>{
             const readKeys = readCurrent ? writeOptions.readKeys ?? keys : [];
             const transaction=await request('begin',{keys:readKeys,projections:writeOptions.readProjections});
             try{
-                const current=Object.fromEntries(readKeys.map(key=>[key,decoded(transaction.values[key])]));
+                const decode = () => Object.fromEntries(readKeys.map(key => [key, decoded(transaction.values[key])]));
+                const current = loopStage ? measureLoopStage(loopStage + '.decode', decode) : decode();
                 const changes=encoded ? encoded.values : updater(current)||{};
                 if(changes?.then){Promise.resolve(changes).catch(()=>{});throw TypeError('Database updater must be synchronous');}
                 for(const key of Object.keys(changes))if(!keys.includes(key))throw Error(`Database updater wrote undeclared key: ${key}`);
@@ -472,7 +483,7 @@ export function createSqliteClient(options) {
                 statistics={...statistics,...await request('stats')};
                 return result;
             }catch(error){await request('rollback',{token:transaction.token}).catch(()=>{});throw error;}
-        }, keys, encoded?.encodeMs);
+        }, keys, encoded?.encodeMs, undefined, loopStage);
     }
     // Maintenance writes through a second connection (WAL: one writer, many
     // readers). While it runs, new writes wait here, before entering the FIFO

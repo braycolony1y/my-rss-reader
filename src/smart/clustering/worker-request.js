@@ -1,3 +1,4 @@
+import { measureLoopStage } from '../../observability/loop-gap.js';
 import { MessageChannel } from 'node:worker_threads';
 import { observeMainLoop } from './stage-loop-delay.js';
 
@@ -32,7 +33,7 @@ export function requestClusterWorker(worker, input, onProgress) {
                     const { startedAt, endedAt, durationMs, workerDelayMs, longestSync } = msg.timing;
                     const mainGap = mainLoop.longestGap(startedAt, endedAt);
                     mainLoop.stop();
-                    console.log(`[SMART PERFORMANCE] stage=embeddings durationMs=${durationMs} maxEventLoopDelayMs=${Math.round(mainGap.ms)} mainThreadCpuMs=${Math.round(mainGap.cpuMs)} workerMaxEventLoopDelayMs=${workerDelayMs} longestWorkerSync=${longestSync.label ?? 'n/a'}:${longestSync.ms.toFixed(1)}ms`);
+                    console.log(`[SMART PERFORMANCE] stage=embeddings durationMs=${durationMs} maxEventLoopDelayMs=${Math.round(mainGap.ms)} mainThreadCpuMs=${mainGap.cpuMs == null ? 'n/a' : Math.round(mainGap.cpuMs)} workerMaxEventLoopDelayMs=${workerDelayMs} longestWorkerSync=${longestSync.label ?? 'n/a'}:${longestSync.ms.toFixed(1)}ms`);
                 }
                 else if (msg.type === 'result') {
                     if (msg.result?.batchedResult) {
@@ -49,15 +50,17 @@ export function requestClusterWorker(worker, input, onProgress) {
         if (channel) {
             channel.port1.on('message', batch => {
                 try {
-                    groups[batch.key].push(...batch.groups);
+                    measureLoopStage('smart.cluster-result-join', () => groups[batch.key].push(...batch.groups));
                     // Let HTTP and timers run before another batch can arrive.
                     setImmediate(() => { if (!settled) channel.port1.postMessage(null); });
                 } catch (failure) { finish(failure); }
             });
         }
         try {
-            if (channel) worker.postMessage({ ...input, resultPort: channel.port2 }, [channel.port2]);
-            else worker.postMessage(input);
+            measureLoopStage('smart.cluster-send', () => {
+                if (channel) worker.postMessage({ ...input, resultPort: channel.port2 }, [channel.port2]);
+                else worker.postMessage(input);
+            });
         } catch (failure) { finish(failure); }
     });
 }

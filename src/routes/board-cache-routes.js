@@ -1,3 +1,4 @@
+import { measureLoopStage } from '../observability/loop-gap.js';
 import { articleTraceMiddleware } from '../diagnostics/article-http.js';
 import { observeArticleWork, traceEvent } from '../diagnostics/article-trace.js';
 import { canonicalIdentity, meaningfulVersions } from '../board/thread-model.js';
@@ -79,7 +80,7 @@ export function registerBoardCacheRoutes({ app, boardCache, articleTracer }) {
             const payload = await observeArticleWork('cache.archive', {}, () => boardCache.articlePage(req.query.url));
             if (!payload) return next();
             traceEvent('cache', { outcome: 'archive hit' });
-            res.json(payload);
+            measureLoopStage('board.archive-response', () => res.json(payload));
         } catch (e) { next(e); }
     });
     app.get('/api/board-cache', authMiddleware, async (req, res) => {

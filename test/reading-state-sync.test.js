@@ -56,6 +56,31 @@ test('two devices retain concurrent read writes and receive VOZ positions and re
     assert.deepEqual(res.data.readStates, ['https://example.com/b']);
 });
 
+test('a VOZ preference acknowledgement preserves progress recorded while its body is pending', async () => {
+    const older = '{"index":"85","absId":"1005","page":5}';
+    const newer = '{"index":"127","absId":"1007","page":7}';
+    const key = 'voz_last_read_post_123456';
+    const storage = new Map();
+    const body = Promise.withResolvers(), reading = Promise.withResolvers();
+    const context = vm.createContext({
+        localStorage: { setItem: (key, value) => storage.set(key, value) },
+        setTimeout: () => 0,
+        clearTimeout() {},
+        fetch: async () => ({ ok: true, json() { reading.resolve(); return body.promise; } })
+    });
+    loadClientModule(context, 'app/persistence');
+    const app = vm.runInContext('ReaderAppPersistence.create()', context);
+    app.syncUserPreferenceDebounced(key, older);
+    const flush = app.flushUserPreferences();
+    await reading.promise;
+    app.syncUserPreferenceDebounced(key, newer);
+    body.resolve({ value: older });
+    await flush;
+    assert.equal(app.pendingPreferences[key], newer);
+    assert.equal(app.userPreferences[key], newer);
+    assert.equal(storage.get(key), newer);
+});
+
 test('decoded cards mark the publisher URL and can clear both read aliases', async () => {
     const calls = [];
     const app = readingState(async (url, { body }) => { calls.push([url, JSON.parse(body)]); return { ok: true }; });

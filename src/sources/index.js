@@ -19,6 +19,10 @@ class SourceRegistry {
         } catch (e) {
             return null;
         }
+        return this.getHandlerForHostname(hostname);
+    }
+
+    getHandlerForHostname(hostname) {
         return this.sources.find(s => s.match(hostname)) || null;
     }
 }

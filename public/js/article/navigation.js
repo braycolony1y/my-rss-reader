@@ -124,8 +124,11 @@ const ReaderArticleNavigation = {
                         return;
                     }
 
-                    // Thread identity finds metadata, but the route determines
-                    // the exact page/post, including on a fresh device.
+                    const currentUrl = this.articleRouteUrl(this.overlayArticle);
+                    // Back and forward within an open thread keep their destination.
+                    const sameVozThread = this.articleOverlayOpen
+                        && currentUrl.includes('voz.vn') && targetUrl.includes('voz.vn')
+                        && this.vozReadingPositionKey(currentUrl) === this.vozReadingPositionKey(targetUrl);
                     const article = {
                         title: '',
                         feedCategory: this.selectedFilterType === 'category' ? this.selectedFilterValue : '',
@@ -136,7 +139,8 @@ const ReaderArticleNavigation = {
                     };
                     await this.openArticleOverlay(article, {
                         stack: this.articleOverlayOpen,
-                        updateHistory: false
+                        updateHistory: false,
+                        resumeVozRoute: !sameVozThread
                     });
                 },
 

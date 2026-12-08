@@ -9,36 +9,20 @@ const ReaderSourcesVozThread = {
 
                 checkVozThreadPosition() {
                     this.vozThreadNotice = null;
-                    if (!this.overlayArticle) return;
-                    const url = this.overlayArticle.resolvedLink || this.overlayArticle.link || '';
-                    const isVoz = url.includes('voz.vn') || this.overlayArticle.siteName === 'VOZ';
-                    if (!isVoz) return;
-                    const threadMatch = url.match(/threads\/[^\/.]+\.(\d+)/i) || url.match(/\b(\d{5,8})\b/);
-                    const threadId = threadMatch ? threadMatch[1] : url;
-                    const prefKey = 'voz_last_read_post_' + threadId;
-                    const lastReadRaw = this.vozReadingPositionRaw(prefKey);
-                    
-                    let lastRead = null;
-                    let lastReadAbsId = null;
-                    if (lastReadRaw) {
-                        if (lastReadRaw.startsWith('{')) {
-                            try {
-                                const parsed = JSON.parse(lastReadRaw);
-                                lastRead = parsed.index;
-                                lastReadAbsId = parsed.absId;
-                            } catch(e) {}
-                        } else {
-                            lastRead = lastReadRaw;
-                        }
-                    }
-                    
+                    const url = this.articleReaderUrl(this.overlayArticle);
+                    const isVoz = url.includes('voz.vn') || this.overlayArticle?.siteName === 'VOZ';
+                    const position = isVoz && (this.vozResumePosition || (this.vozInitialThreadLoad
+                        && this.parseVozReadingPosition(this.vozReadingPositionRaw(this.vozReadingPositionKey(url)))));
+                    let lastRead = position?.index;
+                    const lastReadAbsId = position?.absId;
+
                     if (this.vozPollingInterval) {
                         clearInterval(this.vozPollingInterval);
                         this.vozPollingInterval = null;
                     }
 
-                    if (!(lastRead && Number(lastRead) > 1 && this.vozInitialThreadLoad)) this.vozResumePending = false;
-                    if (lastRead && Number(lastRead) > 1 && this.vozInitialThreadLoad) {
+                    if (lastReadAbsId || (position?.structured ? lastRead > 0 : lastRead > 1)) {
+                        this.vozResumePending = true;
                         const requestId = this.overlayRequestId;
                         let attempts = 0;
                         const checkAndScroll = () => {
@@ -46,6 +30,10 @@ const ReaderSourcesVozThread = {
                             const postEl = lastReadAbsId ? Array.from(document.querySelectorAll('.voz-post[data-absolute-post-id]')).find(el => el.getAttribute('data-absolute-post-id') === String(lastReadAbsId)) : document.getElementById('voz-post-' + lastRead);
                             if (postEl && postEl.offsetParent !== null) {
                                 setTimeout(() => { if (this.overlayRequestId === requestId) this.vozResumePending = false; }, 50); // VOZ_RESUME_TRACKING_50MS_V5
+                                if (position.exact) {
+                                    postEl.scrollIntoView({ behavior: 'auto', block: 'center' });
+                                    return;
+                                }
                                 lastRead = postEl.getAttribute('data-post-index') || lastRead;
                                 const existingNotice = document.getElementById('voz-inline-notice');
                                 if (existingNotice) existingNotice.remove();
@@ -62,7 +50,7 @@ const ReaderSourcesVozThread = {
                                 setTimeout(checkAndScroll, 50); // max ~300ms after nextTick
                             } else {
                                 this.vozResumePending = false;
-                                const targetPage = Math.ceil(Number(lastRead) / 20);
+                                const targetPage = position.page || Math.ceil(lastRead / 20);
                                 const currentPage = this.overlayPagination ? this.overlayPagination.currentPage : 1;
                                 if (targetPage !== currentPage && this.overlayPagination?.pages?.some(p => p.page === targetPage)) {
                                     const pageObj = this.overlayPagination.pages.find(p => p.page === targetPage);
@@ -73,8 +61,6 @@ const ReaderSourcesVozThread = {
                                     };
                                 } else {
                                     // Post not found and no matching page in pagination — construct page URL
-                                    const targetPage = Math.ceil(Number(lastRead) / 20);
-                                    const currentPage = this.overlayPagination ? this.overlayPagination.currentPage : 1;
                                     if (targetPage > 1 && targetPage !== currentPage) {
                                         // Build the target page URL from the thread URL
                                         const baseThreadUrl = this.overlayArticle.originalLink || this.overlayArticle.link || url;
@@ -86,7 +72,7 @@ const ReaderSourcesVozThread = {
                                             actionText: 'Tới bài',
                                             action: () => this.navigateToThreadPage(targetPageUrl, true)
                                         };
-                                    } else {
+                                    } else if (lastRead) {
                                         // Same page — exact post not found (likely deleted), scroll to closest automatically
                                         let closest = null;
                                         let minDiff = Infinity;
@@ -98,6 +84,8 @@ const ReaderSourcesVozThread = {
                                             }
                                         });
                                         if (closest) {
+                                            this.vozResumePending = true;
+                                            setTimeout(() => { if (this.overlayRequestId === requestId) this.vozResumePending = false; }, 50);
                                             const closestId = closest.id.replace('voz-post-', '');
                                             const existingNotice = document.getElementById('voz-inline-notice');
                                             if (existingNotice) existingNotice.remove();
@@ -113,10 +101,13 @@ const ReaderSourcesVozThread = {
                             }
                         };
                         checkAndScroll();
+                    } else {
+                        this.vozResumePending = false;
                     }
                 },
 
                 vozResumePending: false,
+                vozResumePosition: null,
                 trackVozThreadScroll(event) {
                     if (this.vozResumePending) return;
                     if (!this.overlayArticle || !this.articleOverlayOpen) return;
@@ -124,9 +115,11 @@ const ReaderSourcesVozThread = {
                     if (!url.includes('voz.vn') && this.overlayArticle.siteName !== 'VOZ') return;
                     const container = event.currentTarget || event.target;
                     if (!container || this.vozScrollRaf) return;
+                    const requestId = this.overlayRequestId;
                     this.vozScrollRaf = requestAnimationFrame(() => {
                         this.vozScrollRaf = 0;
-                        if (!this.overlayArticle || !this.articleOverlayOpen) return;
+                        if (this.vozResumePending || this.overlayRequestId !== requestId
+                            || !this.overlayArticle || !this.articleOverlayOpen) return;
                         const now = performance.now();
                         if (now - this.lastVozMeasureAt < 120) return;
                         this.lastVozMeasureAt = now;
@@ -144,46 +137,65 @@ const ReaderSourcesVozThread = {
                         const absId = topPost.getAttribute('data-absolute-post-id');
                         if (!index || index === this.lastTrackedVozPost) return;
                         this.lastTrackedVozPost = index;
-                        const currentUrl = this.overlayArticle.link || '';
-                        const threadMatch = currentUrl.match(/threads\/[^\/.]+\.(\d+)/i) || currentUrl.match(/\b(\d{5,8})\b/);
-                        const threadId = threadMatch ? threadMatch[1] : currentUrl;
-                        
                         const saveData = absId ? JSON.stringify({ index, absId, page: this.overlayPagination?.currentPage || Math.ceil(Number(index) / 20) }) : index;
-                        this.syncUserPreferenceDebounced('voz_last_read_post_' + threadId, saveData);
+                        this.syncUserPreferenceDebounced(this.vozReadingPositionKey(url), saveData);
                     });
+                },
+
+                vozReadingPositionKey(url) {
+                    const match = url.match(/\/(?:t|threads)\/(?:[^/?#]+\.)?(\d+)(?=[/?#]|$)/i)
+                        || url.match(/\b(\d{5,8})\b/);
+                    return 'voz_last_read_post_' + (match?.[1] || url);
+                },
+
+                parseVozReadingPosition(raw) {
+                    const positiveInteger = value => {
+                        if (typeof value !== 'number' && typeof value !== 'string') return 0;
+                        const number = Number(value);
+                        return Number.isSafeInteger(number) && number > 0 ? number : 0;
+                    };
+                    try {
+                        const structured = typeof raw === 'string' && raw.trim().startsWith('{');
+                        const parsed = structured ? JSON.parse(raw) : { index: raw };
+                        let index = positiveInteger(parsed.index);
+                        const absId = positiveInteger(parsed.absId);
+                        let page = positiveInteger(parsed.page);
+                        if (absId && index === absId) {
+                            if (page && page !== Math.ceil(index / 20)) {
+                                index = (page - 1) * 20 + 1;
+                                raw = JSON.stringify({ ...parsed, index: String(index) });
+                            } else {
+                                // The old visible index was a permanent ID.
+                                // A page derived from that index is unusable.
+                                delete parsed.page;
+                                raw = JSON.stringify(parsed);
+                                index = page = 0;
+                            }
+                        }
+                        if (!index && !absId) return null;
+                        return { raw, index, absId, page, structured };
+                    } catch {
+                        return null;
+                    }
                 },
 
                 vozReadingPositionRaw(prefKey) {
                     let local;
                     try { local = localStorage.getItem(prefKey); } catch (_) {}
-                    const originalLocal = local;
-                    const shared = this.userPreferences[prefKey];
-                    const parse = raw => {
-                        try { return typeof raw === 'string' && raw.startsWith('{') ? JSON.parse(raw) : null; } catch (_) { return null; }
+                    const newer = (current, incoming) => {
+                        if (!current || !incoming) return incoming || current;
+                        if (current.absId && incoming.absId) return incoming.absId >= current.absId ? incoming : current;
+                        // Legacy numbers can be global post IDs. Prefer a
+                        // structured cursor before comparing visible indexes.
+                        if (current.structured !== incoming.structured) return incoming.structured ? incoming : current;
+                        if (current.index !== incoming.index) return incoming.index > current.index ? incoming : current;
+                        return incoming.page >= current.page ? incoming : current;
                     };
-                    const sharedPosition = parse(shared);
-                    const sharedPage = Number(sharedPosition?.page);
-                    // Upgrade legacy plain-number records to the shared record
-                    // that stores a page and permanent ID together. Structured
-                    // device positions continue to take precedence.
-                    if (local && !parse(local) && sharedPosition?.absId
-                        && Number.isSafeInteger(sharedPage) && sharedPage > 0) local = shared;
-                    let raw = local || shared;
-                    const position = parse(raw);
-                    if (position?.absId && String(position.index) === String(position.absId)) {
-                        const page = Number(position.page);
-                        const derivedPage = Math.ceil(Number(position.index) / 20);
-                        if (Number.isSafeInteger(page) && page > 0 && page !== derivedPage) {
-                            // Keep the permanent ID for the exact in-page jump.
-                            position.index = String((page - 1) * 20 + 1);
-                        } else {
-                            // The old page was calculated from a global ID;
-                            // resume through the permanent post redirect instead.
-                            delete position.page;
-                        }
-                        raw = JSON.stringify(position);
-                    }
-                    if (raw && raw !== originalLocal) {
+                    const pending = this.parseVozReadingPosition(this.pendingPreferences?.[prefKey]);
+                    const shared = this.parseVozReadingPosition(this.userPreferences?.[prefKey]);
+                    const device = newer(this.parseVozReadingPosition(local), pending);
+                    const raw = newer(device, shared)?.raw;
+                    if (raw && raw !== local) {
                         try { localStorage.setItem(prefKey, raw); } catch (_) {}
                     }
                     return raw;
@@ -752,6 +764,7 @@ const ReaderSourcesVozThread = {
                     this.overlayRequestId = requestId;
                     this.vozInitialThreadLoad = isResume;
                     this.vozResumePending = isResume;
+                    this.vozResumePosition = null;
                     this.lastVozMeasureAt = 0;
                     this.lastTrackedVozPost = '';
                     this.stopArticleSpeech();
@@ -769,7 +782,10 @@ const ReaderSourcesVozThread = {
                         if (!this.articleOverlayOpen || this.overlayRequestId !== requestId) return;
                         this.applyOverlayArticleData(data, this.overlayArticle);
                     } catch (e) {
-                        if (this.overlayRequestId === requestId) this.overlayError = e.message;
+                        if (this.overlayRequestId === requestId) {
+                            this.vozResumePending = false;
+                            this.overlayError = e.message;
+                        }
                     } finally {
                         if (this.overlayRequestId === requestId) this.isLoadingOverlay = false;
                     }

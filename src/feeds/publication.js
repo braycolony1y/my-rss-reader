@@ -1,10 +1,29 @@
 import { applyGoogleNewsDestinations } from '../articles/google-news-repair.js';
 import { googleNewsArticleId } from '../articles/google-news-decode.js';
-import { NormalizedSet, hasArticleState, normalizeStateUrl } from '../utils/article-utils.js';
+import { hasArticleState, normalizeStateUrl } from '../utils/article-utils.js';
+import { measureLoopStage, recordLoopStage } from '../observability/loop-gap.js';
+
+export function createPublicationUrlMemo() {
+    const urls = new Map();
+    return link => {
+        let normalized = urls.get(link);
+        if (normalized === undefined) {
+            normalized = normalizeStateUrl(link);
+            urls.set(link, normalized);
+        }
+        return normalized;
+    };
+}
+
+function stateLookup(rows, normalizeUrl) {
+    const urls = new Set(rows.map(normalizeUrl).filter(Boolean));
+    return { has: link => urls.has(normalizeUrl(link)) };
+}
 
 // Called inside the database updater, after fetches finish. Current user state
 // and feed membership, rather than the opening snapshot, own the publication.
-export function reconcileFeedPublication(current, newArticles, feeds) {
+export function reconcileFeedPublication(current, newArticles, feeds, normalizeUrl = createPublicationUrlMemo()) {
+    const reconcileStarted = performance.now();
     const currentFeeds = current.feeds || [];
     const feedsByUrl = new Map(currentFeeds.map(feed => [typeof feed === 'string' ? feed : feed.url, feed]));
     const inferred = new Map(feeds.map(feed => [feed.url, feed]));
@@ -19,14 +38,14 @@ export function reconcileFeedPublication(current, newArticles, feeds) {
     for (const article of [...incoming, ...existing]) {
         if (!article.originalLink || !article.originalLink.includes('news.google.com/') ||
             !googleNewsArticleId(article.originalLink) || googleNewsArticleId(article.link)) continue;
-        decodedByWrapper.set(normalizeStateUrl(article.originalLink), article);
+        decodedByWrapper.set(normalizeUrl(article.originalLink), article);
         const guid = guidKeyFor(article);
         if (guid) decodedByGuid.set(guid, article);
     }
     const keepDecodedLink = article => {
         if (!article.link.includes('news.google.com/') || !googleNewsArticleId(article.link)) return article;
         const guidMatch = decodedByGuid.get(guidKeyFor(article));
-        const previous = guidMatch || decodedByWrapper.get(normalizeStateUrl(article.link));
+        const previous = guidMatch || decodedByWrapper.get(normalizeUrl(article.link));
         if (!previous) return article;
         const repaired = { ...article };
         if (!applyGoogleNewsDestinations(repaired, {
@@ -86,8 +105,8 @@ export function reconcileFeedPublication(current, newArticles, feeds) {
     const savedStatesForPruning = current.savedStates || [];
     const boardStatesForPruning = current.boardStates || [];
     const readStatesForPruning = current.readStates || [];
-    const archivedUrlsForPruning = new NormalizedSet([...savedStatesForPruning, ...boardStatesForPruning]);
-    const readUrlsForPruning = new NormalizedSet(readStatesForPruning);
+    const archivedUrlsForPruning = stateLookup([...savedStatesForPruning, ...boardStatesForPruning], normalizeUrl);
+    const readUrlsForPruning = stateLookup(readStatesForPruning, normalizeUrl);
 
     const latestArticles = uniqueArticles.filter(article => {
         if (hasArticleState(archivedUrlsForPruning, article)) return true;
@@ -104,9 +123,11 @@ export function reconcileFeedPublication(current, newArticles, feeds) {
         return false;
     });
 
+    recordLoopStage('rss.reconcile', reconcileStarted);
     const pendingDatabaseUpdates = {
-        articles: JSON.stringify(latestArticles)
+        articles: measureLoopStage('rss.stringify', () => JSON.stringify(latestArticles))
     };
+    const pruneStarted = performance.now();
     // State lists tied to the live feed should not retain links after the
     // article itself is rotated out. Read Later and Boards are intentional
     // archives, so they are deliberately never pruned here.
@@ -115,8 +136,8 @@ export function reconcileFeedPublication(current, newArticles, feeds) {
         const smartRawArticles = current.smartRawArticles || [];
         const retainedLinks = new Set();
         const retainArticle = article => {
-            if (article.link) retainedLinks.add(normalizeStateUrl(article.link));
-            if (article.originalLink && article.originalLink !== article.link) retainedLinks.add(normalizeStateUrl(article.originalLink));
+            if (article.link) retainedLinks.add(normalizeUrl(article.link));
+            if (article.originalLink && article.originalLink !== article.link) retainedLinks.add(normalizeUrl(article.originalLink));
             for (const member of article.relatedArticles || []) retainArticle(member);
         };
         for (const articles of [latestArticles, smartRawArticles, smartClusters]) {
@@ -124,12 +145,13 @@ export function reconcileFeedPublication(current, newArticles, feeds) {
         }
         for (const listName of ['readStates', 'hiddenStates']) {
             const state = current[listName] || [];
-            const pruned = state.filter(link => retainedLinks.has(normalizeStateUrl(link)));
+            const pruned = state.filter(link => retainedLinks.has(normalizeUrl(link)));
             if (pruned.length !== state.length) pendingDatabaseUpdates[listName] = JSON.stringify(pruned);
         }
     } catch (error) {
         console.error('[STATE CLEANUP] Could not prune stale feed state:', error.message);
     }
+    recordLoopStage('rss.prune', pruneStarted);
     const updatedFeeds = currentFeeds.map(value => {
         const feed = typeof value === 'string' ? {url: value} : value;
         const fresh = inferred.get(feed.url);
@@ -137,6 +159,9 @@ export function reconcileFeedPublication(current, newArticles, feeds) {
         const title = feedTitle(feed, fresh);
         return {...feed, title, icon: feed.icon || fresh.icon, category: feed.category || 'Others'};
     });
-    if (JSON.stringify(updatedFeeds) !== JSON.stringify(currentFeeds)) pendingDatabaseUpdates.feeds = JSON.stringify(updatedFeeds);
+    measureLoopStage('rss.stringify', () => {
+        const feedsJson = JSON.stringify(updatedFeeds);
+        if (feedsJson !== JSON.stringify(currentFeeds)) pendingDatabaseUpdates.feeds = feedsJson;
+    });
     return {changes: pendingDatabaseUpdates, articles: latestArticles};
 }

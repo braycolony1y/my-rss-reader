@@ -1,3 +1,4 @@
+import { measureLoopStage } from '../observability/loop-gap.js';
 import { googleNewsArticleId } from '../articles/google-news-decode.js';
 import { createMembershipReconciler } from './membership.js';
 import { createIdentityLedger, withoutPending } from './identity-ledger.js';
@@ -312,7 +313,15 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         }
     }
     const filename = id => path.join(directory, createHash('sha256').update(id).digest('hex') + '.json');
-    const readRaw = async id => { try { return JSON.parse(await fs.readFile(filename(id), 'utf8')); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
+    async function readRaw(id) {
+        try {
+            const json = await fs.readFile(filename(id), 'utf8');
+            return measureLoopStage('board.archive-decode', () => JSON.parse(json));
+        } catch (error) {
+            if (error.code === 'ENOENT') return null;
+            throw error;
+        }
+    }
     const protectedIds = async () => new Set([
         ...await get('boardStates', []), ...await get('savedStates', [])
     ].map(value => canonicalIdentity(value)));
@@ -338,7 +347,8 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
             for (const name of await fs.readdir(directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; })) {
                 if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
                 if (Object.keys(members).some(id => path.basename(filename(id)) === name)) continue;
-                const record = JSON.parse(await fs.readFile(path.join(directory, name), 'utf8'));
+                const json = await fs.readFile(path.join(directory, name), 'utf8');
+                const record = measureLoopStage('board.archive-decode', () => JSON.parse(json));
                 if (!record.thread_id || !record.url || path.basename(filename(record.thread_id)) !== name) continue;
                 members[record.thread_id] = { thread_id: record.thread_id, url: record.url, article: { link: record.url, title: record.title },
                     in_cache: false, active_caching: false, left_cache_at: new Date(now()).toISOString(),
@@ -388,12 +398,15 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         }
         const record = await read(id);
         if (!record || (!Object.keys(record.posts).length && !record.legacy_snapshots?.length)) return null;
-        upgradeArchiveTimes(record);
-        const page = archivePage(record, url);
-        const payload = { url: page.url, title: record.title, content: renderArchive(page.record), cached: true,
+        const page = measureLoopStage('board.archive-page', () => {
+            upgradeArchiveTimes(record);
+            return archivePage(record, url);
+        });
+        const content = measureLoopStage('board.archive-render', () => renderArchive(page.record));
+        const payload = { url: page.url, title: record.title, content, cached: true,
             archive: true, sync_status: record.sync_status, last_successful_sync_at: record.last_successful_sync_at,
             sync_error: record.sync_error, pagination: page.pagination };
-        const bytes = Buffer.byteLength(JSON.stringify(payload));
+        const bytes = measureLoopStage('board.archive-stringify', () => Buffer.byteLength(JSON.stringify(payload)));
         if (cached) { renderedBytes -= cached.bytes; renderedPages.delete(key); }
         if (bytes <= 16 * 1024 * 1024) {
             renderedPages.set(key, { revision, payload, bytes });

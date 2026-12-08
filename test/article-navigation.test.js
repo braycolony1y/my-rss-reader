@@ -731,12 +731,12 @@ test('explicit thread page links take precedence over the saved reading position
     assert.equal(app.vozInitialThreadLoad, false);
 });
 
-test('shared VOZ routes preserve the requested page and post while retaining feed metadata', async () => {
+test('exact VOZ routes retain feed metadata', async () => {
     const { app, context } = createReaderApp();
     const base = 'https://voz.vn/t/example.123456';
     const feedUrl = 'https://voz.vn/f/kinh-te-luat.92/index.rss';
     app.articles = [{ link: base, resolvedLink: base, title: 'Stocks', feedUrl }];
-    app.userPreferences = { voz_last_read_post_123456: JSON.stringify({ index: '43201120', absId: '43201120', page: 2160056 }) };
+    app.userPreferences = { voz_last_read_post_123456: JSON.stringify({ index: '121', absId: '43201120', page: 7 }) };
     const requests = [];
     context.fetch = async value => {
         requests.push(new URL(value, 'http://localhost'));
@@ -752,6 +752,261 @@ test('shared VOZ routes preserve the requested page and post while retaining fee
         assert.equal(request.searchParams.get('url'), url);
         assert.equal(request.searchParams.get('feedUrl'), feedUrl);
         assert.equal(app.overlayArticle.title, 'Stocks');
+    }
+});
+
+const vozThread = 'https://voz.vn/t/example.1306360';
+const vozPositionKey = 'voz_last_read_post_1306360';
+const vozPage5 = JSON.stringify({ index: '85', absId: '1005', page: 5 });
+const vozPage7 = JSON.stringify({ index: '127', absId: '1007', page: 7 });
+const forumRoute = url => '#category/Forum?article=' + encodeURIComponent(url);
+
+function createVozReader(t) {
+    const reader = createReaderApp();
+    const { app, context } = reader;
+    app.selectedFilterType = 'category';
+    app.selectedFilterValue = 'Forum';
+    const storage = new Map();
+    context.localStorage.getItem = key => storage.get(key) ?? null;
+    context.localStorage.setItem = (key, value) => storage.set(key, value);
+    const { window } = new JSDOM('<main id="overlay-scroll-container"></main>');
+    t.after(() => window.close());
+    context.document = window.document;
+    const scroller = window.document.querySelector('main');
+    const jumps = [];
+    Object.defineProperty(window.HTMLElement.prototype, 'offsetParent', { get() { return this.parentElement; } });
+    window.HTMLElement.prototype.scrollIntoView = function () {
+        jumps.push((this.id === 'voz-inline-notice' ? this.nextElementSibling : this).dataset.absolutePostId);
+    };
+    const renderTicks = [];
+    app.$nextTick = callback => renderTicks.push(callback);
+    const paint = () => {
+        scroller.innerHTML = app.overlayContent || '';
+        for (const callback of renderTicks.splice(0)) callback();
+    };
+    for (const method of ['releaseArticleReaderSession', 'hideTooltip', 'stopArticleSpeech', 'markAsReadExplicit',
+        'recordRecentlyRead', 'prepareArticleSpeech', 'prefetchNextAfter', 'checkVozNewPostsInBackground']) app[method] = () => {};
+    const requests = [];
+    const response = async value => {
+        const request = new URL(value, 'http://localhost');
+        if (request.pathname !== '/api/article-content') return { ok: false };
+        const target = request.searchParams.get('url');
+        requests.push(target);
+        const url = target.replace(/\/post-(?:1005|1007)$/, '/page-5');
+        return { ok: true, json: async () => ({
+            url,
+            pagination: { currentPage: app.vozThreadPageNumberFromUrl(url) || 1 },
+            content: '<div class="voz-post" id="voz-post-85" data-post-index="85" data-absolute-post-id="1005"></div>'
+                + '<div class="voz-post" id="voz-post-126" data-post-index="126" data-absolute-post-id="1007"></div>'
+        }) };
+    };
+    context.fetch = response;
+    return { ...reader, requests, response, storage, jumps, scroller, paint };
+}
+
+test('VOZ chooses the furthest local or shared cursor and uses shared on ties', t => {
+    const { app, storage } = createVozReader(t);
+    const localLaterId = JSON.stringify({ index: '84', absId: '1007', page: 5 });
+    const sharedLaterId = JSON.stringify({ index: '83', absId: '1008', page: 5 });
+    const tiedId = JSON.stringify({ index: '120', absId: '1007', page: 6 });
+    const noId = JSON.stringify({ index: '127', page: 7 });
+    const laterPage = JSON.stringify({ index: '127', page: 8 });
+    for (const [local, shared, winner] of [
+        [vozPage5, vozPage7, vozPage7],
+        [localLaterId, vozPage5, localLaterId],
+        [vozPage7, sharedLaterId, sharedLaterId],
+        [vozPage7, tiedId, tiedId],
+        [vozPage7, JSON.stringify({ index: '126', page: 7 }), vozPage7],
+        [vozPage7, noId, noId],
+        [noId, laterPage, laterPage],
+        ['43201120', noId, noId],
+        [JSON.stringify({ index: '43201120', absId: '43201120', page: 2160056 }), noId, noId],
+        ['{broken', vozPage7, vozPage7],
+        [vozPage7, '[broken', vozPage7]
+    ]) {
+        storage.set(vozPositionKey, local);
+        app.userPreferences[vozPositionKey] = shared;
+        assert.equal(app.vozReadingPositionRaw(vozPositionKey), winner);
+        assert.equal(storage.get(vozPositionKey), winner);
+    }
+});
+
+for (const [label, suffix, saved, expected, jump] of [
+    ['earlier route opens the saved page', '/page-5', vozPage7, '/page-7', '1007'],
+    ['same-page query route jumps to the saved post', '/?page=7', vozPage7, '/?page=7', '1007'],
+    ['later route honours its page', '/page-8', vozPage7, '/page-8', null],
+    ['route with no usable cursor honours its page', '/page-5', '{broken', '/page-5', null],
+    ['permanent post route jumps to its own post', '/post-1005', vozPage7, '/page-5', '1005'],
+    ['unknown saved page resolves by permanent post', '/page-4', '{"index":"1007","absId":"1007"}', '/page-5', '1007']
+]) {
+    test('VOZ ' + label, async t => {
+        const { app, context, location, historyCalls, requests, jumps, scroller, paint } = createVozReader(t);
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const requested = vozThread + suffix;
+        location.hash = forumRoute(requested);
+        app.userPreferences[vozPositionKey] = saved;
+        if (suffix === '/post-1005') app.userStatesSyncPromise = new Promise(() => {});
+        await app.handleHashChange();
+        assert.deepEqual(requests, [suffix === '/page-4' ? vozThread + '/post-1007' : suffix.startsWith('/post-')
+            ? requested : vozThread + expected]);
+        if (jump) {
+            assert.equal(app.vozResumePending, true);
+            scroller.innerHTML = app.overlayContent;
+            context.performance.now = () => 1000;
+            app.syncUserPreferenceDebounced = () => assert.fail('Must not save while the jump is pending');
+            app.trackVozThreadScroll({ target: scroller });
+        }
+        paint();
+        assert.deepEqual(jumps, jump ? [jump] : []);
+        t.mock.timers.tick(50);
+        assert.equal(app.vozResumePending, false);
+        assert.equal(location.hash, forumRoute(vozThread + expected));
+        assert.deepEqual(historyCalls.map(call => call.method), suffix === expected ? [] : ['replace']);
+    });
+}
+
+test('a permanent post redirect behind the requested VOZ page falls back to the route', async t => {
+    const { app, location, historyCalls, requests, jumps, paint } = createVozReader(t);
+    const requested = vozThread + '/page-6';
+    location.hash = forumRoute(requested);
+    app.userPreferences[vozPositionKey] = '{"index":"1007","absId":"1007","page":51}';
+    await app.handleHashChange();
+    paint();
+    assert.deepEqual(requests, [vozThread + '/post-1007', requested]);
+    assert.deepEqual(jumps, []);
+    assert.equal(app.vozResumePending, false);
+    assert.equal(location.hash, forumRoute(requested));
+    assert.deepEqual(historyCalls, []);
+});
+
+test('a failed VOZ resume clears the pending jump', async t => {
+    const { app, context, location } = createVozReader(t);
+    location.hash = forumRoute(vozThread + '/page-5');
+    app.userPreferences[vozPositionKey] = vozPage7;
+    context.fetch = async () => ({ ok: false, json: async () => ({ error: 'Unavailable' }) });
+    await app.handleHashChange();
+    assert.equal(app.isLoadingOverlay, false);
+    assert.equal(app.overlayError, 'Unavailable');
+    assert.equal(app.vozResumePending, false);
+});
+
+test('same-thread VOZ route events honour the page and restore the previous overlay', async t => {
+    const { app, location, requests, jumps, paint } = createVozReader(t);
+    const current = vozThread + '/page-7';
+    location.hash = forumRoute(current);
+    await app.handleHashChange();
+    paint();
+    app.userPreferences[vozPositionKey] = vozPage7;
+    app.userStatesSyncPromise = new Promise(() => {});
+    const earlier = vozThread.replace('example.', 'renamed.') + '/page-5';
+    location.hash = forumRoute(earlier);
+    const earlierOpen = app.handleHashChange();
+    assert.deepEqual(requests, [current, earlier]);
+    await earlierOpen;
+    await app.handleHashChange();
+    paint();
+    assert.deepEqual(requests, [current, earlier]);
+    assert.deepEqual(jumps, []);
+    assert.equal(location.hash, forumRoute(earlier));
+    location.hash = forumRoute(current);
+    await app.handleHashChange();
+    assert.deepEqual(requests, [current, earlier]);
+    assert.equal(app.overlayArticle.resolvedLink, current);
+    assert.equal(app.vozResumePending, false);
+});
+
+test('VOZ route shows loading and uses a newer shared cursor from an in-flight sync', async t => {
+    const { app, context, location, requests, storage, jumps, paint, response } = createVozReader(t);
+    app.isLoggedIn = true;
+    const { promise: statesStarted, resolve: startStates } = Promise.withResolvers();
+    const { promise: states, resolve: deliverStates } = Promise.withResolvers();
+    context.fetch = value => {
+        if (value !== '/api/user-states') return response(value);
+        startStates();
+        return states;
+    };
+    storage.set(vozPositionKey, vozPage5);
+    location.hash = forumRoute(vozThread + '/page-5');
+    const sync = app.syncUserStatesInBackground();
+    const open = app.handleHashChange();
+    assert.equal(app.articleOverlayOpen, true);
+    assert.equal(app.isLoadingOverlay, true);
+    assert.deepEqual(requests, []);
+    // A new scroll write arrives after the sync has started flushing.
+    app.pendingPreferences[vozPositionKey] = vozPage5;
+    await statesStarted;
+    deliverStates({ ok: true, json: async () => ({ userPreferences: { [vozPositionKey]: vozPage7 } }) });
+    await Promise.all([open, sync]);
+    paint();
+    assert.deepEqual(requests, [vozThread + '/page-7']);
+    assert.deepEqual(jumps, ['1007']);
+    assert.equal(app.pendingPreferences[vozPositionKey], vozPage5);
+    assert.equal(app.userStatesSyncPromise, null);
+});
+
+test('VOZ card stops waiting after 500 ms and keeps the chosen jump through a late sync', async t => {
+    const { app, context, requests, storage, jumps, paint, response, historyCalls } = createVozReader(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let finishSync, finishArticle;
+    const { promise: articleStarted, resolve: startArticle } = Promise.withResolvers();
+    app.userStatesSyncPromise = new Promise(resolve => { finishSync = resolve; });
+    storage.set(vozPositionKey, vozPage5);
+    context.fetch = value => {
+        if (new URL(value, 'http://localhost').pathname !== '/api/article-content') return response(value);
+        startArticle();
+        return new Promise(resolve => { finishArticle = () => resolve(response(value)); });
+    };
+    const open = app.openArticleOverlay({ link: vozThread + '/unread' });
+    t.mock.timers.tick(499);
+    await Promise.resolve();
+    assert.equal(finishArticle, undefined);
+    t.mock.timers.tick(1);
+    await articleStarted;
+    app.userPreferences[vozPositionKey] = vozPage7;
+    finishSync();
+    finishArticle();
+    await open;
+    paint();
+    assert.deepEqual(requests, [vozThread + '/page-5']);
+    assert.deepEqual(jumps, ['1005']);
+    assert.deepEqual(historyCalls.map(call => call.method), ['push', 'replace']);
+});
+
+test('VOZ ignores a failed sync and keeps pending progress when storage is unavailable', async t => {
+    const { app, context, requests, jumps, paint } = createVozReader(t);
+    let failSync;
+    app.userStatesSyncPromise = new Promise((_, reject) => { failSync = reject; });
+    context.localStorage.getItem = () => { throw new Error('Storage unavailable'); };
+    app.userPreferences[vozPositionKey] = vozPage5;
+    app.pendingPreferences[vozPositionKey] = vozPage7;
+    const open = app.openArticleOverlay({ link: vozThread + '/unread' });
+    failSync(new Error('Sync failed'));
+    await open;
+    paint();
+    assert.deepEqual(requests, [vozThread + '/page-7']);
+    assert.deepEqual(jumps, ['1007']);
+    assert.equal(app.pendingPreferences[vozPositionKey], vozPage7);
+});
+
+test('superseded and closed VOZ opens do not fetch, render, or add history after a sync', async t => {
+    for (const close of [false, true]) {
+        const { app, requests, historyCalls, jumps, paint } = createVozReader(t);
+        let finishSync;
+        app.userStatesSyncPromise = new Promise(resolve => { finishSync = resolve; });
+        app.userPreferences[vozPositionKey] = vozPage7;
+        const open = app.openArticleOverlay({ link: vozThread + '/unread' });
+        const exact = vozThread + '/page-8';
+        if (close) app.closeArticleOverlay();
+        else await app.openArticleOverlay({ link: exact }, { stack: true });
+        finishSync();
+        await open;
+        paint();
+        assert.deepEqual(requests, close ? [] : [exact]);
+        assert.deepEqual(historyCalls.map(call => call.method), close ? [] : ['push']);
+        assert.deepEqual(jumps, []);
+        assert.equal(app.articleOverlayStack.length, 0);
+        assert.equal(app.vozResumePending, false);
+        assert.equal(app.articleOverlayOpen, !close);
     }
 });
 

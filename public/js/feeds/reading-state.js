@@ -12,6 +12,7 @@ const ReaderFeedsReadingState = {
                 pendingUnreadLinks: new Set(),
                 pendingRecentReadLinks: new Set(),
                 pendingStateMutations: {},
+                userStatesSyncPromise: null,
                 stateSaveError: '',
                 savedStates: [],
                 boardStates: [],
@@ -352,6 +353,15 @@ const ReaderFeedsReadingState = {
 
                 async syncUserStatesInBackground() {
                     if (!this.isLoggedIn) return;
+                    if (!this.userStatesSyncPromise) {
+                        this.userStatesSyncPromise = this.refreshUserStates().finally(() => {
+                            this.userStatesSyncPromise = null;
+                        });
+                    }
+                    return this.userStatesSyncPromise;
+                },
+
+                async refreshUserStates() {
                     try {
                         await this.flushUserPreferences();
                         await this.flushPendingStateMutations();
@@ -374,7 +384,17 @@ const ReaderFeedsReadingState = {
                             if (data.boardStates) this.boardStates = this.applyPendingStateMutations('boardStates', data.boardStates);
                             if (data.hiddenStates) this.hiddenStates = this.applyPendingStateMutations('hiddenStates', data.hiddenStates);
                             if (data.hiddenStates || data.hiddenStateAliases) this.mergeHiddenStateAliases(data.hiddenStateAliases);
-                            if (data.userPreferences) this.userPreferences = { ...data.userPreferences, ...this.pendingPreferences };
+                            if (data.userPreferences) {
+                                const preferences = { ...data.userPreferences, ...this.pendingPreferences };
+                                // VOZ resume compares the server cursor with
+                                // local storage and pending writes separately.
+                                for (const key of Object.keys(this.pendingPreferences || {})) {
+                                    if (key.startsWith('voz_last_read_post_') && Object.hasOwn(data.userPreferences, key)) {
+                                        preferences[key] = data.userPreferences[key];
+                                    }
+                                }
+                                this.userPreferences = preferences;
+                            }
                             
                         }
                     } catch (e) {

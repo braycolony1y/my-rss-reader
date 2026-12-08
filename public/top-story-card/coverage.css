@@ -2,7 +2,7 @@
 :where(.theme-glass-light #scroll-container) .article-card:is([data-image-layout="top"], [data-mobile-clean="1"]) .story-coverage-orbs {
     position: absolute;
     top: 16px;
-    right: 16px;
+    right: 64px; /* clear of the 40px feedback button at right: 12px */
     display: flex;
     align-items: center;
     gap: 6px;

@@ -18,16 +18,22 @@ import { decodeHTMLEntities } from '../../feed-parsers.js';
 import { isGoogleNewsArticleUrl } from '../articles/search-destination.js';
 import { decodeGoogleNewsIndividually, isExactGoogleNewsDecode, matchesGoogleNewsPublisher } from '../google-news-destination.js';
 import { cleanGoogleNewsDestination } from '../articles/google-news-decode.js';
+import { measureLoopStage } from '../observability/loop-gap.js';
 
-function feedArticleHistory(articles) {
+function feedArticleHistory(articles, normalizeUrl = normalizeStateUrl) {
     const history = new Map();
     const aliases = new Map();
+    const handlers = new Map();
     for (const article of articles) {
         const previous = history.get(article.link) || {};
         let image = article.image;
         if (image && !image.includes('/api/og-image') && !isInvalidImage(image)) {
             try {
-                if (sourceRegistry.getHandler(article.link)?.isInvalidFeedImage?.(image)) image = null;
+                const hostname = URL.parse(article.link)?.hostname.toLowerCase();
+                if (hostname !== undefined && !handlers.has(hostname)) {
+                    handlers.set(hostname, sourceRegistry.getHandlerForHostname(hostname));
+                }
+                if (handlers.get(hostname)?.isInvalidFeedImage?.(image)) image = null;
             } catch {}
             if (image) previous.image = image;
         }
@@ -36,8 +42,8 @@ function feedArticleHistory(articles) {
         previous.viewCount = article.viewCount || 0;
         previous.createDate = article.createDate || null;
         history.set(article.link, previous);
-        if (isGoogleNewsArticleUrl(article.originalLink)) {
-            aliases.set(normalizeStateUrl(article.originalLink), article.link);
+        if (article.originalLink && isGoogleNewsArticleUrl(article.originalLink)) {
+            aliases.set(normalizeUrl(article.originalLink), article.link);
         }
     }
     for (const [wrapper, destination] of aliases) if (!history.has(wrapper)) history.set(wrapper, history.get(destination));
@@ -135,7 +141,12 @@ export function createFeedSync({
             feeds.push(feedObj);
         }
 
-        const openingHistory = feedArticleHistory(await env.RSS_DATA.get('articles', { type: 'json' }) || []);
+        // The shared rows are consumed only by the read-only history builder.
+        let openingHistory;
+        {
+            const articles = await env.RSS_DATA.get('articles', { type: 'json', shared: true });
+            openingHistory = measureLoopStage('rss.opening-history', () => feedArticleHistory(articles || []));
+        }
         const fetchedFields = new WeakMap();
 
         let newArticles = [];
@@ -679,15 +690,15 @@ export function createFeedSync({
         await Promise.all(activePromises);
         await cacheObservations.flush().catch(error => console.error('[RSS CACHE OBSERVATION]', error.message));
 
-        await publishFeedResults(env.RSS_DATA, newArticles, feeds, !targetFeedUrl, publicationOrder, (incoming, stored) => {
+        await publishFeedResults(env.RSS_DATA, newArticles, feeds, !targetFeedUrl, publicationOrder, (incoming, stored, normalizeUrl) => {
             // The opening snapshot is useful for ingest and prefetch. Reapply
             // fallback fields from the writer snapshot before persisting them.
             if (!incoming.length) return incoming;
-            const latest = feedArticleHistory(stored);
+            const latest = feedArticleHistory(stored, normalizeUrl);
             return incoming.map(article => {
                 const fresh = fetchedFields.get(article);
                 const refreshed = articleWithHistory(article, fresh,
-                    latest.get(article.link) || latest.get(normalizeStateUrl(article.link)));
+                    latest.get(article.link) || latest.get(normalizeUrl(article.link)));
                 if (article.image !== fresh.ingestImage) refreshed.image = article.image;
                 return refreshed;
             });

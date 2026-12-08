@@ -2,12 +2,14 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { readMemoryBudget } from './memory-budget.js';
 import { getActiveJobs } from '../runtime/coalesced-job.js';
 import { observeCollections } from './gc-observation.js';
+import { startLoopGapMonitor } from './loop-gap.js';
 
 export function startResourceMonitor({ intervalMs = Number(process.env.RSS_RESOURCE_INTERVAL_MS) || 60000,
     collect = () => ({}), report = console.info, memory = process.memoryUsage, cpu = process.cpuUsage,
-    now = Date.now, histogram = monitorEventLoopDelay({ resolution: 20 }) } = {}) {
+    now = Date.now, monitorLoopGaps = false, histogram = monitorEventLoopDelay({ resolution: 20 }) } = {}) {
     histogram.enable();
-    const collections = observeCollections();
+    const loopGaps = monitorLoopGaps ? startLoopGapMonitor({ report }) : null;
+    const collections = observeCollections(loopGaps?.recordCollection);
     let lastAt = now(), lastCpu = cpu(), latest = null;
     function sample() {
         const at = now(), usedCpu = cpu(), elapsed = Math.max(1, at - lastAt);
@@ -27,5 +29,5 @@ export function startResourceMonitor({ intervalMs = Number(process.env.RSS_RESOU
     }
     const timer = setInterval(() => { try { sample(); } catch (error) { console.warn('[RESOURCES]', error.message); } }, Math.max(30000, intervalMs));
     timer.unref();
-    return { sample, latest: () => latest, stop() { clearInterval(timer); histogram.disable(); collections.stop(); } };
+    return { sample, latest: () => latest, stop() { clearInterval(timer); histogram.disable(); collections.stop(); loopGaps?.stop(); } };
 }
