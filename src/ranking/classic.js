@@ -1,6 +1,6 @@
 // Adapter between the Classic Smart view (clusters of stored articles) and the pure ranker.
 import { publisherId, storyMembers, storyText } from '../articles/story-ranking.js';
-import { canonicalSmartCategory } from '../utils/smart-destinations.js';
+import { canonicalSmartCategory, techRegionOf } from '../utils/smart-destinations.js';
 import { FEEDS } from './features.js';
 import { LABEL_THRESHOLDS } from './config.js';
 import { scoreStorySteps } from './score.js';
@@ -15,8 +15,9 @@ export function sectionOf(article, destination = '') {
   if (FEEDS.includes(destination)) return destination;
   const category = canonicalSmartCategory(article.smartCategory);
   if (FEEDS.includes(category)) return category;
+  if (category === 'tech') return `tech_${techRegionOf(article) || 'global'}`;
   const region = article.region === 'vietnam' || /^vi(?:-|$)/i.test(String(article.language || '')) ? 'vietnam' : 'global';
-  return ['news', 'finance', 'tech'].includes(category) ? `${category}_${region}` : `news_${region}`;
+  return ['news', 'finance'].includes(category) ? `${category}_${region}` : `news_${region}`;
 }
 
 /** Ranker input for one story. Reprints of one headline never renew the story's freshness (as in rankStory). */

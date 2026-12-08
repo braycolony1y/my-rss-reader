@@ -55,7 +55,7 @@ const ReaderFeedsContentFilter = {
 
                 async reconcileKeywordCards() {
                     if (!this.contentFilterLoaded) return;
-                    this.keywordCardsNeedReconcile = this.isLoadingArticles || this.isLoadingMore;
+                    this.keywordCardsNeedReconcile = this.isLoadingArticles || this.isLoadingMore || this.blockedKeywordMutations.length > 0;
                     if (this.keywordCardsNeedReconcile) return;
                     const generation = this.articleRequestGeneration;
                     const currentPage = this.currentPage;

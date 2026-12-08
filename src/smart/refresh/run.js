@@ -11,7 +11,7 @@ import { createSmartRefreshMetrics, recordSmartRefreshMetrics } from './metrics.
 import { resolveSmartCandidates } from './resolve-publication.js';
 import { coalesceSmartRefresh } from './coalescing.js';
 
-export function createSmartRefresh({ db, helpers, headers, getSources, getSettings, setStatus, clusterWorkerFactory }) {
+export function createSmartRefresh({ db, helpers, headers, getSources, getSourceSettings, getSettings, setStatus, clusterWorkerFactory }) {
   let running = false;
   let currentProgress = {
     active: false,
@@ -133,12 +133,12 @@ export function createSmartRefresh({ db, helpers, headers, getSources, getSettin
 
     try {
       await storiesBuilderStopped;
-      smartSources =
-        await getSources();
+      const configuredSources = await getSourceSettings();
+      smartSources = await getSources(configuredSources);
 
       let phaseStart = performance.now();
       let prepared = await prepareSmartCandidates({
-        db, smartSources, getSettings, setStatus,
+        db, smartSources, configuredSources, getSettings, setStatus,
         getProgress: () => currentProgress, notify, metrics, options,
         isTargeted, targetCategory, startedAt, helpers, headers,
         setAttemptedState: value => { attemptedState = value; }

@@ -162,10 +162,10 @@ export function createSmartSourceSettings({ db, getSettings }) {
       : applyScores(prepared.sources, await db.get('smartSourceScores', { type: 'json' }));
   }
 
-  async function getSources() {
+  async function getSources(configuredSources) {
     const settings = await getSettings();
     const excluded = Array.isArray(settings.excludedCategories) ? settings.excludedCategories : [];
-    return (await getSourceSettings()).filter(source => source.enabled !== false && !excluded.includes(source.category));
+    return (configuredSources || await getSourceSettings()).filter(source => source.enabled !== false && !excluded.includes(source.category));
   }
 
   async function updateSources(change, updateFeeds) {

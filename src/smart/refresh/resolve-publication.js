@@ -9,7 +9,7 @@ import { createYielder, runYielding } from '../../utils/yield-budget.js';
 
 // Resolves ambiguous groups deterministically, then builds the final cluster snapshot.
 export async function resolveSmartCandidates(context) {
-  let { candidates, autoMergedClusters, reviewGroups, clusterVersionChanged, existingClusters, contentFilteredClusters, isTargeted, targetCategory, storyIdRetentionClusters, storedStoryRelationships, metrics, ambiguousGroupCount, clusteringSteps, notify, vectors = getSharedVectorStore() } = context;
+  let { candidates, autoMergedClusters, reviewGroups, clusterVersionChanged, existingClusters, contentFilteredClusters, repartitionedClusters, isTargeted, targetCategory, storyIdRetentionClusters, storedStoryRelationships, metrics, ambiguousGroupCount, clusteringSteps, notify, vectors = getSharedVectorStore() } = context;
   context = null;
   const yielder = createYielder();
   const duration = (label, ms) => `${label}=${ms.toFixed(1)}ms`;
@@ -83,6 +83,7 @@ export async function resolveSmartCandidates(context) {
         clusterVersionChanged,
         existingClusters,
         contentFilteredClusters,
+        repartitionedClusters,
         isTargeted,
         targetCategory,
         storyIdRetentionClusters,

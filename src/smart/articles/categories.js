@@ -1,8 +1,22 @@
 import { canonicalSmartCategory } from '../../utils/smart-destinations.js';
 import { VALID_SMART_CATEGORIES } from '../config.js';
+import { googleNewsPublisherHostname, isGoogleNewsHost } from '../sources/fetch-identity.js';
 import { hostFromUrl } from '../sources/identity.js';
+import { googleNewsArticlePublisher } from '../sources/tech-region.js';
 import { normalizeText, containsNormalizedPhrase } from '../text/normalize.js';
 import { detectArticleLanguage } from './language.js';
+
+function isVietnamesePublisher(item) {
+  let host = hostFromUrl(item.link || item.feedUrl || '');
+  if (isGoogleNewsHost(host)) {
+    host = googleNewsArticlePublisher(item) || googleNewsPublisherHostname(item.feedUrl, true);
+  }
+  return host.endsWith('.vn') || host === 'baomoi.com' || host.endsWith('.baomoi.com') || host === 'baomoi';
+}
+
+function isVietnameseForCategory(item) {
+  return (item.language || detectArticleLanguage(item)) === 'vi' || isVietnamesePublisher(item);
+}
 
 function isInvestingComSource(item) {
   if (!item) return false;
@@ -32,29 +46,14 @@ function isInvestingComSource(item) {
 
 function refineArticleCategory(
   item,
-  initialCategory
+  initialCategory,
+  isVietnamese = item && isVietnameseForCategory(item)
 ) {
   initialCategory = canonicalSmartCategory(initialCategory);
   if (!item) {
     return initialCategory ||
       'news_vietnam';
   }
-
-  const host = hostFromUrl(
-    item.link ||
-    item.feedUrl ||
-    ''
-  );
-
-  const language =
-    item.language ||
-    detectArticleLanguage(item);
-
-  const isVietnamese =
-    language === 'vi' ||
-    host.endsWith('.vn') ||
-    host.includes('voz.vn') ||
-    host.includes('baomoi.com');
 
   if (
     isInvestingComSource(item) &&
@@ -225,7 +224,8 @@ function refineArticleCategory(
 
 function inferCategory(
   article,
-  forceReinfer = false
+  forceReinfer = false,
+  isVietnamese = isVietnameseForCategory(article)
 ) {
   if (article.smartCategory) article = { ...article, smartCategory: canonicalSmartCategory(article.smartCategory) };
   if (
@@ -237,25 +237,10 @@ function inferCategory(
   ) {
     return refineArticleCategory(
       article,
-      article.smartCategory
+      article.smartCategory,
+      isVietnamese
     );
   }
-
-  const host = hostFromUrl(
-    article.link ||
-    article.feedUrl ||
-    ''
-  );
-
-  const language =
-    article.language ||
-    detectArticleLanguage(article);
-
-  const isVietnamese =
-    language === 'vi' ||
-    host.endsWith('.vn') ||
-    host.includes('voz.vn') ||
-    host.includes('baomoi.com');
 
   const feedCategory =
     normalizeText(
@@ -354,8 +339,9 @@ function inferCategory(
 
   return refineArticleCategory(
     article,
-    category
+    category,
+    isVietnamese
   );
 }
 
-export { isInvestingComSource, refineArticleCategory, inferCategory };
+export { isInvestingComSource, isVietnamesePublisher, refineArticleCategory, inferCategory };

@@ -1,4 +1,4 @@
-import { canonicalSmartCategory } from '../utils/smart-destinations.js';
+import { canonicalSmartCategory, techRegionOf } from '../utils/smart-destinations.js';
 import { cleanStoredCluster, buildCluster } from '../smart/clustering/cluster.js';
 import { storyMembers } from '../articles/story-ranking.js';
 import { hasArticleState, NormalizedSet, normalizeStateUrl } from '../utils/article-utils.js';
@@ -19,18 +19,7 @@ function isInvestingSmartArticle(article) {
 
 // TOP_STORIES_GLOBAL_CANONICAL_V1
 function smartTechRegion(article) {
-    const region = String(article?.region || '').toLowerCase();
-
-    if (region === 'vietnam') return 'vietnam';
-
-    if (['foreign', 'world', 'global'].includes(region)) {
-        return 'global';
-    }
-
-    // Older stored records may not have region populated.
-    return /^vi(?:-|$)/i.test(String(article?.language || ''))
-        ? 'vietnam'
-        : 'global';
+    return techRegionOf(article) || 'global';
 }
 
 function smartArticleMatchesSection(

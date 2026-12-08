@@ -5,12 +5,14 @@ import { sourceWorkView } from '../prefilter/source-work.js';
 import { preparePrefilterCandidates, prefilterConfiguration, hydrateStoredClusters, survivingClustersAsync } from '../prefilter/boundaries.js';
 import { normalizeBlockedKeywordEntries, articleContentFilterMatches } from '../../filters/content-filter.js';
 import { storyMembers } from '../../articles/story-ranking.js';
+import { rawAllowedDestinations } from '../../ranking/destinations.js';
 import { NormalizedSet, hasArticleState, normalizeStateUrl } from '../../utils/article-utils.js';
-import { isInvestingComSource } from '../articles/categories.js';
+import { isInvestingComSource, isVietnamesePublisher } from '../articles/categories.js';
 import { stableId, stableIdPartSteps, getArticleId } from '../articles/identity.js';
-import { detectArticleLanguage } from '../articles/language.js';
+import { detectArticleLanguage, refreshStoredArticleLanguage } from '../articles/language.js';
 import { normalizeArticle } from '../articles/normalize.js';
 import { isActiveCluster, extractActiveClusterArticles } from '../clustering/publication-snapshot.js';
+import { getSmartDestinationPartition } from '../clustering/similarity.js';
 import { SMART_CLUSTER_VERSION, SMART_NEWS_CLUSTER_CONFIG, HOUR_MS } from '../config.js';
 import { parsePublishedTimestamp, toVietnamIso } from '../dates/publication-time.js';
 import { EMBEDDING_MODEL, EMBEDDING_CACHE_VERSION } from '../embeddings/config.js';
@@ -19,6 +21,7 @@ import { fetchInBatches } from '../sources/fetch.js';
 import { fetchSmartSourceForRefresh } from '../sources/manual-fetch.js';
 import { canonicalSourceUrl, isExcludedFromSmart } from '../sources/identity.js';
 import { countSmartSources } from '../sources/normalize.js';
+import { createTechRegionLookup } from '../sources/tech-region.js';
 import { dedupeGoogleNewsWrapperSteps } from '../sources/wrappers.js';
 import { RESOLVER_CONFIG } from '../clustering/resolver.js';
 import { stringifyArrayParts } from '../persistence/stringify-chunked.js';
@@ -27,6 +30,23 @@ import { canReuseSmartSnapshot } from './reuse-policy.js';
 import { previousSmartArticles } from './stored-inputs.js';
 
 const corpusRead = { type: 'json', shared: true, chunked: true };
+
+function storedDestination(article, leadCategory) {
+  return getSmartDestinationPartition(article.smartCategory || !leadCategory
+    ? article : { ...article, smartCategory: leadCategory });
+}
+
+function hasMixedCoverageRegions(cluster) {
+  let isVietnamese;
+  for (const article of storyMembers(cluster)) {
+    const destination = storedDestination(article, cluster.smartCategory);
+    if (!destination) continue;
+    const memberIsVietnamese = destination.endsWith('_vietnam');
+    if (isVietnamese !== undefined && isVietnamese !== memberIsVietnamese) return true;
+    isVietnamese = memberIsVietnamese;
+  }
+  return false;
+}
 
 function* candidateSignatureSteps(candidates) {
   const runSize = 2048;
@@ -93,8 +113,29 @@ export async function prepareSmartCandidates(context, yielder = createYielder())
   }
 }
 
-async function prepareCandidates({ db, smartSources, getSettings, setStatus, getProgress, notify, metrics, options, isTargeted, targetCategory, startedAt, helpers, headers, setAttemptedState }, yielder, step, wait) {
+async function prepareCandidates({ db, smartSources, configuredSources = smartSources, getSettings, setStatus, getProgress, notify, metrics, options, isTargeted, targetCategory, startedAt, helpers, headers, setAttemptedState }, yielder, step, wait) {
   const sourceCounts = countSmartSources(smartSources);
+  const findTechRegion = createTechRegionLookup(configuredSources);
+  const rebindPrefilterSections = article => {
+    if (article.smartTopPrefilterSections) article.smartTopPrefilterSections = rawAllowedDestinations(article, smartSources);
+    return article;
+  };
+  const correctMetadata = (article, smartCategory = article.smartCategory) => {
+    const corrected = refreshStoredArticleLanguage(article);
+    if (smartCategory === 'tech') {
+      const region = findTechRegion(article);
+      if (region !== (article.region || '')) return rebindPrefilterSections({ ...corrected, region });
+      return corrected === article ? article : rebindPrefilterSections(corrected);
+    }
+    if (article.language === 'vi' && corrected.language === 'en' && corrected.languageSource === 'detected' &&
+        (smartCategory === 'news_vietnam' || smartCategory === 'finance_vietnam') &&
+        !isVietnamesePublisher(article) && findTechRegion(article, false) !== 'vietnam') {
+      const category = smartCategory.replace(/_vietnam$/, '_global');
+      return rebindPrefilterSections({ ...corrected, smartCategory: category, region: 'foreign',
+        ...(article.feedCategory === smartCategory ? { feedCategory: category } : {}) });
+    }
+    return corrected;
+  };
   notify('smart-starting', isTargeted ? `Loading Smart sources for ${targetCategory}…` : 'Loading Smart source configuration…');
 
   await step('status', async () => {
@@ -129,7 +170,7 @@ async function prepareCandidates({ db, smartSources, getSettings, setStatus, get
   await step('collectSources', async () => {
     for (const result of sourceResults) {
       for (const article of result.articles || []) {
-        fetchedArticles.push(article);
+        fetchedArticles.push(correctMetadata(article));
         const pause = yielder.maybeYield('collectFetchedArticles');
         if (pause) await pause;
       }
@@ -145,8 +186,11 @@ async function prepareCandidates({ db, smartSources, getSettings, setStatus, get
     let articles = fetchedArticles;
     if (isTargeted) {
       articles = [];
+      const targetFeeds = new Set(sourcesToFetch.flatMap(source => [source.url, source.fallbackUrl]).filter(Boolean));
       for (const article of previousHidden) {
-        if (article.smartCategory !== targetCategory) articles.push(article);
+        const corrected = correctMetadata(article);
+        // A publisher's feed can carry articles in more than one destination.
+        if (article.feedUrl ? !targetFeeds.has(article.feedUrl) : corrected.smartCategory !== targetCategory) articles.push(corrected);
         const pause = yielder.maybeYield('retainOtherCategories');
         if (pause) await pause;
       }
@@ -169,6 +213,7 @@ async function prepareCandidates({ db, smartSources, getSettings, setStatus, get
 
   let existingArticles = await step('readArticles', () => wait('readArticles', db.get('articles', corpusRead))) || [];
   let existingClusters = await step('readClusters', () => wait('readClusters', db.get('smartClusters', corpusRead))) || [];
+  const storedClusterCount = existingClusters.length;
   const previousReviewState = await step('readReviewState', () =>
     wait('readReviewState', db.get('smartDeferredReviewGroups', { type: 'json' }))) || {};
   const storedStoryRelationships = previousReviewState.algorithmVersion === SMART_CLUSTER_VERSION &&
@@ -195,10 +240,30 @@ async function prepareCandidates({ db, smartSources, getSettings, setStatus, get
 
   const contentFilteredClusters = [];
   const contentFilteredMembers = new NormalizedSet();
+  const repartitionedClusters = new Set();
   let articleMap = new Map();
+  let storedMetadataChanged = false;
   await step('storedCoverage', async () => {
     const clustersForClustering = [];
-    for (const cluster of existingClusters) {
+    for (const stored of existingClusters) {
+      let cluster = correctMetadata(stored);
+      let destinationChanged = Boolean(stored.relatedArticles?.length) && cluster !== stored &&
+        getSmartDestinationPartition(cluster) !== getSmartDestinationPartition(stored);
+      let correctedMembers;
+      for (const [index, article] of (stored.relatedArticles || []).entries()) {
+        const category = article.smartCategory || stored.smartCategory;
+        let corrected = correctMetadata(article, category);
+        if (!corrected.smartCategory && category !== cluster.smartCategory) corrected = { ...corrected, smartCategory: category };
+        if (corrected !== article) {
+          correctedMembers ||= [...stored.relatedArticles];
+          correctedMembers[index] = corrected;
+          destinationChanged ||= storedDestination(corrected, cluster.smartCategory) !== storedDestination(article, stored.smartCategory);
+        }
+        const pause = yielder.maybeYield('correctStoredMetadata');
+        if (pause) await pause;
+      }
+      if (correctedMembers) cluster = { ...cluster, relatedArticles: correctedMembers };
+      storedMetadataChanged ||= cluster !== stored;
       const cleaned = cluster.relatedArticles?.length && articleContentFilterMatches(cluster, blockedKeywordEntries)
         ? cleanStoredCluster(cluster) : null;
       if (cleaned?.relatedArticles.length) {
@@ -213,6 +278,7 @@ async function prepareCandidates({ db, smartSources, getSettings, setStatus, get
           if (pause) await pause;
         }
       } else {
+        if (destinationChanged && hasMixedCoverageRegions(cluster)) repartitionedClusters.add(cluster.link);
         clustersForClustering.push(cluster);
         if (isActiveCluster(cluster)) {
           for (const article of extractActiveClusterArticles(cluster)) {
@@ -228,21 +294,23 @@ async function prepareCandidates({ db, smartSources, getSettings, setStatus, get
       const pause = yielder.maybeYield('scanStoredClusters');
       if (pause) await pause;
     }
-    if (contentFilteredClusters.length) existingClusters = clustersForClustering;
+    if (storedMetadataChanged || contentFilteredClusters.length) existingClusters = clustersForClustering;
   });
 
   await step('normalizeCandidates', async () => {
     for (const article of existingArticles) {
       if (article.link && parsePublishedTimestamp(article.pubDate) >= comparisonCutoff &&
           !isExcludedFromSmart(article, dynamicExcludedUrls)) {
-        const normalized = normalizeArticle(article);
+        const normalized = correctMetadata(normalizeArticle(article, { region: findTechRegion(article, false) }, true));
         if (normalized.link) articleMap.set(normalized.link, normalized);
       }
       const pause = yielder.maybeYield('normalizeFeedArticles');
       if (pause) await pause;
     }
     for (const original of hiddenArticles) {
-      const article = normalizeArticle(original);
+      const sourceRegion = findTechRegion(original, false);
+      const article = normalizeArticle(original, { region: sourceRegion }, true);
+      if (article.smartCategory === 'tech' && !sourceRegion) article.region = findTechRegion(original);
       if (article.link && parsePublishedTimestamp(article.pubDate) >= comparisonCutoff &&
           !isExcludedFromSmart(article, dynamicExcludedUrls)) articleMap.set(article.link, article);
       const pause = yielder.maybeYield('normalizeHiddenArticles');
@@ -351,14 +419,14 @@ async function prepareCandidates({ db, smartSources, getSettings, setStatus, get
       return { outcome: { ok: false, skipped: true, reason: 'unchanged_failed_verification', metrics } };
     }
 
-    if (await wait('checkReusableSnapshot', canReuseSmartSnapshot({ forceRebuild: options.forceRebuild, currentSignature,
+    if (!storedMetadataChanged && await wait('checkReusableSnapshot', canReuseSmartSnapshot({ forceRebuild: options.forceRebuild, currentSignature,
       previousSignature, previousAiConfiguration, aiConfiguration: currentAiConfiguration, db }))) {
       metrics.embeddingsReused = candidates.length;
       metrics.existingMembershipsReused = candidates.length;
       notify('smart-ready', 'No article changes; existing Smart clusters were reused.');
       const completed = {
         state: 'ready', startedAt, completedAt: toVietnamIso(Date.now()), sourceCounts,
-        candidateCount: candidates.length, clusterCount: existingClusters.length,
+        candidateCount: candidates.length, clusterCount: storedClusterCount,
         newArticleCount: 0, metrics, progress: getProgress()
       };
       await wait('setReadyStatus', setStatus(completed));
@@ -417,7 +485,7 @@ async function prepareCandidates({ db, smartSources, getSettings, setStatus, get
   }));
   yielder.observe('releasePrepareInputs');
 
-  return { candidates, existingClusters, contentFilteredClusters, storyIdRetentionClusters, sourceCounts, sourceErrors,
+  return { candidates, existingClusters, contentFilteredClusters, repartitionedClusters, storyIdRetentionClusters, sourceCounts, sourceErrors,
     successfulSourceCount, hiddenArticleCount, currentSignature, aiConfiguration: currentAiConfiguration,
     embeddingIdentity, clusterVersionChanged, storedClusterVersion, existingClusterCountBeforeRebuild, storedStoryRelationships };
 }

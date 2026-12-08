@@ -114,10 +114,57 @@ test('the new reader rolls back against a legacy or unknown keyword endpoint wit
     assert.deepEqual(requests, ['/api/content-filter-settings/changes/v1']);
     assert.equal(oldDatabase, stored);
     assert.deepEqual([...app.blockedKeywords], stored);
-    assert.equal(app.blockedKeywordMutation, null);
+    assert.equal(app.blockedKeywordMutations.length, 0);
     window.fetch = async () => ({ ok: true, json: async () => ({ ok: true, version: 99, keywords: [], added: [] }) });
     await assert.rejects(app.changeContentFilterKeywords({ remove: [stored[0]] }), /Could not save/);
     assert.deepEqual([...app.blockedKeywords], stored);
+});
+
+test('a Settings draft without a pending keyword saves only its own edits', async t => {
+    const { app, window } = reader(t);
+    const gate = deferred();
+    const posts = [];
+    let cardReads = 0;
+    let stored = ['old'];
+    app.contentFilterLoaded = true;
+    app.applyFeedbackKeywordList(stored);
+    window.fetch = async (url, options) => {
+        if (url.startsWith('/api/data?')) {
+            cardReads++;
+            return { ok: true, json: async () => ({ articles: [{ link: 'https://reader.test/restored', title: 'old' }] }) };
+        }
+        assert.equal(url, '/api/content-filter-settings/changes/v1');
+        const { add, remove } = JSON.parse(options.body);
+        posts.push({ add, remove });
+        if (posts.length === 1) await gate.promise;
+        stored = [...stored.filter(keyword => !remove.includes(keyword)), ...add];
+        return { ok: true, json: async () => ({ ok: true, version: 1, keywords: stored, added: add }) };
+    };
+    const pending = app.applySmartFeedbackKeywords(['from story']);
+    app.openContentFilterSettings();
+    assert.deepEqual([...app.blockedKeywordsDraft], ['old']);
+    app.blockedKeywordsDraft = ['from settings'];
+    const saving = app.saveContentFilterSettings();
+    assert.deepEqual([...app.effectiveBlockedKeywordTokens()], ['from story', 'from settings']);
+    assert.equal(posts.length, 1);
+    const later = deferred();
+    const save = window.fetch;
+    window.fetch = async (url, options) => {
+        if (options?.body && JSON.parse(options.body).add.includes('another story')) await later.promise;
+        return save(url, options);
+    };
+    const last = app.applySmartFeedbackKeywords(['another story']);
+    gate.resolve();
+    await pending;
+    await saving;
+    assert.deepEqual(posts, [{ add: ['from story'], remove: [] }, { add: ['from settings'], remove: ['old'] }]);
+    assert.equal(cardReads, 0);
+    later.resolve();
+    await last;
+    assert.deepEqual(stored, ['from story', 'from settings', 'another story']);
+    assert.equal(cardReads, 1);
+    assert.equal(app.contentFilterSettingsOpen, false);
+    app.dismissFeedbackToast();
 });
 
 test('a new reader preserves both saved spellings against a server with exact v1 matching', async t => {

@@ -101,9 +101,9 @@ export async function hydrateStoredClusters(db, clusters, sources, yielder = cre
       // Binding only; no rule evaluation or reusable-title search at a later boundary.
       const identity = articleIdentity(article);
       const record = store.records.get(identity.key);
+      if (record) article.smartTopPrefilterKey = identity.key;
+      if (record || article.smartTopPrefilterSections) article.smartTopPrefilterSections = rawAllowedDestinations(article, sources);
       if (record) {
-        article.smartTopPrefilterKey = identity.key;
-        article.smartTopPrefilterSections = rawAllowedDestinations(article, sources);
         article.smartTopPrefilter = { ...record.decisions };
       }
       const pause = yielder.maybeYield('hydrateStoredClusters');

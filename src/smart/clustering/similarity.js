@@ -1,4 +1,5 @@
 import { detectArticleLanguage } from '../articles/language.js';
+import { techRegionOf } from '../../utils/smart-destinations.js';
 import { SMART_NEWS_CLUSTER_CONFIG, HOUR_MS } from '../config.js';
 import { parsePublishedTimestamp } from '../dates/publication-time.js';
 import { detectEventConflicts, getEventEvidence } from './event-evidence.js';
@@ -66,33 +67,8 @@ function getSmartDestinationPartition(article) {
   }
 
   if (category === 'tech') {
-    const region =
-      String(article?.region || '')
-        .toLowerCase();
-
-    if (region === 'vietnam') {
-      return 'tech_vietnam';
-    }
-
-    if (
-      region === 'foreign' ||
-      region === 'world' ||
-      region === 'global'
-    ) {
-      return 'tech_global';
-    }
-
-    const language =
-      article?.language ||
-      detectArticleLanguage(article);
-
-    if (language === 'vi') {
-      return 'tech_vietnam';
-    }
-
-    if (language === 'en') {
-      return 'tech_global';
-    }
+    const region = techRegionOf(article) || (!article.language ? techRegionOf({ language: detectArticleLanguage(article) }) : '');
+    if (region) return `tech_${region}`;
   }
 
   return null;

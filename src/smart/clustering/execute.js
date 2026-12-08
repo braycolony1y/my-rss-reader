@@ -8,7 +8,7 @@ import { isActiveCluster } from './publication-snapshot.js';
 import { prepareIncrementalReviewGroupsAsync } from './review-groups.js';
 import { createYielder } from '../../utils/yield-budget.js';
 
-export async function clusterSmartCandidates({ candidates, existingClusters, clusterVersionChanged, storedClusterVersion, existingClusterCountBeforeRebuild, clusterWorkerFactory, metrics, notify, options }) {
+export async function clusterSmartCandidates({ candidates, existingClusters, repartitionedClusters, clusterVersionChanged, storedClusterVersion, existingClusterCountBeforeRebuild, clusterWorkerFactory, metrics, notify, options }) {
 // Reuse one clustering worker for the lifetime of this Node process.
   // This is required because the old ONNX ARM64 native addon cannot
   // safely be unloaded and then loaded by a replacement Worker.
@@ -18,7 +18,8 @@ export async function clusterSmartCandidates({ candidates, existingClusters, clu
   const reusableExistingClusters = [];
   if (!clusterVersionChanged) {
     for (const cluster of existingClusters) {
-      if (isActiveCluster(cluster)) reusableExistingClusters.push(cluster);
+      // Importing the previous union would bypass the destination checks on new pairs.
+      if (!repartitionedClusters?.has(cluster.link) && isActiveCluster(cluster)) reusableExistingClusters.push(cluster);
       const pause = yielder.maybeYield('selectReusableClusters');
       if (pause) await pause;
     }

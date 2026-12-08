@@ -17,11 +17,14 @@ function normalizedSourceHostname(value) {
   }
 }
 
-function googleNewsPublisherHostname(value) {
+const isGoogleNewsHost = host => host === 'news.google.com' || host === 'news.google.com.vn';
+
+function googleNewsPublisherHostname(value, singlePublisher = false) {
   try {
     const url = new URL(String(value || '').trim());
-    if (url.hostname.toLowerCase().replace(/^www\./, '') !== 'news.google.com') return '';
+    if (!isGoogleNewsHost(url.hostname.replace(/^www\./, ''))) return '';
     const query = url.searchParams.get('q') || '';
+    if (singlePublisher && (query.match(/\bsite:/gi) || []).length !== 1) return '';
     const match = query.match(/(?:^|\s)site:([^\s]+)/i);
     return normalizedSourceHostname(match?.[1] || '');
   } catch {
@@ -53,4 +56,4 @@ function sourceFetchPolicyIdentity(source) {
   return rootSourceHostname(hostname);
 }
 
-export { sourceFetchPolicyIdentity };
+export { isGoogleNewsHost, googleNewsPublisherHostname, sourceFetchPolicyIdentity };

@@ -224,6 +224,9 @@ function buildCluster(
         .map(article => ({
           title: article.title,
           link: article.link,
+          ...(article.originalLink ? { originalLink: article.originalLink } : {}),
+          ...(article.googleNewsDecodeSource ? { googleNewsDecodeSource: article.googleNewsDecodeSource } : {}),
+          ...(article.feedbackTraits ? { feedbackTraits: article.feedbackTraits } : {}),
           pubDate: article.pubDate,
           publicationTimeReliable:
             article.publicationTimeReliable,
@@ -239,6 +242,7 @@ function buildCluster(
           region: article.region,
           language:
             article.language,
+          ...(article.languageSource ? { languageSource: article.languageSource } : {}),
           domain: article.domain,
           smartCategory:
             article.smartCategory,

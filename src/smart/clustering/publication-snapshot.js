@@ -9,6 +9,7 @@ import { hostFromUrl } from '../sources/identity.js';
 import { buildCluster, cleanStoredCluster } from './cluster.js';
 import { attachBroaderStorySteps } from './relationships.js';
 import { integrateReviewSteps } from './review-groups.js';
+import { getSmartDestinationPartition } from './similarity.js';
 import { eligibleCoverageSize, splitCoverageBridgeSteps } from './bridge-repair.js';
 import { runSynchronously, runYielding } from '../../utils/yield-budget.js';
 
@@ -76,6 +77,7 @@ function* buildPublicationClusterSteps({
   clusterVersionChanged,
   existingClusters,
   contentFilteredClusters = [],
+  repartitionedClusters,
   isTargeted,
   targetCategory,
   storyIdRetentionClusters,
@@ -129,7 +131,18 @@ function* buildPublicationClusterSteps({
       const otherCategory = isTargeted && targetCategory && cluster.smartCategory !== targetCategory;
       if (!otherCategory && !(getLatestClusterCoverageTime(cluster) >= sevenDaysAgo)) continue;
       const repair = vectorOf && source === existingClusters && canRepairRetainedCoverage(cluster, targetCategory);
-      const parts = repair && (yield* splitCoverageBridgeSteps([cluster, ...cluster.relatedArticles], vectorOf));
+      let parts;
+      if (source === existingClusters && repartitionedClusters?.has(cluster.link)) {
+        const byDestination = new Map();
+        for (const article of [cluster, ...(cluster.relatedArticles || [])]) {
+          const destination = getSmartDestinationPartition(article) || getSmartDestinationPartition(cluster);
+          if (!byDestination.has(destination)) byDestination.set(destination, []);
+          byDestination.get(destination).push(article);
+          yield 'partitionCorrectedCoverage';
+        }
+        if (byDestination.size > 1) parts = [...byDestination.values()];
+      }
+      if (!parts && repair) parts = yield* splitCoverageBridgeSteps([cluster, ...cluster.relatedArticles], vectorOf);
       if (parts) {
         for (const part of parts) {
           const child = buildCluster(part, { validated: true, verification: cluster.verification });

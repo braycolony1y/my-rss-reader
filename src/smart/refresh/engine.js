@@ -14,7 +14,7 @@ export function createSmartNewsEngine({ db, helpers, headers = {}, clusterWorker
   } = createSmartSourceSettings({ db, getSettings });
   const { discoverSources } = createSmartSourceDiscovery({ updateSources });
   const { sync, getProgress, isRunning } = createSmartRefresh({
-    db, helpers, headers, getSources,
+    db, helpers, headers, getSources, getSourceSettings,
     getSettings, setStatus: value => setStatus(value), clusterWorkerFactory
   });
   const { getStatus, setStatus } = createSmartStatus({

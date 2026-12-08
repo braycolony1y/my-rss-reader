@@ -29,8 +29,10 @@
 .feedback-status { margin:12px 0;min-height:20px; }
 .feedback-footer { display:flex;justify-content:flex-end;gap:8px;padding-top:10px;border-top:1px solid rgba(148,163,184,.18); }
 .smart-feedback-picker .feedback-apply { background:#315f4b;color:white;border-color:#315f4b; }
-.smart-feedback-toast { position:fixed;right:22px;bottom:22px;z-index:110;max-width:390px;padding:16px 20px; }
-.smart-feedback-toast p { font-size:14px;margin:0 0 10px; }
+.smart-feedback-notifications { position:fixed;right:22px;bottom:22px;z-index:110;max-width:390px;display:grid;gap:8px; }
+.smart-feedback-toast { padding:16px 20px; }
+.smart-feedback-toast p { font-size:14px;margin:0 0 10px;overflow-wrap:anywhere; }
+.smart-feedback-toast[role=alert] p { color:#9b2929; }
 .smart-feedback-toast>div { display:flex;gap:8px; }
 .system-monitor-backdrop { position:fixed;inset:0;z-index:90;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(226,232,240,.42);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px); }
 .system-monitor-panel { width:min(1200px,100%);height:90dvh;display:flex;flex-direction:column;overflow:hidden; }
@@ -77,7 +79,7 @@
  .smart-feedback-picker button { min-height:42px; }
  .smart-feedback-picker .feedback-chip-remove { min-height:42px;min-width:36px; }
  .feedback-add-row input { font-size:16px;min-height:42px; }
- .smart-feedback-toast { left:12px;right:12px;bottom:12px;max-width:none; }
+ .smart-feedback-notifications { left:12px;right:12px;bottom:12px;max-width:none; }
  .system-monitor-backdrop { padding:6px; }
  .system-monitor-panel { height:97dvh;border-radius:20px; }
  .system-monitor-panel header { padding:14px;gap:10px; }

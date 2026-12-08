@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
 import { createSmartNewsEngine } from '../smart-news.js';
@@ -10,6 +10,19 @@ import { getArticleId } from '../src/smart/articles/identity.js';
 import { embeddingCacheKey } from '../src/smart/embeddings/index.js';
 import { normalizeArticle } from '../src/smart/articles/normalize.js';
 import { requestClusterWorker } from '../src/smart/clustering/worker-request.js';
+import { createSqliteDatabaseStore } from '../src/database/sqlite/store.js';
+import { createSmartRefresh } from '../src/smart/refresh/run.js';
+import { SMART_CLUSTER_VERSION } from '../src/smart/config.js';
+import { toVietnamIso } from '../src/smart/dates/publication-time.js';
+import { EMBEDDING_MODEL, EMBEDDING_CACHE_VERSION } from '../src/smart/embeddings/config.js';
+import { getSmartDestinationPartition } from '../src/smart/clustering/similarity.js';
+import { buildSmartApiView } from '../src/ranking/story-candidates.js';
+import { buildStorySection, filterStorySection } from '../src/ranking/story-section.js';
+import { rawAllowedDestinations } from '../src/ranking/destinations.js';
+import { articleIdentity } from '../src/smart/prefilter/identity.js';
+import { FILTER_VERSION } from '../src/smart/prefilter/policy.js';
+import { runSynchronously } from '../src/utils/yield-budget.js';
+import { fastParseRSS } from '../feed-parsers.js';
 
 test('missing article links never match URL state', () => {
   const state = new NormalizedSet(['https://a/x', undefined]);
@@ -18,6 +31,131 @@ test('missing article links never match URL state', () => {
   assert.equal(hasArticleState(state, { articleKey: 'k' }), false);
   assert.equal(hasArticleState(new Set([undefined, '']), { articleKey: 'k' }), false);
   assert.equal(hasArticleState(state, { originalLink: 'https://a/x/' }), true);
+});
+
+test('targeted Smart refresh durably corrects legacy destinations and reuses the next snapshot', async t => {
+  const root = await mkdtemp('/tmp/rss-smart-metadata-');
+  const owner = createSqliteDatabaseStore({ root });
+  t.after(async () => { await owner.close(); await rm(root, { recursive: true, force: true }); });
+  const db = owner.env.RSS_DATA;
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const date = (days = 0) => toVietnamIso(now - days * 86400000);
+  const legacy = (link, title, smartCategory = 'news_vietnam', extra = {}) => ({
+    articleKey: link, link, title, pubDate: date(), content: '', feedTitle: new URL(link).hostname,
+    domain: new URL(link).hostname, feedCategory: smartCategory, smartCategory, language: 'vi', region: 'vietnam', ...extra
+  });
+  const cluster = (article, relatedArticles = []) => ({ ...article, clusterId: article.link,
+    relatedArticles, verification: { method: 'fixture' } });
+  const mixedGoogleFeed = 'https://news.google.com/rss/search?q=election&gl=VN';
+  const wrapper = id => `https://news.google.com/rss/articles/${id}`;
+  const fortune = legacy('https://fortune.com/markets', "L’Oréal shares rise as the market opens", 'finance_vietnam');
+  const bbc = legacy('https://bbc.com/report', 'Sánchez announces the result of the vote');
+  const wrappedBbc = legacy(wrapper('bbc'), 'Sánchez addresses voters after the election result - BBC', 'news_vietnam', { feedUrl: mixedGoogleFeed });
+  const wrappedZnews = legacy(wrapper('znews'), 'Sánchez speaks to reporters about the election - Znews', 'news_vietnam', { feedUrl: mixedGoogleFeed });
+  const znews = legacy('https://znews.vn/report', 'Untitled');
+  const baomoi = legacy('https://baomoi.com/report', 'Untitled', 'news_vietnam', { language: 'en' });
+  const localSource = { title: 'Local outlet', url: 'https://local.test/feed', region: 'vietnam', category: 'news_vietnam' };
+  const configuredVietnam = legacy('https://local.test/report', 'The election result is in', 'news_vietnam', { feedUrl: localSource.url });
+  const archivedLead = legacy('https://znews.vn/archive', 'Untitled', 'news_vietnam', { pubDate: date(4) });
+  const archivedMember = legacy('https://time.com/archive', 'González addresses the council', 'news_vietnam', { pubDate: date(4) });
+  const filtered = legacy('https://foxnews.com/blocked', 'Blocked topic on the González visit');
+  const identity = articleIdentity(filtered);
+  const decisions = { news_vietnam: { section: 'news_vietnam', filterVersion: FILTER_VERSION, status: 'exclude', final: true } };
+  Object.assign(filtered, { smartTopPrefilterKey: identity.key, smartTopPrefilterSections: ['news_vietnam'], smartTopPrefilter: decisions });
+  const filteredMember = legacy('https://time.com/blocked', 'The González visit was postponed');
+  const techSource = { title: 'Techmeme', url: 'https://techmeme.com/feed.xml', region: 'foreign', category: 'tech' };
+  const tech = legacy('https://techmeme.com/old', 'Méndez writes about a new AI chip', 'tech', { feedUrl: techSource.url, pubDate: date(8) });
+  const techMember = legacy('https://reuters.com/old', 'Méndez writes about a new AI chip', 'tech', { feedUrl: techSource.url, pubDate: date(8) });
+  const activeTech = legacy('https://techmeme.com/recent', 'Méndez writes about a new AI chip', 'tech', { feedUrl: techSource.url, sourceWeight: 2 });
+  const activeTechMember = legacy('https://reuters.com/recent', 'Méndez writes about a new AI chip', 'tech',
+    { feedUrl: techSource.url, originalLink: wrapper('reuters') });
+  const rawOnly = legacy(wrapper('unknown'), 'Mélenchon addresses the council', 'news_vietnam', { feedUrl: mixedGoogleFeed });
+  const rss = fastParseRSS(`<rss><item><title>L’Oréal shares rise after the announcement</title>` +
+    `<link>https://fortune.com/new</link><pubDate>${date()}</pubDate></item>` +
+    `<item><title>Sánchez speaks after the vote</title><link>https://bbc.com/new</link><pubDate>${date()}</pubDate></item>` +
+    `<item><title>Untitled</title><link>https://znews.vn/new</link><pubDate>${date()}</pubDate></item></rss>`);
+  const subscribed = rss.items.map((item, index) => ({ ...item, feedUrl: `https://${new URL(item.link).hostname}/rss`,
+    feedTitle: new URL(item.link).hostname, feedCategory: index === 0 ? 'Business' : 'News' }));
+
+  await db.putMany({ articles: JSON.stringify(subscribed),
+    smartClusters: JSON.stringify([cluster(fortune), cluster(bbc, [wrappedBbc, wrappedZnews]), cluster(znews),
+      cluster(baomoi), cluster(configuredVietnam), cluster(archivedLead, [archivedMember]),
+      cluster(filtered, [filteredMember]), cluster(tech, [techMember]), cluster(activeTech, [activeTechMember])]),
+    smartRawArticles: JSON.stringify([fortune, rawOnly]),
+    blockedArticleKeywords: JSON.stringify(['Blocked topic']),
+    hiddenStates: JSON.stringify([archivedMember.link, activeTechMember.originalLink]),
+    smartTopPrefilterState: JSON.stringify({ filterVersion: FILTER_VERSION, records: [{ identity, decisions, updatedAt: now }] }),
+    smartClusteringAlgorithmVersion: SMART_CLUSTER_VERSION,
+    smartEmbeddingIdentity: `${EMBEDDING_MODEL}:${EMBEDDING_CACHE_VERSION}` });
+  const worker = new EventEmitter();
+  let workerCalls = 0;
+  const groupedLinks = new Set([bbc.link, wrappedBbc.link, activeTech.link, activeTechMember.link]);
+  worker.postMessage = message => {
+    workerCalls++;
+    assert.ok(!message.existingClusters.some(row => row.link === bbc.link), 'mixed routing cannot import old membership');
+    assert.ok(!message.articles.some(row => [filtered.link, filteredMember.link, tech.link].includes(row.link)));
+    const grouped = new Map();
+    for (const article of message.articles) {
+      const key = groupedLinks.has(article.link) ? getSmartDestinationPartition(article) : article.link;
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(getArticleId(article));
+    }
+    queueMicrotask(() => worker.emit('message', { type: 'result', result: {
+      autoMergedClusters: [...grouped].map(([id, articles]) => ({ id, articles })), ambiguousGroups: []
+    } }));
+  };
+  const refresh = createSmartRefresh({ db, helpers: {}, getSources: async () => [],
+    getSourceSettings: async () => [localSource, techSource], getSettings: async () => ({}),
+    setStatus: async () => {}, clusterWorkerFactory: () => worker });
+
+  const first = await refresh.sync(null, 'news_vietnam');
+  assert.equal(first.ok, true, first.error);
+  const snapshot = await db.get('smartClusters', { type: 'json' });
+  const rows = new Map(snapshot.flatMap(row => [row, ...row.relatedArticles]).map(row => [row.link, row]));
+  const check = (link, smartCategory, region) => {
+    const row = rows.get(link);
+    assert.equal(row?.smartCategory, smartCategory, link);
+    assert.equal(row.region, region, link);
+    assert.equal(row.language, 'en', link);
+  };
+  for (const row of [bbc, wrappedBbc, archivedMember, filtered, filteredMember, rawOnly, subscribed[1]]) check(row.link, 'news_global', 'foreign');
+  for (const row of [fortune, subscribed[0]]) check(row.link, 'finance_global', 'foreign');
+  for (const row of [wrappedZnews, znews, baomoi, configuredVietnam, archivedLead, subscribed[2]]) check(row.link, 'news_vietnam', 'vietnam');
+  for (const row of [tech, techMember, activeTech, activeTechMember]) check(row.link, 'tech', 'foreign');
+  assert.equal(rows.get(archivedLead.link).clusterId, archivedLead.link);
+  assert.equal(rows.get(filtered.link).relatedArticles[0].link, filteredMember.link);
+  assert.deepEqual(rows.get(filtered.link).smartTopPrefilterSections, []);
+  assert.deepEqual((await db.get('smartTopPrefilterState', { type: 'json' })).records[0].decisions, decisions);
+  assert.deepEqual(rawAllowedDestinations(rows.get(wrappedBbc.link),
+    [{ url: mixedGoogleFeed, category: 'news_vietnam', region: 'vietnam' }]), ['news_global']);
+  const globalNews = runSynchronously(buildSmartApiView(snapshot, 'news', 'global'));
+  const vietnamNews = runSynchronously(buildSmartApiView(snapshot, 'news', 'vietnam'));
+  assert.ok(globalNews.some(row => row.link === archivedMember.link));
+  assert.ok(vietnamNews.some(row => row.link === wrappedZnews.link));
+  assert.ok(vietnamNews.every(row => row.link !== archivedMember.link));
+  assert.equal(rows.get(activeTechMember.link).originalLink, activeTechMember.originalLink);
+  const hidden = await db.get('hiddenStates', { type: 'json' });
+  assert.deepEqual(hidden, [archivedMember.link, activeTechMember.originalLink]);
+  const viewOptions = { hiddenSet: new NormalizedSet(hidden), readSet: new Set(), keywords: ['blocked topic'] };
+  const filteredLinks = (articles, destination) => {
+    const section = runSynchronously(buildStorySection(articles, destination, now, () => null, 'legacy'));
+    return runSynchronously(filterStorySection(section, viewOptions)).selected.filter(Boolean);
+  };
+  assert.ok(filteredLinks(globalNews, 'news_global').every(row => ![archivedMember.link, filtered.link].includes(row.link)));
+  const techView = filteredLinks([rows.get(activeTech.link)], 'tech_global');
+  assert.equal(techView[0].article.relatedArticles.length, 0, 'the hidden alias still applies after publication');
+  const raw = await db.get('smartRawArticles', { type: 'json' });
+  assert.deepEqual(raw.map(row => [row.smartCategory, row.language, row.region]),
+    [['finance_global', 'en', 'foreign'], ['news_global', 'en', 'foreign']]);
+
+  const fingerprint = await db.get('smartClusters', { fingerprint: true });
+  const second = await refresh.sync(null, 'news_global');
+  assert.equal(second.skipped, true, JSON.stringify(second));
+  assert.equal(second.clusterCount, first.clusterCount);
+  assert.equal(workerCalls, 1);
+  assert.equal(await db.get('smartRawArticles'), JSON.stringify(raw));
+  assert.equal((await db.get('smartClusters', { fingerprint: true })).digest, fingerprint.digest);
 });
 
 test('clustering worker returns the same groups with article IDs in place of copied articles', async t => {

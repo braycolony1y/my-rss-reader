@@ -240,23 +240,85 @@ test('confirm adds only new keywords to Content filters, hides cards at once and
     assert.equal(ui.feedbackToast, null);
 });
 
-test('cards matching the new keyword are hidden optimistically across tabs and restored on failure', async () => {
+test('Apply closes immediately, restores cards on failure and retries the original keywords', async () => {
     const { ui, context } = await setup();
     ui.openSmartFeedback(story, {});
     await settle();
     ui.toggleFeedbackChip(ui.feedbackSession.chips[0]);
     const gate = Promise.withResolvers();
-    context.fetch = () => gate.promise;
+    const fetch = context.fetch;
+    context.fetch = (url, options) => options.method === 'POST' ? gate.promise : fetch(url, options);
     ui.fetchData = () => assert.fail('feedback must not reload the feed');
     const saving = ui.confirmSmartFeedback();
+    assert.equal(ui.feedbackSession, null);
+    assert.equal(ui.feedbackPreviewText, '');
+    assert.equal(ui.feedbackToast, null);
     assert.equal(ui.isSmartFeedbackHidden(story), true);
     assert.equal(ui.isSmartFeedbackHidden(other), false);
-    ui.selectedFilterType = 'today';
+    ui.openSmartFeedback(other, {});
+    const nextDialog = ui.feedbackSession;
+    nextDialog.input = 'giá vàng';
     assert.equal(ui.isSmartFeedbackHidden(story), true);
     gate.resolve({ ok: false });
     await saving;
     assert.equal(ui.isSmartFeedbackHidden(story), false);
-    assert.match(ui.feedbackMessage, /Could not save/);
+    assert.match(ui.feedbackFailures[0].message, /Could not apply filters for “vinfast”/);
+    assert.equal(ui.feedbackToast, null);
+    assert.equal(ui.feedbackSession, nextDialog);
+    assert.equal(nextDialog.input, 'giá vàng');
+    assert.equal(ui.feedbackMessage, '');
+
+    context.fetch = fetch;
+    const retrying = ui.retrySmartFeedback();
+    assert.equal(ui.isSmartFeedbackHidden(story), true);
+    await retrying;
+    assert.equal(ui.feedbackFailures.length, 0);
+    assert.match(ui.feedbackToast.message, /Content filters applied for “vinfast”/);
+    assert.equal(ui.feedbackSession, nextDialog);
+    ui.cancelSmartFeedback();
+    ui.dismissFeedbackToast();
+});
+
+test('overlapping applies stay hidden and save in order, and Undo queues behind the second apply', async () => {
+    const { ui, context, stored } = await setup({ keywords: [] });
+    const gates = [Promise.withResolvers(), Promise.withResolvers()];
+    const fetch = context.fetch;
+    const posts = [];
+    context.fetch = async (url, options) => {
+        if (options.method === 'POST') {
+            posts.push(JSON.parse(options.body));
+            await gates[posts.length - 1]?.promise;
+        }
+        return fetch(url, options);
+    };
+    ui.openSmartFeedback(story, {});
+    ui.feedbackSession.input = 'vinfast';
+    const first = ui.confirmSmartFeedback();
+    ui.openSmartFeedback(other, {});
+    ui.feedbackSession.input = 'giá vàng';
+    const second = ui.confirmSmartFeedback();
+    assert.equal(ui.feedbackSession, null);
+    assert.equal(ui.isSmartFeedbackHidden(story), true);
+    assert.equal(ui.isSmartFeedbackHidden(other), true);
+    assert.equal(ui.feedbackToast, null);
+    assert.deepEqual(posts, [{ add: ['vinfast'], remove: [], tonePlacement: true }]);
+
+    gates[0].resolve();
+    await first;
+    assert.deepEqual(stored(), ['vinfast']);
+    assert.deepEqual([...ui.feedbackToast.added], ['vinfast']);
+    assert.deepEqual(posts[1], { add: ['giá vàng'], remove: [], tonePlacement: true });
+    const undo = ui.undoSmartFeedback();
+    assert.equal(posts.length, 2);
+    assert.equal(ui.isSmartFeedbackHidden(story), false);
+    assert.equal(ui.isSmartFeedbackHidden(other), true);
+    gates[1].resolve();
+    await second;
+    await undo;
+    assert.deepEqual(posts[2], { add: [], remove: ['vinfast'], tonePlacement: true });
+    assert.deepEqual(stored(), ['giá vàng']);
+    assert.deepEqual([...ui.feedbackToast.added], ['giá vàng'], 'Undo completion preserves the second success toast');
+    ui.dismissFeedbackToast();
 });
 
 test('with no keyword chosen the default action hides just this story, and Undo restores it', async () => {

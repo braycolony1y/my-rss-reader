@@ -1,3 +1,5 @@
+import { configuredTechFeedRegion } from '../smart/sources/tech-region.js';
+
 const canonicalDestination = value => String(value || '').replace(/_world$/, '_global').replace(/_foreign$/, '_global');
 const destinationsForSource = (category, region) => {
     const normalizedCategory =
@@ -74,13 +76,17 @@ export function rawAllowedDestinations(article, sources) {
     );
     return [
         ...new Set(
-            configured.flatMap(
-                source =>
-                    destinationsForSource(
-                        source.category,
-                        source.region
-                    )
-            )
+            configured.flatMap(source => {
+                const category = canonicalDestination(source.category);
+                if ((category === 'news_vietnam' || category === 'finance_vietnam') &&
+                    article.smartCategory === category.replace('_vietnam', '_global') &&
+                    configuredTechFeedRegion(article.feedUrl, source.region) === null) return [article.smartCategory];
+                const region = category === 'tech'
+                    ? (article.smartCategory === 'tech' && article.region) || configuredTechFeedRegion(article.feedUrl, source.region)
+                    : source.region;
+                // Delay prefilter eligibility until a mixed Google feed has publisher evidence.
+                return region === null ? [] : destinationsForSource(source.category, region);
+            })
         )
     ].filter(Boolean);
 }

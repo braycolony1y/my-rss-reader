@@ -81,10 +81,12 @@ const ReaderSmartFeedback = {
 
     create() {
         let suggestionRequest = null, toastTimer = null;
+        let keywordSaveTail;
         return {
             feedbackSession: null, feedbackBusy: false, feedbackMessage: '', feedbackToast: null,
+            feedbackFailures: [], feedbackUndoBusy: false,
             feedbackPosition: '', feedbackReturnFocus: null,
-            blockedKeywordMutation: null, blockedKeywordRevision: null,
+            blockedKeywordMutations: [], blockedKeywordRevision: null,
 
             openSmartFeedback(article, event) {
                 if (this.selectedFilterType !== 'smart') return;
@@ -197,9 +199,10 @@ const ReaderSmartFeedback = {
             get feedbackPreviewText() {
                 const keywords = this.feedbackKeywords.map(ReaderSmartFeedback.plain).filter(Boolean);
                 if (!keywords.length) return '';
+                const blocked = this.effectiveBlockedKeywordTokens();
                 let hiddenStories = 0, partialStories = 0, hiddenMembers = 0;
                 for (const article of this.articles || []) {
-                    if (this.isSmartFeedbackHidden(article)) continue;
+                    if (this.isSmartFeedbackHidden(article, blocked)) continue;
                     if (ReaderSmartFeedback.storyHidden(article, keywords)) {
                         hiddenStories++;
                         continue;
@@ -238,18 +241,32 @@ const ReaderSmartFeedback = {
                 }
             },
             effectiveBlockedKeywordTokens() {
-                const pending = this.blockedKeywordMutation;
-                const removed = new Set((pending?.remove || []).map(ReaderSmartFeedback.plain));
-                return [...new Set([...(this.blockedKeywords || []).map(ReaderSmartFeedback.plain)
-                    .filter(keyword => !removed.has(keyword)), ...(pending?.add || []).map(ReaderSmartFeedback.plain)].filter(Boolean))];
+                const keywords = new Set(this.blockedKeywords.map(ReaderSmartFeedback.plain).filter(Boolean));
+                for (const { add, remove } of this.blockedKeywordMutations) {
+                    for (const keyword of remove) keywords.delete(ReaderSmartFeedback.plain(keyword));
+                    for (const keyword of add) {
+                        const key = ReaderSmartFeedback.plain(keyword);
+                        if (key) keywords.add(key);
+                    }
+                }
+                return [...keywords];
             },
-            async changeContentFilterKeywords({ add = [], remove = [] }) {
-                if (this.blockedKeywordMutation) throw Error('A filter change is already saving. Please try again.');
-                this.blockedKeywordMutation = { add, remove };
+            changeContentFilterKeywords({ add = [], remove = [] }) {
+                const queued = this.blockedKeywordMutations.length > 0;
+                this.blockedKeywordMutations.push({ add, remove });
+                const save = () => this.saveKeywordDelta({ add, remove });
+                const result = queued ? keywordSaveTail.then(save) : save();
+                keywordSaveTail = result.catch(() => {});
+                return result;
+            },
+            async saveKeywordDelta({ add, remove }) {
                 try {
+                    // Use the acknowledged spelling on older servers with exact v1 deduplication.
+                    const saved = new Map(this.blockedKeywords.map(keyword => [ReaderSmartFeedback.plain(keyword), keyword]));
+                    const additions = [...new Set(add.map(keyword => saved.get(ReaderSmartFeedback.plain(keyword)) || keyword))];
                     const response = await fetch('/api/content-filter-settings/changes/v1', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ add, remove, tonePlacement: true }), keepalive: true
+                        body: JSON.stringify({ add: additions, remove, tonePlacement: true }), keepalive: true
                     });
                     if (response.status === 404 || response.status === 405) {
                         throw Error('Could not save filters. This server is still updating. Please try again.');
@@ -262,7 +279,8 @@ const ReaderSmartFeedback = {
                     this.applyFeedbackKeywordList(result.keywords, result.revision);
                     return result;
                 } finally {
-                    this.blockedKeywordMutation = null;
+                    this.blockedKeywordMutations.shift();
+                    if (!this.blockedKeywordMutations.length && this.keywordCardsNeedReconcile) void this.reconcileKeywordCards();
                 }
             },
             showFeedbackToast(toast) {
@@ -281,46 +299,52 @@ const ReaderSmartFeedback = {
                 this.addFeedbackInput();
                 const keywords = this.feedbackKeywords;
                 const article = session.article;
+                if (keywords.length) {
+                    this.cancelSmartFeedback();
+                    return this.applySmartFeedbackKeywords(keywords);
+                }
                 this.feedbackBusy = 'apply';
                 try {
-                    if (!keywords.length) {
-                        // Default action: hide only this story.
-                        if (!this.hasArticleState('hiddenStates', article)) await this.toggleState('hiddenStates', article);
-                        this.feedbackBusy = false;
-                        this.cancelSmartFeedback();
-                        this.showFeedbackToast({ kind: 'story', article: { link: article.link, originalLink: article.originalLink }, message: 'Story hidden.' });
-                        return;
-                    }
-                    const saved = new Set(this.blockedKeywords.map(ReaderSmartFeedback.plain));
-                    const add = keywords.filter(keyword => !saved.has(ReaderSmartFeedback.plain(keyword)));
-                    const { added = [] } = add.length ? await this.changeContentFilterKeywords({ add }) : {};
+                    if (!this.hasArticleState('hiddenStates', article)) await this.toggleState('hiddenStates', article);
                     this.feedbackBusy = false;
                     this.cancelSmartFeedback();
-                    const quoted = keywords.map(keyword => `“${keyword}”`).join(', ');
-                    this.showFeedbackToast({ kind: 'keywords', added, message: added.length ? `Content filters applied for ${quoted}.` : `Already in Content filters: ${quoted}.` });
+                    this.showFeedbackToast({ kind: 'story', article: { link: article.link, originalLink: article.originalLink }, message: 'Story hidden.' });
                 } catch (error) {
                     this.feedbackBusy = false;
                     this.feedbackMessage = error.message || 'Could not save. Please try again.';
                 }
             },
-            async undoSmartFeedback() {
-                const toast = this.feedbackToast;
-                if (!toast || this.feedbackBusy) return;
-                this.feedbackBusy = 'undo';
+            async applySmartFeedbackKeywords(keywords) {
+                const quoted = keywords.map(keyword => `“${keyword}”`).join(', ');
+                try {
+                    const { added } = await this.changeContentFilterKeywords({ add: keywords });
+                    this.showFeedbackToast({ kind: 'keywords', added, message: added.length ? `Content filters applied for ${quoted}.` : `Already in Content filters: ${quoted}.` });
+                } catch (error) {
+                    this.feedbackFailures.push({ message: `Could not apply filters for ${quoted}. ${error.message || ''}`.trim(),
+                        retry: () => this.applySmartFeedbackKeywords(keywords) });
+                }
+            },
+            retrySmartFeedback() {
+                return this.feedbackFailures.shift()?.retry();
+            },
+            async undoSmartFeedback(toast = this.feedbackToast) {
+                if (!toast || this.feedbackUndoBusy) return;
+                this.feedbackUndoBusy = true;
                 try {
                     if (toast.kind === 'story') {
                         if (this.hasArticleState('hiddenStates', toast.article)) await this.toggleState('hiddenStates', toast.article);
                     } else {
                         if (toast.added?.length) await this.changeContentFilterKeywords({ remove: toast.added });
                     }
-                    this.dismissFeedbackToast();
+                    if (this.feedbackToast === toast) this.dismissFeedbackToast();
                 } catch (error) {
-                    this.feedbackMessage = error.message || 'Could not undo. Please try again.';
-                } finally { this.feedbackBusy = false; }
+                    this.feedbackFailures.push({ message: `Could not undo. ${error.message || ''}`.trim(),
+                        retry: () => this.undoSmartFeedback(toast) });
+                } finally { this.feedbackUndoBusy = false; }
             },
             manageContentFilters() {
                 this.dismissFeedbackToast();
-                this.openContentFilterSettings();
+                if (!this.contentFilterSettingsOpen) this.openContentFilterSettings();
             },
             isSmartFeedbackHidden(article, keywords = this.effectiveBlockedKeywordTokens()) {
                 if (this.selectedFilterType === 'smart') {

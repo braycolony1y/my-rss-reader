@@ -33,9 +33,14 @@
             </footer>
         </section>
     </div>
-    <aside class="smart-feedback-toast smart-glass-panel" x-show="feedbackToast" x-cloak role="status" aria-live="polite">
-        <p x-text="feedbackToast?.message"></p>
-        <div><button type="button" :disabled="!!feedbackBusy" @click="undoSmartFeedback()">Undo</button><button type="button" x-show="feedbackToast?.kind === 'keywords'" @click="manageContentFilters()">Content filters</button><button type="button" @click="dismissFeedbackToast()" aria-label="Dismiss notification">×</button></div>
-        <p x-show="feedbackMessage && !feedbackSession" x-text="feedbackMessage"></p>
+    <aside class="smart-feedback-notifications" x-cloak>
+        <section class="smart-feedback-toast smart-glass-panel" x-show="feedbackFailures.length" role="alert">
+            <p x-text="feedbackFailures[0]?.message"></p>
+            <div><button type="button" :disabled="feedbackUndoBusy" @click="retrySmartFeedback()">Retry</button><button type="button" @click="feedbackFailures.shift()" aria-label="Dismiss error">×</button></div>
+        </section>
+        <section class="smart-feedback-toast smart-glass-panel" x-show="feedbackToast" role="status" aria-live="polite">
+            <p x-text="feedbackToast?.message"></p>
+            <div><button type="button" x-show="feedbackToast?.kind === 'story' || feedbackToast?.added?.length" :disabled="feedbackUndoBusy || !!feedbackBusy" @click="undoSmartFeedback()">Undo</button><button type="button" x-show="feedbackToast?.kind === 'keywords'" @click="manageContentFilters()">Content filters</button><button type="button" @click="dismissFeedbackToast()" aria-label="Dismiss notification">×</button></div>
+        </section>
     </aside>
 </div>
