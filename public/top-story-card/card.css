@@ -1,4 +1,4 @@
-@import "./hierarchy.css?v=20261004_mobile_shared_1";
+@import "./hierarchy.css?v=20261208_feedback_clearance_1";
 @import "./coverage.css?v=20261207_coverage_2";
 /* Smart Top Story shell; hierarchy.css owns typography and section sizing.
    Legacy treatments exclude this variant. Alpine owns visibility. */

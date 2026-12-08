@@ -72,7 +72,7 @@
 .theme-glass-light #scroll-container .article-card.has-story-briefing[data-image-layout="standard"][data-shared-card-style="desktop"] .article-metadata img { width: 16px !important; height: 16px !important; object-fit: contain !important; }
 .theme-glass-light #scroll-container .article-card.has-story-briefing[data-image-layout="standard"][data-shared-card-style="desktop"] .story-coverage-orb {
     position: relative !important;
-    display: inline-flex !important;
+    display: inline-flex;
     align-items: center !important;
     justify-content: center !important;
     flex: 0 0 auto !important;
@@ -104,7 +104,7 @@
 }
 .theme-glass-light #scroll-container .article-card.has-story-briefing[data-image-layout="standard"][data-shared-card-style="desktop"] .article-metadata {
     display: flex !important; align-items: center !important; flex-wrap: wrap !important; gap: 7px !important;
-    width: max(100%, calc(100cqw - 250px)) !important; min-height: 28px !important; padding-left: 36px !important; margin: 0 0 24px !important;
+    width: max(100%, calc(100cqw - 270px)) !important; min-height: 28px !important; padding-left: 36px !important; margin: 0 0 24px !important;
     font-size: 10px !important; font-weight: 650 !important; letter-spacing: .015em !important;
     color: color-mix(in oklch, var(--ink-2) 85%, white) !important;
 }
@@ -124,7 +124,7 @@
 .theme-glass-light #scroll-container .article-card.has-story-briefing[data-image-layout="standard"][data-shared-card-style="desktop"] .story-coverage-orbs {
     position: absolute !important;
     top: 16px !important;
-    right: 16px !important;
+    right: 64px !important;
     display: flex !important;
     align-items: center !important;
     gap: 6px !important;

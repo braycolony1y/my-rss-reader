@@ -10,7 +10,7 @@
 }
 :where(.theme-glass-light #scroll-container) .article-card:is([data-image-layout="top"], [data-mobile-clean="1"]) .article-metadata {
     display: flex; align-items: center; flex-wrap: wrap; gap: 7px;
-    width: max(100%, calc(100cqw - 250px)); min-height: 28px; padding-left: 36px; margin: 0 0 24px;
+    width: max(100%, calc(100cqw - 270px)); min-height: 28px; padding-left: 36px; margin: 0 0 24px;
     font-size: 10px; font-weight: 650; letter-spacing: .015em;
     color: color-mix(in oklch, var(--ink-2) 85%, white);
 }

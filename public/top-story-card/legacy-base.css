@@ -1011,8 +1011,8 @@
 
 .article-card:not(:where(.theme-glass-light [data-image-layout="top"], .theme-glass-light [data-image-layout="top"] *, .theme-glass-light [data-mobile-clean="1"], .theme-glass-light [data-mobile-clean="1"] *)).has-story-briefing .story-coverage-orbs {
     position: absolute;
-    top: 14px;
-    right: 16px;
+    top: 16px;
+    right: 64px;
     z-index: 18;
     display: flex;
     align-items: center;
@@ -1491,8 +1491,6 @@
     }
 
     .article-card:not(:where(.theme-glass-light [data-image-layout="top"], .theme-glass-light [data-image-layout="top"] *, .theme-glass-light [data-mobile-clean="1"], .theme-glass-light [data-mobile-clean="1"] *)).has-story-briefing .story-coverage-orbs {
-        top: 11px;
-        right: 11px;
         z-index: 18;
         gap: 4px;
         max-width: 48%;
@@ -3454,8 +3452,8 @@
 .story-coverage-orbs {
     position: absolute !important;
 
-    top: 14px !important;
-    right: 16px !important;
+    top: 16px !important;
+    right: 64px !important;
     bottom: auto !important;
     left: auto !important;
 
@@ -3473,6 +3471,13 @@
 .article-card:not(:where(.theme-glass-light [data-image-layout="top"], .theme-glass-light [data-image-layout="top"] *, .theme-glass-light [data-mobile-clean="1"], .theme-glass-light [data-mobile-clean="1"] *)).is-smart-classic-card
 .story-coverage-orbs {
     display: flex !important;
+}
+
+@media (min-width: 641px) {
+    /* Leave room for the five-orb stack beside the heading and its badges. */
+    .article-card.is-smart-classic-card:not(:where(.theme-glass-light [data-image-layout="top"], .theme-glass-light [data-mobile-clean="1"])) .article-card-heading {
+        max-width: max(50%, calc(100% - 232px));
+    }
 }
 
 .article-card:not(:where(.theme-glass-light [data-image-layout="top"], .theme-glass-light [data-image-layout="top"] *, .theme-glass-light [data-mobile-clean="1"], .theme-glass-light [data-mobile-clean="1"] *)).is-smart-classic-card
@@ -3524,9 +3529,6 @@
 
     .article-card:not(:where(.theme-glass-light [data-image-layout="top"], .theme-glass-light [data-image-layout="top"] *, .theme-glass-light [data-mobile-clean="1"], .theme-glass-light [data-mobile-clean="1"] *)).has-story-briefing
     .story-coverage-orbs {
-        top: 11px !important;
-        right: 11px !important;
-
         gap: 4px !important;
 
         max-width: 48% !important;
