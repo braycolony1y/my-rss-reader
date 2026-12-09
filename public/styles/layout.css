@@ -110,6 +110,19 @@
             display: none !important;
         }
 
+        /* Controls inside the main header and sidebar sit on those bars' own
+           near-uniform glass, so blurring again behind each pill and button is
+           invisible. Each nested backdrop-filter still adds a render pass on
+           every frame anything on the page animates (spinner, progress bar,
+           image fade-in): measured ~80% -> ~35% Chrome GPU-process CPU on macOS.
+           The bars keep their own blur. :not(#nested-glass) lifts specificity
+           above the theme glass rules that set these with !important. */
+        main > header *:not(#nested-glass),
+        body > aside.group *:not(#nested-glass) {
+            -webkit-backdrop-filter: none !important;
+            backdrop-filter: none !important;
+        }
+
         /* Blur only the gutters beside the desktop panel (see overlay.html). The
            blur strips are siblings of the scrim, not children, so the scrim's
            opacity transition does not turn them into a backdrop root. */

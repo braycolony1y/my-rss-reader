@@ -68,3 +68,11 @@ test('the reader-open flag is set after the fade-in and cleared immediately on c
     app.cb(false);
     assert.equal(attrs.has('data-reader-open'), false);
 });
+
+test('opaque cards and controls nested in the header/sidebar skip the per-frame backdrop pass', () => {
+    const surface = read('public/card-blend/surface.css');
+    assert.match(surface, /background: var\(--tint-b\) !important;[\s\S]{0,400}?backdrop-filter: none !important;/);
+    assert.doesNotMatch(surface, /backdrop-filter: blur\(24px\) saturate\(160%\)/);
+    const layout = read('public/styles/layout.css');
+    assert.match(layout, /main > header \*:not\(#nested-glass\),\s*body > aside\.group \*:not\(#nested-glass\)\s*\{[^}]*backdrop-filter: none !important/);
+});
