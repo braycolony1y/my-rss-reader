@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { load } from 'cheerio';
 import { normalizeArticleMediaMarkup } from '../article-media.js';
 import { createArticleParser } from '../src/articles/parser.js';
+import { postIframePolicy } from '../src/articles/post-iframe-policy.js';
 import {
     preserveVozImageDisplayWidth,
     renderVozRedditEmbed,
@@ -40,6 +41,8 @@ test('VOZ X embeds use a self-sizing hook without a fixed 500px viewport', () =>
     assert.match(embed, /class="voz-twitter-embed"/);
     assert.match(embed, /data-tweet-id="2092654567695736889"/);
     assert.match(embed, /scrolling="no"/);
+    const frame = load(embed)('iframe');
+    assert.equal(frame.attr('sandbox'), postIframePolicy(frame.attr('src')).sandbox);
     assert.doesNotMatch(embed, /height:\s*500px/);
     assert.equal(renderVozTwitterEmbed('not-a-tweet-id'), '');
 });
@@ -59,6 +62,7 @@ test('VOZ Instagram embeds retain their sizing hook, fallback height and sandbox
     assert.match(frame.attr('style'), /height:\s*600px\s*!important/);
     assert.match(frame.attr('sandbox'), /\ballow-scripts\b/);
     assert.match(frame.attr('sandbox'), /\ballow-same-origin\b/);
+    assert.match(frame.attr('sandbox'), /\ballow-popups-to-escape-sandbox\b/);
 });
 
 test('VOZ Reddit oEmbeds become bounded official embeds with a compact fallback', () => {

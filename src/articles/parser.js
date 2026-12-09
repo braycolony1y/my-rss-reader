@@ -8,6 +8,7 @@ import { extractBalancedElementByClass, selectBestArticleMarkup, scoreArticleMar
 import { isUnsafeVozThreadPayload } from '../voz-thread-state.js';
 import { normalizeArticleMediaMarkup } from '../../article-media.js';
 import { createParserWorker } from '../feeds/parser-worker.js';
+import { normalizeEmbedPopupSandboxes } from './embed-popup-sandboxes.js';
 
 export function createArticleParser({
     runParserWorker = createParserWorker().runParserWorker,
@@ -536,6 +537,7 @@ export function createArticleParser({
                 } catch(e) {}
 
                 articleHtml = normalizeArticleMediaMarkup(articleHtml, url);
+                articleHtml = normalizeEmbedPopupSandboxes(articleHtml);
             }
 
             if (pageAudioUrls.length) {

@@ -1,4 +1,5 @@
 import { renderVozPost } from '../articles/voz-post-renderer.js';
+import { POPUP_ESCAPE_SANDBOX } from '../articles/post-iframe-policy.js';
 import { cleanVozCachedContent } from './voz-cached-content.js';
 import { preserveVozWrapperImageWidths } from '../articles/voz-image-sizing.js';
 import { load } from 'cheerio';
@@ -60,7 +61,7 @@ export function renderVozTwitterEmbed(mediaKey) {
     const tweetId = String(mediaKey || '').match(/^\d{5,30}$/)?.[0];
     if (!tweetId) return '';
 
-    return `<div class="voz-twitter-embed" data-tweet-id="${tweetId}"><iframe class="voz-twitter-embed__fallback" src="https://platform.twitter.com/embed/Tweet.html?id=${tweetId}" title="Embedded X post" frameborder="0" scrolling="no" allow="fullscreen" sandbox="allow-scripts allow-popups allow-same-origin"></iframe></div>`;
+    return `<div class="voz-twitter-embed" data-tweet-id="${tweetId}"><iframe class="voz-twitter-embed__fallback" src="https://platform.twitter.com/embed/Tweet.html?id=${tweetId}" title="Embedded X post" frameborder="0" scrolling="no" allow="fullscreen" sandbox="${POPUP_ESCAPE_SANDBOX}"></iframe></div>`;
 }
 
 export function renderVozRedditEmbed(mediaKey) {
@@ -484,12 +485,12 @@ export default class VozSource {
                 
                 // Fix TikTok embed
                 bbContent = bbContent.replace(/<div\b[^>]*class=["'][^"']*bbOembed[^"']*["'][^>]*data-media-site-id=["']tiktok["'][^>]*data-media-key=["']([^"']+)["'][^>]*>[\s\S]*?<\/div>/gi, (match, mediaKey) => {
-                    return `<div class="my-3 flex justify-center"><iframe style="max-width: 400px; min-width: 325px; aspect-ratio: auto !important; height: 720px !important;" class="w-full rounded-xl shadow-sm" src="https://www.tiktok.com/player/v1/${mediaKey}?lang=vi-VN" frameborder="0" allow="fullscreen" sandbox="allow-scripts allow-popups allow-same-origin"></iframe></div>`;
+                    return `<div class="my-3 flex justify-center"><iframe style="max-width: 400px; min-width: 325px; aspect-ratio: auto !important; height: 720px !important;" class="w-full rounded-xl shadow-sm" src="https://www.tiktok.com/player/v1/${mediaKey}?lang=vi-VN" frameborder="0" allow="fullscreen" sandbox="${POPUP_ESCAPE_SANDBOX}"></iframe></div>`;
                 });
 
                 // Fix Instagram embed
                 bbContent = bbContent.replace(/<div\b[^>]*data-media-site-id=["']instagram["'][^>]*data-media-key=["']([^"']+)["'][^>]*>[\s\S]*?<\/blockquote>\s*<\/div>/gi, (match, mediaKey) => {
-                    return `<div class="my-3 flex justify-center"><iframe style="max-width: 400px; min-width: 325px; height: 600px !important;" class="voz-instagram-embed w-full rounded-xl shadow-sm bg-white" src="https://www.instagram.com/p/${mediaKey}/embed/captioned/" frameborder="0" allow="fullscreen" sandbox="allow-scripts allow-popups allow-same-origin"></iframe></div>`;
+                    return `<div class="my-3 flex justify-center"><iframe style="max-width: 400px; min-width: 325px; height: 600px !important;" class="voz-instagram-embed w-full rounded-xl shadow-sm bg-white" src="https://www.instagram.com/p/${mediaKey}/embed/captioned/" frameborder="0" allow="fullscreen" sandbox="${POPUP_ESCAPE_SANDBOX}"></iframe></div>`;
                 });
 
                 // Fix Twitter embed
