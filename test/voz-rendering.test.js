@@ -2,7 +2,9 @@ import { readReaderClientSource, readReaderHtml } from './helpers/reader-source.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { load } from 'cheerio';
 import { normalizeArticleMediaMarkup } from '../article-media.js';
+import { createArticleParser } from '../src/articles/parser.js';
 import {
     preserveVozImageDisplayWidth,
     renderVozRedditEmbed,
@@ -40,6 +42,23 @@ test('VOZ X embeds use a self-sizing hook without a fixed 500px viewport', () =>
     assert.match(embed, /scrolling="no"/);
     assert.doesNotMatch(embed, /height:\s*500px/);
     assert.equal(renderVozTwitterEmbed('not-a-tweet-id'), '');
+});
+
+test('VOZ Instagram embeds retain their sizing hook, fallback height and sandbox through article parsing', async () => {
+    const html = `<article class="message message--post" data-content="post-123" data-author="Author">
+        <div class="bbWrapper"><div data-media-site-id="instagram" data-media-key="Example_1">
+            <blockquote class="instagram-media">Instagram post</blockquote>
+        </div></div></article>`;
+    const parser = createArticleParser({ updateArticleFetchProgress() {}, recordArticleFetchOutcome() {} });
+    const result = await parser.parseArticleHtmlContent(html, 'https://voz.vn/t/example.1/', 'direct');
+    const $ = load(result.content);
+    const frame = $('.voz-post-body iframe.voz-instagram-embed');
+
+    assert.equal(frame.length, 1);
+    assert.equal(frame.attr('src'), 'https://www.instagram.com/p/Example_1/embed/captioned/');
+    assert.match(frame.attr('style'), /height:\s*600px\s*!important/);
+    assert.match(frame.attr('sandbox'), /\ballow-scripts\b/);
+    assert.match(frame.attr('sandbox'), /\ballow-same-origin\b/);
 });
 
 test('VOZ Reddit oEmbeds become bounded official embeds with a compact fallback', () => {

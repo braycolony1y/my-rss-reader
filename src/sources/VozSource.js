@@ -489,7 +489,7 @@ export default class VozSource {
 
                 // Fix Instagram embed
                 bbContent = bbContent.replace(/<div\b[^>]*data-media-site-id=["']instagram["'][^>]*data-media-key=["']([^"']+)["'][^>]*>[\s\S]*?<\/blockquote>\s*<\/div>/gi, (match, mediaKey) => {
-                    return `<div class="my-3 flex justify-center"><iframe style="max-width: 400px; min-width: 325px; height: 600px !important;" class="w-full rounded-xl shadow-sm bg-white" src="https://www.instagram.com/p/${mediaKey}/embed/captioned/" frameborder="0" allow="fullscreen" sandbox="allow-scripts allow-popups allow-same-origin"></iframe></div>`;
+                    return `<div class="my-3 flex justify-center"><iframe style="max-width: 400px; min-width: 325px; height: 600px !important;" class="voz-instagram-embed w-full rounded-xl shadow-sm bg-white" src="https://www.instagram.com/p/${mediaKey}/embed/captioned/" frameborder="0" allow="fullscreen" sandbox="allow-scripts allow-popups allow-same-origin"></iframe></div>`;
                 });
 
                 // Fix Twitter embed

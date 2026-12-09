@@ -48,6 +48,7 @@ export const READER_CLIENT_MODULES = [
     'sources/voz-thread.js',
     'ui/tooltips.js',
     'article/twitter-frame-sizing.js',
+    'article/instagram-frame-sizing.js',
     'article/bluesky-embeds.js',
     'article/embeds.js',
     'article/route-transition.js',

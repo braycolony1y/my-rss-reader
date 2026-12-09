@@ -3,6 +3,7 @@
 const ReaderArticleEmbeds = {
     create() {
         ReaderTwitterFrameSizing.install(window);
+        ReaderInstagramFrameSizing.install(window);
         return {
 
                 loadTwitterWidgets() {
