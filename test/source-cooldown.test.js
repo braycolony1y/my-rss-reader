@@ -7,7 +7,7 @@ import { isPublisherVerification, readPublisherResponse, isVerificationPage, rea
 import { runArticleFetchTask, withArticleFetchLane } from '../src/articles/fetch-lanes.js';
 import { createFeedFetcher } from '../src/feeds/fetch-feed.js';
 import { createArticleProgress } from '../src/articles/progress.js';
-import { createVerificationNoticeMiddleware } from '../src/articles/verification-notice.js';
+import { createVerificationNoticeMiddleware, notifyReaderVerification } from '../src/articles/verification-notice.js';
 import { assertArticleResultAcceptedBySource } from '../src/articles/source-results.js';
 import { createArticleRequestFlight } from '../src/articles/request-flight.js';
 import { backgroundPublisherFetch, backgroundPublisherCommand } from '../src/articles/background-publisher-fetch.js';
@@ -158,4 +158,41 @@ test('foreground verification reaches progress and final response, and the manua
     const result = await readWithHumanVerification(page => page.evaluate(), { evaluate: async () => pages.shift(), wait: async () => {} }, {}, () => { prompted++; return true; });
     assert.equal(prompted, 1);
     assert.match(result.contentHtml, /Actual article/);
+});
+
+test('an OpenCLI reader waiting for a human publishes immediately and drops the notice on success', async t => {
+    const progress = createArticleProgress();
+    t.mock.method(sourceCooldown, 'record', async () => {});
+    const verificationUrl = 'https://www.ft.com/content/browser-article';
+    const response = { json: value => value };
+    await withArticleFetchLane('p0', async () => {
+        createVerificationNoticeMiddleware(progress.updateArticleFetchProgress)({}, response, () => {});
+        notifyReaderVerification(FT, undefined, verificationUrl);
+
+        const waiting = progress.articleFetchProgress.get('human-wait');
+        assert.equal(waiting.stage, 'verification');
+        assert.equal(waiting.publisherVerification.url, verificationUrl);
+        assert.equal(waiting.publisherVerification.remoteEligible, true);
+
+        progress.finishArticleFetchProgress('human-wait', 'Article is ready.');
+        const payload = response.json({ content: 'Verified article' });
+        assert.equal(Object.hasOwn(payload, 'publisherVerification'), false);
+        assert.equal(Object.hasOwn(progress.articleFetchProgress.get('human-wait'), 'publisherVerification'), false);
+    }, { requestId: 'human-wait' });
+});
+
+test('a cooldown that foreground loading can bypass does not publish a notice on success', async () => {
+    const cooldown = createSourceCooldown();
+    await cooldown.record(FT, Error('HTTP 403'));
+    const progress = createArticleProgress();
+    await withArticleFetchLane('p0', async () => {
+        const { getCurrentArticleFetchLaneContext } = await import('../src/articles/fetch-lanes.js');
+        const context = getCurrentArticleFetchLaneContext();
+        context.remoteVerificationSupported = true;
+        const response = { json: value => value };
+        createVerificationNoticeMiddleware(progress.updateArticleFetchProgress)({}, response, () => {});
+        const payload = await cooldown.run(FT, () => ({ content: 'Foreground article' }), context);
+        assert.equal(progress.articleFetchProgress.has('bypassed'), false);
+        assert.equal(Object.hasOwn(response.json(payload), 'publisherVerification'), false);
+    }, { requestId: 'bypassed' });
 });
