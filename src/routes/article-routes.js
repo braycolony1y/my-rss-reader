@@ -19,7 +19,7 @@ import sourceRegistry from '../sources/index.js';
 import { isGoogleNewsArticleUrl } from '../articles/search-destination.js';
 import { enhanceArticleResultForSource, assertArticleResultAcceptedBySource } from '../articles/source-results.js';
 import { cleanArticleMarkup, isUsableArticlePage } from '../articles/markup.js';
-import { articleFetchLaneMiddleware, getCurrentArticleFetchLaneContext, withArticleFetchLane } from '../articles/fetch-lanes.js';
+import { articleFetchLaneMiddleware, getCurrentArticleFetchLaneContext, isLiveArticleRequest, withArticleFetchLane } from '../articles/fetch-lanes.js';
 
 export function registerArticleRoutes({
     app,
@@ -40,7 +40,6 @@ export function registerArticleRoutes({
     finishArticleFetchProgress,
     buildDeletedSourceResponse,
     getCachedArticle,
-    shouldRevalidateUnderfilledVozPage,
     getArticleFetchPreferences,
     cacheArticleResult,
     deletedVozThreads,
@@ -313,7 +312,7 @@ export function registerArticleRoutes({
             if (requestedStrategy && requestedStrategy !== 'refresh' && !(requestedStrategy in ARTICLE_FETCH_BASE_POINTS)) {
                 return res.status(400).json({ error: 'Unknown fetch method' });
             }
-            const bypassCache = Boolean(req.query.bypassCache === 'true' || req.query.bypassCache === '1' || requestedStrategy || rejectedStrategy || excludedStrategies.size);
+            const bypassCache = Boolean(isLiveArticleRequest(req.query) || requestedStrategy || rejectedStrategy || excludedStrategies.size);
             // Bypass means skip the cache read, not destroy the last-known-good
             // value before the replacement has been fetched and validated.
 
@@ -321,6 +320,16 @@ export function registerArticleRoutes({
                 const cached = await observeArticleWork('cache.lookup', {}, () => getCachedArticle(key));
                 return isGoogleNewsArticleUrl(cached?.url) ? null : cached;
             };
+            const readVozLastKnownPage = async key => {
+                const lastKnown = await observeArticleWork('cache.lookup', {}, () => getLastKnownCachedArticle?.(key));
+                if (!lastKnown?.content || lastKnown.sourceDeleted || isUnsafeVozThreadPayload(key, lastKnown)) return null;
+                try {
+                    return assertArticleResultAcceptedBySource(key, lastKnown);
+                } catch {
+                    return null;
+                }
+            };
+            const readVozCache = async key => await readArticleCache(key) || readVozLastKnownPage(key);
             let cachedWrapper;
             let googleHints;
             const googleWrapper = isGoogleNewsArticleUrl(requestedUrl) ? url : null;
@@ -343,15 +352,32 @@ export function registerArticleRoutes({
 
             currentArticleTrace()?.alias(url);
             retargetPublisherFallbacks(url);
-            const verificationRecovery = await createReaderVerificationRecovery(url);
 
             if (!bypassCache) {
-                const resume = await getCachedVozResumePage(requestedUrl, req.query.resumePage, readArticleCache);
+                const vozThread = isVozThreadUrl(url);
+                const resume = await getCachedVozResumePage(requestedUrl, req.query.resumePage, readVozCache);
                 if (resume) {
                     url = resume.url;
                     currentArticleTrace()?.alias(url);
                 }
-                let directCached = resume?.cached || cachedWrapper || await readArticleCache(url);
+                let directCached = resume?.cached || cachedWrapper || await (vozThread ? readVozCache(url) : readArticleCache(url));
+                if (!directCached && vozThread) {
+                    const page = getVozThreadPageNumber(url);
+                    const baseUrl = normalizeStateUrl(url);
+                    const isPostLink = /\/post-\d+\/?(?:[?#]|$)/i.test(url);
+                    const candidates = page
+                        ? [buildVozThreadPageUrl(baseUrl, page, { preferQuery: true }), buildVozThreadPageUrl(baseUrl, page, { preferQuery: false })]
+                        : isPostLink ? [] : [baseUrl, baseUrl + '/'];
+                    for (const candidate of new Set(candidates)) {
+                        if (candidate === url) continue;
+                        directCached = await readVozCache(candidate);
+                        if (directCached) {
+                            url = candidate;
+                            currentArticleTrace()?.alias(url);
+                            break;
+                        }
+                    }
+                }
                 if (!directCached && googleWrapper && url !== googleWrapper) {
                     cachedWrapper = await readArticleCache(googleWrapper);
                     directCached = cachedWrapper;
@@ -359,17 +385,11 @@ export function registerArticleRoutes({
                 if (directCached) {
                     let hostname = '';
                     try { hostname = new URL(url).hostname.toLowerCase(); } catch (e) { }
-                    if ((hostname === 'voz.vn' || hostname.endsWith('.voz.vn'))
-                        && await shouldRevalidateUnderfilledVozPage(url, directCached)) {
-                        console.log(`[VOZ CACHE] Revalidating underfilled page ${url} before serving it.`);
-                        traceEvent('cache', { outcome: 'stale', reason: 'underfilled VOZ page' });
-                        directCached = null;
-                    }
                     const effectiveFeedUrl = requestedFeedUrl || directCached?.feedUrl || '';
                     const policy = await observeArticleWork('strategy.policy', {}, () => getArticleFetchPolicy(url, effectiveFeedUrl));
                     const availableStrategies = policy.availableStrategies;
                     const methodPreferences = await getArticleFetchPreferences(hostname);
-                    if (directCached && policy.hasStrictConfiguredMethods && !availableStrategies.includes(directCached.fetchStrategy)) {
+                    if (!vozThread && policy.hasStrictConfiguredMethods && !availableStrategies.includes(directCached.fetchStrategy)) {
                         // Preserve the old file as last-known-good, but do not
                         // serve a cache created through a method the user has now
                         // excluded for this source.
@@ -408,7 +428,8 @@ export function registerArticleRoutes({
                     );
                     prefetchNextVozPage(directCached, hostname, effectiveFeedUrl);
                     if (!cachedSourceIsDeleted && (hostname === 'voz.vn' || hostname.endsWith('.voz.vn'))) {
-                        withArticleFetchLane('p3', () => triggerVozCurrentPageBackgroundUpdate(url, directCached, effectiveFeedUrl));
+                        void withArticleFetchLane('p3', async () => triggerVozCurrentPageBackgroundUpdate(url, directCached, effectiveFeedUrl))
+                            .catch(error => console.warn('[VOZ BACKGROUND UPDATE ERROR]', url, error.message));
                     }
                     const prefetchQueue = (req.query.threadPage === '1' ? [] : await triggerNextFiveArticlesPrefetch(url, false, prefetchTargets));
                     return res.json({
@@ -432,6 +453,7 @@ export function registerArticleRoutes({
 
             traceEvent('cache', { outcome: bypassCache ? 'bypass' : 'miss' });
             if (!googleWrapper) url = normalizeArticleSourceUrl(requestedUrl);
+            const verificationRecovery = await createReaderVerificationRecovery(url);
             let hostname = '';
             try { hostname = new URL(url).hostname.toLowerCase(); } catch (e) { }
             if (rejectedStrategy && rejectedStrategy in ARTICLE_FETCH_BASE_POINTS) {
@@ -619,10 +641,14 @@ export function registerArticleRoutes({
                         finishArticleFetchProgress(requestId, error.message, { method: strategy });
                         return res.status(404).json({ url, error: error.message, code: error.code, ...error.page });
                     }
-                    if (laneContext.remoteVerificationSupported && error.code !== 'SOURCE_COOLDOWN' && isPublisherVerification(error)) {
-                        const origin = verificationTarget(url)?.origin;
-                        if (!publisherVerificationRecords.recent(origin)) publisherVerificationRecords.record(url, strategy);
-                        laneContext.onVerification?.({ url, remoteEligible: true });
+                    if (error.code === 'SOURCE_COOLDOWN') {
+                        laneContext.onVerification?.({ url, source: error.source, retryAt: error.retryAt });
+                    } else if (isPublisherVerification(error)) {
+                        const remoteEligible = laneContext.remoteVerificationSupported;
+                        if (remoteEligible && !publisherVerificationRecords.recent(verificationTarget(url)?.origin)) {
+                            publisherVerificationRecords.record(url, strategy);
+                        }
+                        laneContext.onVerification?.({ url, remoteEligible });
                     }
                     await recordArticleFetchOutcome(hostname, strategy, false, error.message);
 
@@ -674,12 +700,8 @@ export function registerArticleRoutes({
                     let fallbackUrl = '';
 
                     for (const candidate of [...new Set(fallbackCandidates)]) {
-                        const cached = await getLastKnownCachedArticle(candidate);
-                        if (
-                            cached?.content
-                            && cached.sourceDeleted !== true
-                            && !isUnsafeVozThreadPayload(candidate, cached)
-                        ) {
+                        const cached = await readVozLastKnownPage(candidate);
+                        if (cached) {
                             fallback = cached;
                             fallbackUrl = candidate;
                             break;
@@ -709,7 +731,7 @@ export function registerArticleRoutes({
                         finishArticleFetchProgress(
                             requestId,
                             'Live VOZ fetch failed. Serving the last cached page.',
-                            { method: 'cache', cached: true }
+                            { method: 'cache', cached: true, failed: true }
                         );
 
                         return res.json({
@@ -820,6 +842,9 @@ export function registerArticleRoutes({
             result.prefetchQueue = (req.query.threadPage === '1' ? [] : await triggerNextFiveArticlesPrefetch(url, false, prefetchTargets));
             res.json(result);
         } catch (e) {
+            if (isPublisherVerification(e) || e.code === 'SOURCE_COOLDOWN') {
+                getCurrentArticleFetchLaneContext().onVerification?.({ url, source: e.source, retryAt: e.retryAt });
+            }
             finishArticleFetchProgress(requestId, 'Article loading failed.', { failed: true });
             res.json({ error: e.message, url });
         } finally {

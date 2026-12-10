@@ -8,6 +8,7 @@ const ReaderPublisherVerification = {
 
     applyProgress(component, result, requestId) {
         if (!component.articleOverlayOpen || component.overlayRequestId !== requestId) return;
+        if (component.overlayProgress?.publisherVerification?.backgroundVoz) return;
         if (result?.verificationCleared) {
             this.applyClearance(component, requestId);
             return;
@@ -28,6 +29,18 @@ const ReaderPublisherVerification = {
                 void this.loadRemoteStatus(component);
             }
         }
+    },
+
+    applyVozBackground(component, notice) {
+        if (component.remoteVerificationOpen) return;
+        component.overlayProgress = { ...component.overlayProgress, verificationCleared: false };
+        this.apply(component, { publisherVerification: { ...notice, backgroundVoz: true } });
+    },
+
+    clearVozBackground(component) {
+        if (!component.overlayProgress?.publisherVerification?.backgroundVoz) return;
+        component.overlayProgress = { ...component.overlayProgress, publisherVerification: null };
+        this.closeRemote(component, { forget: true });
     },
 
     async loadRemoteStatus(component) {
@@ -55,6 +68,7 @@ const ReaderPublisherVerification = {
         }
         request.connection?.abort();
         request.stopStatusPoll?.();
+        request.backgroundRequestId = notice.backgroundVoz ? notice.requestId : undefined;
         const connection = new AbortController();
         request.connection = connection;
         const current = () => request.connection === connection && component.overlayRequestId === requestId && component.articleOverlayOpen;
@@ -66,7 +80,7 @@ const ReaderPublisherVerification = {
             const response = await fetch('/api/remote-view/ticket', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ requestId, viewOnly: component.remoteVerificationViewOnly, url: notice.url }),
+                body: JSON.stringify({ requestId: notice.requestId || requestId, viewOnly: component.remoteVerificationViewOnly, url: notice.url }),
                 signal: connection.signal
             });
             if (!current()) return;
@@ -132,7 +146,7 @@ const ReaderPublisherVerification = {
                 const status = response.ok ? await response.json() : null;
                 if (poll.signal.aborted || request.connection !== connection) return;
                 if (status?.session?.active === false) stop();
-                if (status?.verificationCleared) this.applyClearance(component, request.requestId);
+                if (status?.verificationCleared) this.applyClearance(component, request.requestId, request.backgroundRequestId);
             } catch {
                 // The next poll can recover from a transient connection error.
             } finally {
@@ -164,7 +178,7 @@ const ReaderPublisherVerification = {
             const verificationId = request.verificationId;
             request.verificationId = null;
             if (verificationId && !cleared) {
-                void this.confirmRemoteClose(component, request.requestId, verificationId);
+                void this.confirmRemoteClose(component, request.requestId, verificationId, request.backgroundRequestId);
             }
         }
         component.remoteVerificationOpen = false;
@@ -177,14 +191,14 @@ const ReaderPublisherVerification = {
         }
     },
 
-    async confirmRemoteClose(component, requestId, verificationId) {
+    async confirmRemoteClose(component, requestId, verificationId, backgroundRequestId) {
         try {
             const response = await fetch('/api/remote-view/close', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ verificationId })
             });
-            if (response.ok && (await response.json()).verificationCleared) this.applyClearance(component, requestId);
+            if (response.ok && (await response.json()).verificationCleared) this.applyClearance(component, requestId, backgroundRequestId);
         } catch {
             // The server also checks the tab when the socket disconnects.
         }
@@ -208,8 +222,14 @@ const ReaderPublisherVerification = {
         void this.openRemote(component);
     },
 
-    applyClearance(component, requestId) {
+    applyClearance(component, requestId, backgroundRequestId) {
         if (!component.articleOverlayOpen || component.overlayRequestId !== requestId) return;
+        if (backgroundRequestId) {
+            if (component.overlayProgress?.publisherVerification?.requestId !== backgroundRequestId) return;
+            component.overlayProgress = { ...component.overlayProgress, publisherVerification: null };
+            this.closeRemote(component, { forget: true, cleared: true });
+            return this.retryVozBackground(component);
+        }
         component.overlayProgress = { ...component.overlayProgress, verificationCleared: true,
             publisherVerification: null, requiresHumanVerification: false };
         this.closeRemote(component, { forget: true, cleared: true });
@@ -234,8 +254,14 @@ const ReaderPublisherVerification = {
 
     retry(component, options = {}) {
         if (!component.overlayArticle || component.isLoadingOverlay || component.overlayTryingMethod) return;
+        if (component.overlayProgress?.publisherVerification?.backgroundVoz) return this.retryVozBackground(component);
         component.articleContentCache?.delete(component.articleReaderUrl(component.overlayArticle));
         component.openArticleOverlay({ ...component.overlayArticle, isCached: false }, { bypassCache: true, ...options });
+    },
+
+    retryVozBackground(component) {
+        const url = component.articleReaderUrl(component.overlayArticle);
+        return component.checkVozNewPostsInBackground(url, component.overlayArticle.feedUrl || '');
     }
 };
 window.ReaderPublisherVerification = ReaderPublisherVerification;

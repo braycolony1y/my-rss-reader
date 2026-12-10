@@ -531,7 +531,6 @@ export async function createApplication({ isMainModule = false, warmFeedViews = 
         finishArticleFetchProgress: progress.finishArticleFetchProgress,
         buildDeletedSourceResponse: archives.buildDeletedSourceResponse,
         getCachedArticle: cache.getCachedArticle,
-        shouldRevalidateUnderfilledVozPage: archives.shouldRevalidateUnderfilledVozPage,
         getArticleFetchPreferences: policy.getArticleFetchPreferences,
         cacheArticleResult: cache.cacheArticleResult,
         deletedVozThreads: archives.deletedVozThreads,

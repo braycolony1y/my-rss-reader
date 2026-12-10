@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createBoardCache } from '../src/board/cache-service.js';
 import { canonicalIdentity } from '../src/board/thread-model.js';
 import { addMemoryBoardLedger } from './helpers/memory-board-ledger.js';
@@ -56,18 +57,43 @@ test('unchanged feed does one tail check, remains paused across ticks; changed f
     assert.ok((await service.archive(url)).posts['30']);
 });
 
-test('opening an idle archive verifies the tail and returns newly captured posts', async t => {
+test('concurrent idle archive opens return saved content while a single probe is stuck', { timeout: 5000 }, async t => {
     const { service, state, values } = await fixture(t);
-    state.fresh = true;
-    const payload = await service.articlePage(url);
-    assert.equal(payload.active_caching, true);
-    assert.equal(values.cacheMembers[id].stop_reason, null);
-    assert.ok((await service.archive(url)).posts['30']);
+    const probeStarted = Promise.withResolvers();
+    state.beforeFetch = () => {
+        probeStarted.resolve();
+        return new Promise(() => {});
+    };
+    const first = service.articlePage(url);
+    await probeStarted.promise;
+    const pages = await Promise.all([first, service.articlePage(url)]);
+    for (const page of pages) {
+        assert.equal(page.cached, true);
+        assert.equal(page.archive, true);
+        assert.equal(page.active_caching, false);
+        assert.match(page.content, /data-absolute-post-id="10"/);
+    }
+    assert.equal(state.calls.length, 1);
+    assert.equal(values.cacheMembers[id].stop_reason, 'verified_idle_24h');
 });
 
-test('reader checks coalesce and unchanged reads are throttled without enabling cron', async t => {
+test('opening an idle archive resumes it and captures new posts in the background', { timeout: 5000 }, async t => {
     const { service, state, values } = await fixture(t);
-    await Promise.all([service.articlePage(url), service.articlePage(url)]);
+    const releaseProbe = Promise.withResolvers();
+    t.after(() => releaseProbe.resolve());
+    state.beforeFetch = () => releaseProbe.promise;
+    state.fresh = true;
+    const payload = await service.articlePage(url);
+    assert.equal(payload.active_caching, false);
+    releaseProbe.resolve();
+    while (!(await service.archive(url))?.posts['30']) await delay(10, undefined, { signal: t.signal });
+    assert.equal(values.cacheMembers[id].active_caching, true);
+    assert.equal(values.cacheMembers[id].stop_reason, null);
+});
+
+test('unchanged checks are throttled without enabling cron', async t => {
+    const { service, state, values } = await fixture(t);
+    await service.observe([article]);
     await service.articlePage(url);
     await service.tick();
     assert.equal(state.calls.length, 2);
@@ -93,7 +119,7 @@ test('manual pause during verification wins; manual pause during scan retains it
     const { service, state, values } = await fixture(t);
     state.fresh = true;
     state.beforeFetch = async () => { state.beforeFetch = null; await service.setActive(url, false); };
-    await service.articlePage(url);
+    await service.observe([article]);
     assert.equal(values.cacheMembers[id].stop_reason, 'manual_pause');
     assert.equal(values.cacheMembers[id].active_caching, false);
     values.cacheMembers[id].active_caching = true;
@@ -106,11 +132,13 @@ test('manual pause during verification wins; manual pause during scan retains it
 test('failed or incomplete probes preserve pause and archived content', async t => {
     const { service, state, values, advance } = await fixture(t);
     state.fail = true;
+    await service.observe([article]);
     assert.ok(await service.articlePage(url));
     advance();
     state.fail = false;
     state.incomplete = true;
     state.fresh = true;
+    await service.observe([{ ...article, pubDate: '2026-10-04T12:05:00Z' }]);
     assert.ok(await service.articlePage(url));
     assert.equal(values.cacheMembers[id].stop_reason, 'verified_idle_24h');
     assert.equal(values.cacheMembers[id].active_caching, false);

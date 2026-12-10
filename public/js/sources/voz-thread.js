@@ -298,10 +298,11 @@ const ReaderSourcesVozThread = {
                     };
                 },
 
-                async probeVozLiveContinuationFromTail(url, feedUrl = '') {
+                async probeVozLiveContinuationFromTail(url, feedUrl = '', check = {}) {
                     if (!this.articleOverlayOpen || !this.overlayArticle || this.overlayArticle.sourceDeleted) return null;
 
                     const requestId = this.overlayRequestId;
+                    const isCurrent = check.isCurrent || (() => this.articleOverlayOpen && this.overlayRequestId === requestId);
                     const currentPage = Number(this.overlayPagination?.currentPage)
                         || this.vozThreadPageNumberFromUrl(url)
                         || 1;
@@ -309,8 +310,7 @@ const ReaderSourcesVozThread = {
                     if (!nextUrl || nextUrl === url) return null;
 
                     if (!this.vozTailProbeRequests) this.vozTailProbeRequests = new Map();
-                    const baseKey = this.vozThreadPageUrlFrom(url, 1);
-                    const key = `${baseKey}|${currentPage + 1}`;
+                    const key = `${requestId}|${check.generation || 0}|${nextUrl}`;
                     if (this.vozTailProbeRequests.has(key)) return this.vozTailProbeRequests.get(key);
 
                     const request = (async () => {
@@ -322,9 +322,9 @@ const ReaderSourcesVozThread = {
                             // liveContinuation=true MUST bypass both frontend and
                             // server caches. This request is the authoritative
                             // "does page N+1 exist live now?" probe.
-                            const data = await this.fetchThreadPage(nextUrl, feedUrl, false, true);
+                            const data = await this.fetchThreadPage(nextUrl, feedUrl, false, true, check.generation);
 
-                            if (!this.articleOverlayOpen || this.overlayRequestId !== requestId) return null;
+                            if (!isCurrent()) return null;
 
                             const returnedPage = Number(data?.pagination?.currentPage);
                             const postIds = content => [...String(content || '').matchAll(/data-absolute-post-id=["'](\d+)["']/g)].map(match => match[1]);
@@ -333,7 +333,7 @@ const ReaderSourcesVozThread = {
                             const hasNewPosts = currentIds.size > 0 && nextIds.some(id => !currentIds.has(id));
 
                             if (!data?.content || returnedPage !== currentPage + 1 || !hasNewPosts) {
-                                this.articleContentCache?.delete(nextUrl);
+                                if (data) this.articleContentCache?.delete(nextUrl);
                                 console.log(
                                     `[VOZ FRONTIER] No live continuation beyond page ${currentPage}`
                                 );
@@ -374,6 +374,7 @@ const ReaderSourcesVozThread = {
 
                             return data;
                         } catch (error) {
+                            check.onVerification?.(error);
                             console.warn(
                                 `[VOZ FRONTIER] Live page ${currentPage + 1} probe failed: ${error?.message || error}`
                             );
@@ -387,6 +388,17 @@ const ReaderSourcesVozThread = {
 
                 async checkVozNewPostsInBackground(url, feedUrl = '') {
                     const requestId = this.overlayRequestId;
+                    const overlayGeneration = ReaderOverlayLifecycle.generation(this);
+                    const generation = this.vozBackgroundCheckGeneration = (this.vozBackgroundCheckGeneration || 0) + 1;
+                    const isCurrent = () => this.articleOverlayOpen && this.overlayRequestId === requestId
+                        && ReaderOverlayLifecycle.generation(this) === overlayGeneration
+                        && this.vozBackgroundCheckGeneration === generation;
+                    let verificationRequired = false;
+                    const onVerification = error => {
+                        if (!error?.publisherVerification || !isCurrent()) return;
+                        verificationRequired = true;
+                        ReaderPublisherVerification.applyVozBackground(this, error.publisherVerification);
+                    };
                     const currentPageNum = Number(this.overlayPagination?.currentPage)
                         || this.vozThreadPageNumberFromUrl(url)
                         || 1;
@@ -395,7 +407,7 @@ const ReaderSourcesVozThread = {
                     // Start N+1 immediately. Do not wait for the current-page
                     // refresh: a 524/slow page N must never hide a live page N+1.
                     const nextProbe = Promise.resolve(
-                        this.probeVozLiveContinuationFromTail(currentLiveUrl, feedUrl)
+                        this.probeVozLiveContinuationFromTail(currentLiveUrl, feedUrl, { generation, isCurrent, onVerification })
                     );
 
                     const currentRefresh = (async () => {
@@ -404,14 +416,15 @@ const ReaderSourcesVozThread = {
                                 currentLiveUrl,
                                 feedUrl,
                                 false,
-                                true
+                                true,
+                                generation
                             );
 
                             if (!freshData || freshData.error) return null;
 
                             // Never let a background refresh for an old article
                             // write into the newly opened article.
-                            if (!this.articleOverlayOpen || this.overlayRequestId !== requestId) return null;
+                            if (!isCurrent()) return null;
 
                             const activeUrl =
                                 this.overlayArticle?.resolvedLink
@@ -577,6 +590,7 @@ const ReaderSourcesVozThread = {
 
                             return freshData;
                         } catch (error) {
+                            onVerification(error);
                             console.warn(
                                 `[VOZ FRONTIER] Current-page live refresh failed for page ${currentPageNum}: ${error?.message || error}`
                             );
@@ -588,6 +602,9 @@ const ReaderSourcesVozThread = {
                         currentRefresh,
                         nextProbe
                     ]);
+                    if (isCurrent() && !verificationRequired && results.some(result => result.value?.content)) {
+                        ReaderPublisherVerification.clearVozBackground(this);
+                    }
 
                     return results;
                 },
@@ -601,7 +618,7 @@ const ReaderSourcesVozThread = {
                         && returnedPage > 0 && returnedPage !== requestedPage;
                 },
 
-                fetchThreadPage(targetUrl, feedUrl = '', prefetch = false, liveContinuation = false) {
+                fetchThreadPage(targetUrl, feedUrl = '', prefetch = false, liveContinuation = false, generation = 0) {
                     if (!this.articleContentCache) this.articleContentCache = new Map();
                     const cached = this.articleContentCache.get(targetUrl);
                     const mismatchedCache = this.isMismatchedThreadPage(targetUrl, cached);
@@ -610,10 +627,11 @@ const ReaderSourcesVozThread = {
                     // Normal navigation/read-ahead is cache-first. A live frontier
                     // probe is the opposite: it MUST bypass the in-memory page too,
                     // otherwise a stale cached last page can masquerade as live.
-                    if (cached && !mismatchedCache && !liveContinuation) return Promise.resolve(cached);
+                    if (cached && !mismatchedCache && !liveContinuation) return Promise.resolve({ ...cached, cached: true });
 
                     if (!this.threadPageRequests) this.threadPageRequests = new Map();
-                    const requestKey = liveContinuation ? `live:${targetUrl}` : targetUrl;
+                    const overlayRequestId = this.overlayRequestId;
+                    const requestKey = liveContinuation ? `live:${overlayRequestId}:${generation}:${targetUrl}` : targetUrl;
                     if (this.threadPageRequests.has(requestKey)) return this.threadPageRequests.get(requestKey);
 
                     const request = (async () => {
@@ -628,7 +646,10 @@ const ReaderSourcesVozThread = {
                         if (prefetch && !liveContinuation) params.set('prefetch', '1');
                         if (mismatchedCache) params.set('bypassCache', 'true');
 
+                        let requestId;
                         if (liveContinuation) {
+                            requestId = 'voz-live-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+                            params.set('requestId', requestId);
                             params.set('bypassCache', 'true');
                             params.set('bypassBoardCache', '1');
                             params.set('frontier', '1');
@@ -647,30 +668,46 @@ const ReaderSourcesVozThread = {
                             const data = await res.json();
                             if (liveContinuation && data?.code === 'VOZ_PAGE_UNAVAILABLE') return null;
 
-                            if (liveContinuation && data?.liveRefreshFailed) {
-                                throw new Error(
-                                    data.liveRefreshError
-                                    || 'Live VOZ refresh failed; stale cache was returned'
+                            const staleLiveResult = liveContinuation && (data?.liveRefreshFailed || data?.cached);
+                            if (staleLiveResult || !res.ok || data?.error || !data?.content) {
+                                const error = new Error(
+                                    data?.liveRefreshError || data?.error || (staleLiveResult
+                                        ? 'Live VOZ refresh failed; stale cache was returned'
+                                        : 'Trang không tồn tại hoặc lỗi tải')
                                 );
-                            }
-
-                            if (!res.ok || data.error || !data.content) {
-                                throw new Error(
-                                    data.error || 'Trang không tồn tại hoặc lỗi tải'
-                                );
+                                if (liveContinuation && data?.publisherVerification) {
+                                    error.publisherVerification = { ...data.publisherVerification, requestId };
+                                }
+                                throw error;
                             }
                             if (this.isMismatchedThreadPage(targetUrl, data)) {
                                 throw new Error(`The source returned page ${data.pagination.currentPage} instead of the requested page. Please try again.`);
                             }
 
-                            this.articleContentCache.set(targetUrl, data);
-                            if (this.articleContentCache.size > 60) {
-                                this.articleContentCache.delete(
-                                    this.articleContentCache.keys().next().value
-                                );
+                            if (!generation || (this.overlayRequestId === overlayRequestId && this.vozBackgroundCheckGeneration === generation)) {
+                                this.articleContentCache.set(targetUrl, data);
+                                if (this.articleContentCache.size > 60) {
+                                    this.articleContentCache.delete(
+                                        this.articleContentCache.keys().next().value
+                                    );
+                                }
                             }
 
                             return data;
+                        } catch (error) {
+                            if (controller?.signal.aborted) {
+                                // A timed-out check may already have reported a challenge
+                                // before another fetch method held up its final response.
+                                try {
+                                    const progressUrl = '/api/article-content-progress?' + new URLSearchParams({ id: requestId, url: targetUrl });
+                                    const progress = await fetch(progressUrl, { signal: AbortSignal.timeout(3000) });
+                                    const data = progress.ok ? await progress.json() : null;
+                                    if (data?.publisherVerification) {
+                                        error.publisherVerification = { ...data.publisherVerification, requestId };
+                                    }
+                                } catch { /* Keep the original fetch error. */ }
+                            }
+                            throw error;
                         } finally {
                             if (timeout) clearTimeout(timeout);
                         }
@@ -760,8 +797,12 @@ const ReaderSourcesVozThread = {
 
                 async navigateToThreadPage(targetUrl, isResume = false) {
                     if (!targetUrl || this.isLoadingOverlay) return;
+                    if (this.overlayProgress?.publisherVerification || this.remoteVerificationOpen) {
+                        ReaderPublisherVerification.closeRemote(this, { forget: true });
+                    }
                     const requestId = 'thread-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
                     this.overlayRequestId = requestId;
+                    this.overlayProgress = { message: '' };
                     this.vozInitialThreadLoad = isResume;
                     this.vozResumePending = isResume;
                     this.vozResumePosition = null;

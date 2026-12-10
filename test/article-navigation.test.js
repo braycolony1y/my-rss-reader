@@ -49,6 +49,8 @@ function createReaderApp(hash = '#category/Forum') {
         sessionStorage: storage,
         URL,
         URLSearchParams,
+        AbortController,
+        AbortSignal,
         console,
         setTimeout(callback, delay, ...args) {
             const timer = setTimeout(callback, delay, ...args);
@@ -229,6 +231,128 @@ test('VOZ background refresh applies new-tab attributes without treating them as
     assert.equal(newLink.target, '_blank');
     assert.equal(newLink.rel, 'noopener noreferrer');
     assert.equal(writes.length, 1);
+});
+
+test('VOZ live verification leaves the saved page readable and rechecks in place after remote clearance', async t => {
+    const { app, context } = createReaderApp();
+    const url = 'https://voz.vn/t/thread.1303791';
+    const post = id => `<div class="voz-post" data-absolute-post-id="${id}">Post ${id}</div>`;
+    const { window } = new JSDOM(
+        `<div id="overlay-scroll-container"><div class="article-rendered-content">${post(1)}</div></div>`
+    );
+    t.after(() => window.close());
+    context.document = window.document;
+    context.DOMParser = window.DOMParser;
+    const notices = context.window.ReaderPublisherVerification;
+    app.articleOverlayOpen = true;
+    app.overlayRequestId = 'cached-thread';
+    app.overlayArticle = { link: url };
+    app.overlayContent = post(1);
+    app.overlayPagination = { currentPage: 1, nextUrl: null };
+    app.openArticleOverlay = () => assert.fail('Retry must keep the saved reader open');
+    app.hydrateTwitterEmbeds = () => {};
+    app.remoteVerificationAvailable = true;
+    const oldTail = Promise.withResolvers();
+    const noticeShown = Promise.withResolvers();
+    const apply = notices.applyVozBackground.bind(notices);
+    notices.applyVozBackground = (...args) => { apply(...args); noticeShown.resolve(); };
+    const attempts = [];
+    let cleared = false, ticket;
+    context.fetch = async (endpoint, options) => {
+        if (endpoint === '/api/remote-view/ticket') {
+            ticket = JSON.parse(options.body);
+            return { ok: false, status: 503, json: async () => ({ error: 'Test ticket response' }) };
+        }
+        const query = new URL(endpoint, 'https://reader.example').searchParams;
+        assert.equal(query.get('frontier'), '1');
+        assert.equal(query.get('bypassBoardCache'), '1');
+        assert.equal(query.get('bypassCache'), 'true');
+        attempts.push(query.get('requestId'));
+        if (query.get('url') !== url) {
+            return cleared ? { ok: false, json: async () => ({ code: 'VOZ_PAGE_UNAVAILABLE' }) } : oldTail.promise;
+        }
+        return { ok: true, json: async () => cleared
+            ? { content: post(1) + post(2), url, pagination: { currentPage: 1 } }
+            : { content: post(1), cached: true, liveRefreshFailed: true, publisherVerification: { url, remoteEligible: true } } };
+    };
+
+    const check = app.checkVozNewPostsInBackground(url);
+    await noticeShown.promise;
+    const notice = app.overlayProgress.publisherVerification;
+    assert.equal(notice.backgroundVoz, true);
+    assert.equal(app.overlayContent, post(1));
+    assert.equal(app.overlayError, null);
+    assert.equal(app.isLoadingOverlay, false);
+    await notices.openRemote(app);
+    assert.equal(ticket.requestId, notice.requestId);
+    assert.equal(ticket.url, url);
+    assert.notEqual(ticket.requestId, app.overlayRequestId);
+    cleared = true;
+    await notices.applyClearance(app, app.overlayRequestId, ticket.requestId);
+    assert.match(app.overlayContent, /Post 2/);
+    assert.equal(app.overlayProgress.publisherVerification, null);
+    assert.equal(new Set(attempts).size, 4, 'retry uses fresh requests even while the previous tail check is pending');
+
+    oldTail.resolve({ ok: false, json: async () => ({ error: 'Verification required', publisherVerification: { url } }) });
+    await check;
+    assert.equal(app.overlayProgress.publisherVerification, null);
+});
+
+test('VOZ verification from a failed tail probe stays scoped to the open page', async () => {
+    const { app, context } = createReaderApp();
+    const url = 'https://voz.vn/t/thread.1303791';
+    app.articleOverlayOpen = true;
+    app.overlayRequestId = 'first-page';
+    app.overlayArticle = { link: url };
+    app.overlayContent = '<div class="voz-post">Saved post</div>';
+    app.overlayPagination = { currentPage: 1 };
+    const data = { error: 'Verification required', publisherVerification: { url: url + '/page-2' } };
+    let gate;
+    context.fetch = async endpoint => {
+        const target = new URL(endpoint, 'https://reader.example').searchParams.get('url');
+        if (target === url) return { ok: false, json: async () => ({ error: 'Offline' }) };
+        await gate;
+        return { ok: false, json: async () => data };
+    };
+    await app.checkVozNewPostsInBackground(url);
+    assert.equal(app.overlayProgress.publisherVerification.url, data.publisherVerification.url);
+    assert.match(app.overlayContent, /Saved post/);
+
+    const release = Promise.withResolvers();
+    gate = release.promise;
+    const pending = app.checkVozNewPostsInBackground(url);
+    app.overlayRequestId = 'next-article';
+    app.overlayProgress = { message: 'Loading' };
+    release.resolve();
+    await pending;
+    assert.equal(app.overlayProgress.publisherVerification, undefined);
+});
+
+test('a timed-out VOZ live check can show verification already reported in progress', async () => {
+    const { app, context } = createReaderApp();
+    const url = 'https://voz.vn/t/thread.1303791';
+    app.articleOverlayOpen = true;
+    app.overlayRequestId = 'saved-thread';
+    app.overlayArticle = { link: url };
+    const timer = context.setTimeout;
+    context.setTimeout = (fn, ms) => timer(fn, ms === 35_000 ? 0 : ms);
+    let liveRequestId;
+    context.fetch = async (endpoint, { signal }) => {
+        const request = new URL(endpoint, 'https://reader.example');
+        if (request.pathname === '/api/article-content-progress') {
+            assert.equal(request.searchParams.get('id'), liveRequestId);
+            return { ok: true, json: async () => ({ publisherVerification: { url } }) };
+        }
+        if (request.searchParams.get('url') !== url) {
+            return { ok: false, json: async () => ({ code: 'VOZ_PAGE_UNAVAILABLE' }) };
+        }
+        liveRequestId = request.searchParams.get('requestId');
+        return new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+    };
+    await app.checkVozNewPostsInBackground(url);
+    assert.equal(app.overlayProgress.publisherVerification.requestId, liveRequestId);
 });
 
 test('article permalink appends one encoded source URL to the active category', () => {

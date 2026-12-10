@@ -383,10 +383,10 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
     let renderedBytes = 0;
     async function articlePage(url) {
         const id = canonicalIdentity(url);
-        let member = await getMember(id);
+        const member = await getMember(id);
+        const activeCaching = member?.active_caching === true;
         if (member?.in_cache && !member.active_caching && member.stop_reason === 'verified_idle_24h') {
-            await reactivation.check(id);
-            member = await getMember(id);
+            void reactivation.check(id).catch(error => console.warn('[CACHE IDLE CHECK]', id, error.message));
         }
         if (!member?.in_cache || member.archive_expired_at || archiveExpiry({ ...member, retention_protected: (await protectedIds()).has(id) }) <= now()) return null;
         const file = filename(id);
@@ -398,7 +398,7 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
         if (cached?.revision === revision) {
             renderedPages.delete(key);
             renderedPages.set(key, cached);
-            return { ...cached.payload, active_caching: member.active_caching === true };
+            return { ...cached.payload, active_caching: activeCaching };
         }
         const record = await read(id);
         if (!record || (!Object.keys(record.posts).length && !record.legacy_snapshots?.length)) return null;
@@ -421,7 +421,7 @@ export function createBoardCache({ env, fetchPage, writeJson, directory = './art
                 renderedPages.delete(oldest);
             }
         }
-        return { ...payload, active_caching: member.active_caching === true };
+        return { ...payload, active_caching: activeCaching };
     }
     const isCache = folder => String(folder).toLowerCase() === 'cache';
     const identity = article => { try { return canonicalIdentity(article); } catch { return null; } };

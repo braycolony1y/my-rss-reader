@@ -3,6 +3,7 @@ import { articleTraceMiddleware } from '../diagnostics/article-http.js';
 import { observeArticleWork, traceEvent } from '../diagnostics/article-trace.js';
 import { canonicalIdentity, meaningfulVersions } from '../board/thread-model.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { isLiveArticleRequest } from '../articles/fetch-lanes.js';
 import { publishAppEvent } from '../events.js';
 export function registerBoardCacheRoutes({ app, boardCache, articleTracer }) {
     app.post('/api/board-cache/view', async (req, res) => {
@@ -72,7 +73,7 @@ export function registerBoardCacheRoutes({ app, boardCache, articleTracer }) {
     });
 
     app.get('/api/article-content', authMiddleware, articleTraceMiddleware(articleTracer), async (req, res, next) => {
-        if (!req.query.url || req.query.bypassBoardCache === '1' || req.query.bypassBoardCache === 'true') return next();
+        if (!req.query.url || isLiveArticleRequest(req.query)) return next();
         try {
             // Retained history must not replace live content after leaving Cache.
             if (!await boardCache.managed(req.query.url)) return next();

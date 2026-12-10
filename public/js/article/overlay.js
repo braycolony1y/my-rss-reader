@@ -222,6 +222,7 @@ const ReaderArticleOverlay = {
                                     if (
                                         !this.articleOverlayOpen
                                         || this.overlayRequestId !== applyRequestId
+                                        || ReaderOverlayLifecycle.generation(this) !== applyGeneration
                                     ) {
                                         return;
                                     }

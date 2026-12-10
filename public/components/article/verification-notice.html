@@ -1,12 +1,14 @@
-                <div x-show="remoteVerificationOpen || (overlayProgress.publisherVerification && (isLoadingOverlay || overlayError || overlayTryingMethod || overlayMethodError))"
+                <div x-show="remoteVerificationOpen || (overlayProgress.publisherVerification && (overlayProgress.publisherVerification.backgroundVoz || isLoadingOverlay || overlayError || overlayTryingMethod || overlayMethodError))"
                     data-publisher-verification class="publisher-verification-notice">
                     <div role="alert">
-                        <strong>Security verification required</strong>
+                        <strong x-show="!overlayProgress.publisherVerification?.backgroundVoz">Security verification required</strong>
+                        <strong x-show="overlayProgress.publisherVerification?.backgroundVoz">Showing saved copy. VOZ needs verification to check for new posts.</strong>
                         <p>This site is asking for a security check. Tap “Solve it here” to complete it in the reader’s browser, or open the original article.</p>
                     </div>
                     <div class="publisher-verification-actions">
                         <a :href="overlayProgress.publisherVerification?.url || '#'" target="_blank" rel="noopener noreferrer">Open original article ↗</a>
-                        <button type="button" x-show="!isLoadingOverlay && !overlayTryingMethod" @click="ReaderPublisherVerification.retry($data)">Retry article</button>
+                        <button type="button" x-show="!isLoadingOverlay && !overlayTryingMethod" @click="ReaderPublisherVerification.retry($data)"
+                            x-text="overlayProgress.publisherVerification?.backgroundVoz ? 'Check for new posts' : 'Retry article'"></button>
                         <button type="button" x-show="overlayProgress.publisherVerification?.remoteEligible && remoteVerificationAvailable && !authLegacy && !remoteVerificationOpen"
                             @click="ReaderPublisherVerification.openRemote($data)">Solve it here</button>
                         <button type="button" x-show="overlayProgress.publisherVerification?.remoteEligible && remoteVerificationAvailable && authLegacy"

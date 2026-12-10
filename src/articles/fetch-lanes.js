@@ -104,6 +104,11 @@ export function classifyArticleFetchRequest(req) {
     return 'p0';
 }
 
+export function isLiveArticleRequest(query) {
+    return [query.bypassCache, query.bypassBoardCache, query.frontier]
+        .some(value => value === '1' || value === 'true');
+}
+
 export function articleFetchLaneMiddleware(req, res, next) {
     const lane = classifyArticleFetchRequest(req);
     const context = {

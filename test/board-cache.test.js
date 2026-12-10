@@ -498,6 +498,11 @@ test('ordinary reader skips retained archives outside Cache and serves paused Ca
     await handler({ query: { url } }, res, e => { throw e; });
     assert.equal(response.archive, true);
     assert.equal(response.active_caching, false);
+    for (const flag of ['bypassCache', 'bypassBoardCache', 'frontier']) {
+        await handler({ query: { url, [flag]: '1' } }, res, () => next++);
+    }
+    assert.equal(next, 4);
+    assert.equal(reads, 1);
 });
 
 test('stale folder snapshots cannot evict an auto-added thread or create a dismissal', async t => {
