@@ -63,6 +63,9 @@ export function createGoogleNewsResolver({
     const decoderPending = new Map();
     const backgroundPending = new Map();
     const HOUR_MS = 60 * 60 * 1000;
+    const BROWSER_BASE_BACKOFF_MS = 15 * 60 * 1000;
+    const BROWSER_MAX_BACKOFF_MS = 6 * HOUR_MS;
+    let browserBlockedUntil = 0, browserWallStreak = 0;
     const repairQueue = new Map();
     const repairedUrls = new Map();
 
@@ -183,7 +186,18 @@ export function createGoogleNewsResolver({
             const site = query.match(/(?:^|\s)site:([^\s)]+)/i)?.[1];
             if (site) candidates.unshift(site);
         } catch (e) { }
-        const iconDomain = String(hints.feedIcon || '').match(/\/ip3\/([^/]+)\.ico/i)?.[1];
+        // Publisher icons are DuckDuckGo ip3 links or, more often, Google s2
+        // favicon links carrying the publisher in their domain parameter.
+        const icon = String(hints.feedIcon || '');
+        let iconDomain = icon.match(/\/ip3\/([^/?#]+)\.ico/i)?.[1];
+        if (!iconDomain) {
+            try {
+                const iconUrl = new URL(icon);
+                if (/(^|\.)google\.com$/i.test(iconUrl.hostname) && iconUrl.pathname.startsWith('/s2/favicons')) {
+                    iconDomain = iconUrl.searchParams.get('domain') || iconUrl.searchParams.get('domain_url') || '';
+                }
+            } catch (e) { }
+        }
         if (iconDomain) candidates.push(iconDomain);
         for (const candidate of candidates) {
             let hostname = String(candidate || '').trim().toLowerCase().replace(/^www\./, '');
@@ -312,72 +326,109 @@ export function createGoogleNewsResolver({
         return work;
     }
 
-    function scheduleBackground(original, hints) {
-        const entry = googleNewsUrlCache.get(original);
-        if (isPermanent(entry) || now() < entry?.browserRetryAt ||
-            backgroundPending.has(original) || backgroundPending.size >= 16) return;
+    // Chrome reaches Google with its own cookies and is often not walled when
+    // the server's direct decoder is, so the browser steps keep their own,
+    // separate pause. Only a wall seen by the browser itself starts it.
+    function blockBrowser() {
+        if (now() >= browserBlockedUntil) browserWallStreak++;
+        const pause = Math.min(BROWSER_MAX_BACKOFF_MS, BROWSER_BASE_BACKOFF_MS * 2 ** Math.max(0, browserWallStreak - 1));
+        browserBlockedUntil = Math.max(browserBlockedUntil, now() + pause);
+    }
 
-        const job = { browserStarted: false, foregroundRetried: false };
+    function scheduleBackground(original, hints, { redirectFirst = false } = {}) {
+        const pending = backgroundPending.get(original);
+        if (pending) return pending;
+        const entry = googleNewsUrlCache.get(original);
+        if (isPermanent(entry) || now() < entry?.browserRetryAt || backgroundPending.size >= 16) return;
+
+        let finish;
+        const job = { browserStarted: false, foregroundRetried: false, done: new Promise(resolve => { finish = resolve; }) };
         backgroundPending.set(original, job);
         setImmediate(async () => {
             try {
+                // Undefined while the decoder pauses for a wall and nothing is
+                // cached yet; the search and browser steps still apply then.
                 const decoded = await decodeDestination(original, false);
-                if (!decoded) return;
-                const blocked = () => {
-                    const current = googleNewsUrlCache.get(original) || decoded;
-                    return isPermanent(current) || now() < current?.browserRetryAt || cachedDestination(current, hints);
-                };
+                const current = () => googleNewsUrlCache.get(original) || decoded;
+                const settled = () => isPermanent(current()) || cachedDestination(current(), hints);
+                const blocked = () => settled() || now() < current()?.browserRetryAt;
+                const browserReady = () => now() >= browserBlockedUntil;
                 if (blocked()) return;
                 const search = async task => {
                     try { return cleanGoogleNewsDestination(await task(hints)); }
                     catch { return ''; }
                 };
-                let guessed = await search(resolveGoogleNewsViaPublisherSearch);
-                if (blocked()) return;
-                if (guessed && matchesGoogleNewsPublisher(guessed, hints)) {
-                    saveSuccess(original, guessed, 'search');
-                    return;
-                }
+                const trySearch = async (task, stop) => {
+                    const guessed = await search(task);
+                    if (stop()) return true;
+                    if (guessed && matchesGoogleNewsPublisher(guessed, hints)) {
+                        saveSuccess(original, guessed, 'search');
+                        return true;
+                    }
+                    return false;
+                };
+                const redirect = async () => {
+                    job.browserStarted = true;
+                    let result;
+                    try { result = await browserRedirect(original); }
+                    catch (error) {
+                        result = { message: error.message, wall: error.code === 'GOOGLE_NEWS_WALL',
+                            status: error.status, retryAfter: error.retryAfter };
+                    }
+                    const proposed = typeof result === 'string' ? result : result?.url;
+                    const wall = googleNewsWallError(proposed, result?.status) || (result?.wall && result.message);
+                    if (wall) {
+                        networkDecoder.blockRequests?.(result?.retryAfter);
+                        blockBrowser();
+                    }
+                    if (blocked()) return;
+                    const destination = wall ? '' : cleanGoogleNewsDestination(proposed);
+                    if (destination) {
+                        browserWallStreak = 0;
+                        saveSuccess(original, destination, 'browser');
+                    } else if (!wall && (result?.permanentFailure || isRejectedGoogleNewsDestination(proposed))) {
+                        savePermanentFailure(original);
+                    } else {
+                        const previous = current();
+                        const browserAttempts = (previous?.browserAttempts || 0) + 1;
+                        saveResolution(original, {
+                            browserAttempts, browserRetryAt: now() + HOUR_MS * Math.min(48, 2 ** (browserAttempts - 1)),
+                            ...(wall && { decoderRetryAt: Math.max(previous?.decoderRetryAt || 0, networkDecoder.blockedUntil || 0) }),
+                            cachedAt: previous?.resolvedUrl ? previous.cachedAt : now(),
+                            error: wall || result?.message || 'Google News browser redirect did not resolve'
+                        });
+                    }
+                };
 
-                if (now() < networkDecoder.blockedUntil) return;
-                job.browserStarted = true;
-                guessed = await search(resolveGoogleNewsViaOpenCliSearch);
-                if (blocked()) return;
-                if (guessed && matchesGoogleNewsPublisher(guessed, hints)) {
-                    saveSuccess(original, guessed, 'search');
+                if (redirectFirst && browserReady()) {
+                    // Someone is waiting on this article: the exact browser
+                    // redirect is usually the fastest answer. Searches still
+                    // run afterwards if it did not settle the mapping.
+                    await redirect();
+                    if (settled() || await trySearch(resolveGoogleNewsViaPublisherSearch, settled)) return;
+                    if (browserReady()) await trySearch(resolveGoogleNewsViaOpenCliSearch, settled);
                     return;
                 }
-                let result;
-                try { result = await browserRedirect(original); }
-                catch (error) {
-                    result = { message: error.message, wall: error.code === 'GOOGLE_NEWS_WALL',
-                        status: error.status, retryAfter: error.retryAfter };
-                }
-                const proposed = typeof result === 'string' ? result : result?.url;
-                const wall = googleNewsWallError(proposed, result?.status) || (result?.wall && result.message);
-                if (wall) networkDecoder.blockRequests?.(result?.retryAfter);
-                if (blocked()) return;
-                const destination = wall ? '' : cleanGoogleNewsDestination(proposed);
-                if (destination) {
-                    saveSuccess(original, destination, 'browser');
-                } else if (!wall && (result?.permanentFailure || isRejectedGoogleNewsDestination(proposed))) {
-                    savePermanentFailure(original);
-                } else {
-                    const current = googleNewsUrlCache.get(original) || decoded;
-                    const browserAttempts = (current?.browserAttempts || 0) + 1;
-                    saveResolution(original, {
-                        browserAttempts, browserRetryAt: now() + HOUR_MS * Math.min(48, 2 ** (browserAttempts - 1)),
-                        ...(wall && { decoderRetryAt: Math.max(current?.decoderRetryAt || 0, networkDecoder.blockedUntil || 0) }),
-                        cachedAt: current?.resolvedUrl ? current.cachedAt : now(),
-                        error: wall || result?.message || 'Google News browser redirect did not resolve'
-                    });
-                }
+                if (await trySearch(resolveGoogleNewsViaPublisherSearch, blocked)) return;
+                if (!browserReady()) return;
+                job.browserStarted = true;
+                if (await trySearch(resolveGoogleNewsViaOpenCliSearch, blocked)) return;
+                if (!browserReady()) return;
+                await redirect();
             } catch (error) {
                 console.error('[GOOGLE NEWS] Background resolution failed:', error.message);
             } finally {
                 backgroundPending.delete(original);
+                finish();
             }
         });
+        return job;
+    }
+
+    async function waitForJob(job, ms) {
+        let timer;
+        await Promise.race([job.done, new Promise(resolve => { timer = setTimeout(resolve, ms); })]);
+        clearTimeout(timer);
     }
 
     async function resolveGoogleNewsUrl(sourceUrl, hints = {}, options = {}) {
@@ -403,8 +454,15 @@ export function createGoogleNewsResolver({
         if (retryDuringBrowser) job.foregroundRetried = true;
         const decoded = await decodeDestination(original, options.force || retryDuringBrowser);
         const resolved = cachedDestination(decoded, hints);
-        if (!resolved && !permanent && !options.decodersOnly) scheduleBackground(original, hints);
-        return resolved || original;
+        if (resolved || permanent || options.decodersOnly) return resolved || original;
+        const waitMs = Number(options.waitMs) || 0;
+        const background = scheduleBackground(original, hints, { redirectFirst: waitMs > 0 });
+        if (!background || waitMs <= 0) return original;
+        // An interactive reader would otherwise fetch the Google News shell
+        // page, which never holds the article.
+        options.onWait?.();
+        await waitForJob(background, waitMs);
+        return cachedDestination(googleNewsUrlCache.get(original), hints) || original;
     }
 
     async function resolveArticleSourceUrl(url, hints = {}) {
@@ -456,6 +514,7 @@ export function createGoogleNewsResolver({
         prefetchGoogleNewsCache,
         resolveArticleSourceUrl,
         get googleNewsUrlCache() { return googleNewsUrlCache; },
+        get browserBlockedUntil() { return browserBlockedUntil; },
         decodeGoogleNews,
         resolveSmartArticleDestinations
     };

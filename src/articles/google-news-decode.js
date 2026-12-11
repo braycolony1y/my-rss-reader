@@ -5,6 +5,8 @@ import { cleanUrl } from '../utils/article-utils.js';
 const googleHost = /(^|\.)google\.(?:com|[a-z]{2}|com\.[a-z]{2}|co\.[a-z]{2})$/;
 const nonArticleDomains = ['googleusercontent.com', 'gstatic.com', 'googleapis.com', 'googleweblight.com',
     'youtube.com', 'youtu.be', 'doubleclick.net', 'googlesyndication.com', 'googleadservices.com'];
+export const GOOGLE_NEWS_BASE_BACKOFF_MS = 2 * 60 * 1000;
+export const GOOGLE_NEWS_MAX_BACKOFF_MS = 6 * 60 * 60 * 1000;
 const hostname = url => url.hostname.toLowerCase().replace(/\.$/, '');
 const nonArticleHost = host => nonArticleDomains.some(domain => host === domain || host.endsWith('.' + domain));
 
@@ -108,11 +110,16 @@ export function createGoogleNewsDecoder({ fetchImpl = (...args) => fetch(...args
     timeoutMs = 10000, intervalMs = 700, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
     const limiter = createConcurrencyLimiter(1, { maxPending: 64 });
     const metadata = new Map();
-    let blockedUntil = 0, lastStart = -Infinity, sequence = 0;
+    let blockedUntil = 0, lastStart = -Infinity, sequence = 0, wallStreak = 0;
     let queue = [], flushing = false;
+    // Each wall met after the previous pause ended doubles the pause (2 min
+    // up to 6 h), so a persistent IP block is not renewed by a probe every
+    // two minutes. Several walls inside one pause (one batch reply) count once.
     function blockRequests(retryAfter) {
         const duration = /^\d+$/.test(retryAfter || '') ? Number(retryAfter) * 1000 : Date.parse(retryAfter || '') - now();
-        blockedUntil = Math.max(blockedUntil, now() + Math.max(120000, Number.isFinite(duration) ? duration : 0));
+        if (now() >= blockedUntil) wallStreak++;
+        const backoff = Math.min(GOOGLE_NEWS_MAX_BACKOFF_MS, GOOGLE_NEWS_BASE_BACKOFF_MS * 2 ** Math.max(0, wallStreak - 1));
+        blockedUntil = Math.max(blockedUntil, now() + Math.max(backoff, Number.isFinite(duration) ? duration : 0));
     }
     async function request(url, options = {}, checkRedirect = false) {
         return limiter.run(async () => {
@@ -147,7 +154,7 @@ export function createGoogleNewsDecoder({ fetchImpl = (...args) => fetch(...args
         const promise = (async () => {
             const page = await request('https://news.google.com/articles/' + id, {}, true);
             const destination = cleanGoogleNewsDestination(page.url);
-            if (destination) return { destination };
+            if (destination) { wallStreak = 0; return { destination }; }
             const attr = name => decodeHTMLEntities(page.text.match(new RegExp('\\s' + name + '=["\']([^"\']+)["\']', 'i'))?.[1] || '');
             const timestamp = attr('data-n-a-ts'), signature = attr('data-n-a-sg');
             if (!/^\d+$/.test(timestamp) || !signature) throw Error('Google News destination metadata unavailable');
@@ -177,7 +184,11 @@ export function createGoogleNewsDecoder({ fetchImpl = (...args) => fetch(...args
                     if (wall) {
                         blockRequests();
                         found.set(tag, { status: false, message: wall });
-                    } else if (destination) found.set(tag, { status: true, decoded_url: destination });
+                    } else if (destination) {
+                        // Only a real decode proves Google stopped walling us.
+                        wallStreak = 0;
+                        found.set(tag, { status: true, decoded_url: destination });
+                    }
                     else if (isRejectedGoogleNewsDestination(data[1])) found.set(tag, { status: false, permanentFailure: true });
                 } catch { }
             } else for (const child of node) visit(child);
@@ -232,5 +243,5 @@ export function createGoogleNewsDecoder({ fetchImpl = (...args) => fetch(...args
         });
     }
     return { decode, decodeBatch: urls => Promise.all(urls.map(async source_url => ({ ...await decode(source_url), source_url }))),
-        blockRequests, get blockedUntil() { return blockedUntil; } };
+        blockRequests, get blockedUntil() { return blockedUntil; }, get wallStreak() { return wallStreak; } };
 }

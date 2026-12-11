@@ -413,7 +413,7 @@ test('Google News cards fetch and route to the resolved publisher while keeping 
     assert.match(script, /this\.updateArticleRoute\(this\.overlayArticle, true\)/);
     assert.match(script, /this\.markAsReadExplicit\(article\);\s*this\.recordRecentlyRead\(article\.link\)/);
     assert.match(server, /const search = async task => \{\s*try \{ return cleanGoogleNewsDestination\(await task\(hints\)\);/);
-    assert.match(server, /await search\(resolveGoogleNewsViaOpenCliSearch\)/);
+    assert.match(server, /await trySearch\(resolveGoogleNewsViaOpenCliSearch, /);
     assert.match(server, /'duckduckgo', 'search', query/);
 });
 

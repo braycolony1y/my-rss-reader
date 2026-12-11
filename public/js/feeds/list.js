@@ -122,6 +122,7 @@ const ReaderFeedsList = {
                             feedTitle: article.feedTitle || '',
                             feedUrl: article.feedUrl || '',
                             feedIcon: article.feedIcon || '',
+                            domain: article.domain || '',
                             prefetch: '1',
                             _t: Date.now().toString()
                         }).toString()).then(data => {

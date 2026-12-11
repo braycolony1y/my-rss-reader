@@ -21,6 +21,9 @@ import { enhanceArticleResultForSource, assertArticleResultAcceptedBySource } fr
 import { cleanArticleMarkup, isUsableArticlePage } from '../articles/markup.js';
 import { articleFetchLaneMiddleware, getCurrentArticleFetchLaneContext, isLiveArticleRequest, withArticleFetchLane } from '../articles/fetch-lanes.js';
 
+// Long enough for one Chrome redirect (about 18 s) plus its tab setup.
+const GOOGLE_NEWS_INTERACTIVE_WAIT_MS = 30_000;
+
 export function registerArticleRoutes({
     app,
     getArticleFetchPolicy,
@@ -345,8 +348,16 @@ export function registerArticleRoutes({
                     () => resolveGoogleNewsUrl(requestedUrl, googleHints, { cacheOnly: true }));
                 if (isGoogleNewsArticleUrl(url)) {
                     if (!bypassCache) cachedWrapper = await readArticleCache(url);
+                    // Someone with the reader open waits for the browser
+                    // fallback instead of getting Google News's empty shell page.
+                    const interactive = Boolean(requestId) && req.query.interactive === '1';
                     if (!cachedWrapper) url = await observeArticleWork('url.resolve', { source: 'Google News' },
-                        () => resolveGoogleNewsUrl(requestedUrl, googleHints, { force: bypassCache }));
+                        () => resolveGoogleNewsUrl(requestedUrl, googleHints, {
+                            force: bypassCache,
+                            waitMs: interactive ? GOOGLE_NEWS_INTERACTIVE_WAIT_MS : 0,
+                            onWait: () => updateArticleFetchProgress(requestId, 'starting',
+                                'Google News did not give the publisher link directly; finding it through the browser…')
+                        }));
                 }
             }
 

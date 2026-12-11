@@ -68,6 +68,7 @@ const ReaderArticlePrefetch = {
                                 feedTitle: art.feedTitle || '',
                                 feedUrl: art.feedUrl || '',
                                 feedIcon: art.feedIcon || '',
+                                domain: art.domain || '',
                                 prefetch: '1',
                                 _t: Date.now().toString()
                             });

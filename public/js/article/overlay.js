@@ -353,7 +353,8 @@ const ReaderArticleOverlay = {
                             description: String(this.overlayArticle.content || '').slice(0, 1200),
                             feedTitle: this.overlayArticle.feedTitle || '',
                             feedUrl: this.overlayArticle.feedUrl || '',
-                            feedIcon: this.overlayArticle.feedIcon || ''
+                            feedIcon: this.overlayArticle.feedIcon || '',
+                            domain: this.overlayArticle.domain || ''
                         });
                         const response = await ReaderOverlayRequest.fetch(this, requestId, '/api/article-content?' + params.toString());
                         const data = await response.json();
@@ -689,7 +690,8 @@ const ReaderArticleOverlay = {
                             description: String(article.content || '').slice(0, 1200),
                             feedTitle: article.feedTitle || '',
                             feedUrl: article.feedUrl || '',
-                            feedIcon: article.feedIcon || ''
+                            feedIcon: article.feedIcon || '',
+                            domain: article.domain || ''
                         });
                         if (options.bypassCache) params.set('bypassCache', '1');
                         if (isVoz) params.set('threadPage', '1');
