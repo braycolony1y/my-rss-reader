@@ -96,17 +96,22 @@
             transition: opacity 0.15s ease;
         }
 
-        /* Reader open: the feed and sidebar underneath are static, dimmed by the
-           scrim and covered by the panel. Their backdrop filters and the 70px
-           card glow blur are otherwise re-evaluated under the panel on every
-           scrolled frame (measured 3x + 3x per-frame draw cost). */
-        html[data-reader-open] :is(main, aside),
-        html[data-reader-open] :is(main, aside) * {
+        /* Keep the feed in place behind the translucent dialogs. Pause motion
+           and remove the live glass passes, including generated decorations.
+           Match only the feed and sidebar, so modal scrolling and spinners run. */
+        html:is([data-reader-open], .ai-status-scroll-lock) body > :is(main, aside):not(#nested-glass),
+        html:is([data-reader-open], .ai-status-scroll-lock) body > :is(main, aside) *:not(#nested-glass),
+        html:is([data-reader-open], .ai-status-scroll-lock) body > :is(main, aside) *:not(#nested-glass)::before,
+        html:is([data-reader-open], .ai-status-scroll-lock) body > :is(main, aside) *:not(#nested-glass)::after {
+            animation-play-state: paused !important;
+            transition: none !important;
             -webkit-backdrop-filter: none !important;
             backdrop-filter: none !important;
         }
 
-        html[data-reader-open] .card-ambient {
+        /* The desktop card theme sets display:block !important on its 70px
+           glow. Suppress only that decorative copy, leaving the photo intact. */
+        html:is([data-reader-open], .ai-status-scroll-lock) #scroll-container .card-ambient:not(#nested-glass) {
             display: none !important;
         }
 
@@ -144,6 +149,26 @@
 
             .article-overlay-blur-strip[data-side="left"] { left: 0; }
             .article-overlay-blur-strip[data-side="right"] { right: 0; }
+        }
+
+        /* No backdrop-filter anywhere inside a full-screen modal. Chrome (seen on
+           158, macOS) intermittently drops the whole fixed modal for one
+           composited frame while its inner scroller is moving fast when the
+           modal contains backdrop-filter layers: panel, scrim and blur vanish
+           and the article list underneath flashes through. Every surface in
+           these modals is opaque or sits on a dimmed scrim, so the blur was
+           barely visible anyway. :not(#nested-glass) lifts specificity above
+           the theme glass rules that set backdrop-filter with !important. */
+        .article-overlay-root:not(#nested-glass),
+        .article-overlay-root *:not(#nested-glass),
+        .ai-status-overlay:not(#nested-glass),
+        .ai-status-overlay *:not(#nested-glass) {
+            -webkit-backdrop-filter: none !important;
+            backdrop-filter: none !important;
+        }
+
+        .article-overlay-blur-strip:not(#nested-glass) {
+            display: none !important;
         }
 
         /* Hide scrollbar for Chrome, Safari and Opera */

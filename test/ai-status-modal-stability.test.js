@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { readReaderHtml } from './helpers/reader-source.js';
 
-test('AI usage modal keeps a single <=16px backdrop-filter layer, isolated panel and scroll containment', () => {
+test('AI usage modal has no backdrop-filter layer, isolated panel and scroll containment', () => {
     const html = readReaderHtml();
 
     // Modal remains a direct child of <body>, outside <main> and any transformed ancestor.
@@ -13,10 +13,12 @@ test('AI usage modal keeps a single <=16px backdrop-filter layer, isolated panel
     const mainStart = html.indexOf('<main');
     assert.ok(bodyStart !== -1 && modalStart > bodyStart && modalStart < mainStart);
 
-    // Single backdrop-filter on overlay (<= 16px), disabled on modal panel and all descendants.
+    // No backdrop-filter on the overlay, the panel or any descendant: Chrome can drop the
+    // whole modal for a frame while its body scrolls when it holds one.
     assert.match(html, /\.theme-glass-light \.ai-status-overlay \.ai-status-modal \*\s*\{[^}]*backdrop-filter:\s*none !important;/);
-    assert.match(html, /\.theme-glass-light \.ai-status-overlay\s*\{[^}]*backdrop-filter:\s*blur\(16px\)/);
-    assert.match(html, /\.theme-glass \.ai-status-overlay\s*\{[^}]*backdrop-filter:\s*blur\(16px\)/);
+    assert.match(html, /\.theme-glass-light \.ai-status-overlay\s*\{[^}]*backdrop-filter:\s*none !important/);
+    assert.match(html, /\.theme-glass \.ai-status-overlay\s*\{[^}]*backdrop-filter:\s*none !important/);
+    assert.doesNotMatch(html, /ai-status-overlay[^"]*backdrop-blur/);
     assert.doesNotMatch(html, /\.ai-status-modal\s*\{[^}]*backdrop-filter:\s*blur\(/);
     assert.doesNotMatch(html, /\.ai-status-card[^{]*\{[^}]*backdrop-filter:\s*blur\(/);
 

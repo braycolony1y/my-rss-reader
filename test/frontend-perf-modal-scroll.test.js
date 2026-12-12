@@ -21,8 +21,23 @@ test('modal header and glass themes keep a single filter pass over the panel are
     assert.doesNotMatch(read('public/components/article/overlay-header.html'), /backdrop-blur-2xl/);
     const glass = read('public/styles/themes/surfaces.css');
     assert.doesNotMatch(glass, /\.theme-glass \.article-overlay-backdrop \{[^}]*blur\(12px\)/);
-    assert.match(glass, /\.theme-glass \.article-overlay-panel \{[^}]*blur\(23px\)/);
+    assert.doesNotMatch(glass, /\.theme-glass \.article-overlay-panel \{[^}]*blur\(/);
     assert.match(read('public/styles/themes/light-surfaces.css'), /\.theme-glass-light \.article-overlay-blur-strip \{\s*display: none !important;/);
+});
+
+test('full-screen modals contain no backdrop-filter, so Chrome cannot drop them for a frame while scrolling', () => {
+    const layout = read('public/styles/layout.css');
+    const rule = layout.match(/\.article-overlay-root:not\(#nested-glass\),[\s\S]*?\}/);
+    assert.ok(rule, 'modal backdrop-filter reset is missing');
+    for (const selector of ['.article-overlay-root *:not(#nested-glass)', '.ai-status-overlay:not(#nested-glass)', '.ai-status-overlay *:not(#nested-glass)']) {
+        assert.ok(rule[0].includes(selector), selector);
+    }
+    assert.match(rule[0], /backdrop-filter: none !important/);
+    assert.match(layout, /\.article-overlay-blur-strip:not\(#nested-glass\)\s*\{\s*display: none !important;/);
+    // Theme scrims must not re-add a blur that the reset would silently hide.
+    const aiStatus = read('public/styles/components/ai-status.css');
+    assert.doesNotMatch(aiStatus, /\.ai-status-overlay \{[^}]*backdrop-filter: blur/);
+    assert.doesNotMatch(read('public/components/modals/ai-status.html'), /ai-status-overlay[^"]*backdrop-blur/);
 });
 
 test('article content backdrop filters that cost a pass per scrolled frame stay disabled', () => {
@@ -44,29 +59,43 @@ test('hideTooltip is a no-op on scroll events when no tooltip is pending', () =>
     assert.ok(writes.includes('customTooltipOpen'));
 });
 
-test('feed backdrop filters and glow blurs are dropped while the reader is open', () => {
+test('reader and AI dialogs freeze background motion and filters while leaving the feed visible', () => {
     const layout = read('public/styles/layout.css');
-    assert.match(layout, /html\[data-reader-open\] :is\(main, aside\) \*\s*\{[^}]*backdrop-filter: none !important/);
-    assert.match(layout, /html\[data-reader-open\] \.card-ambient\s*\{\s*display: none !important/);
+    const open = 'html:is([data-reader-open], .ai-status-scroll-lock)';
+    const background = open + ' body > :is(main, aside)';
+    const rule = layout.split('}').find(block => block.includes(background));
+    assert.ok(rule, 'missing modal background rule');
+    for (const part of [':not(#nested-glass)', ' *:not(#nested-glass)', ' *:not(#nested-glass)::before', ' *:not(#nested-glass)::after']) {
+        assert.ok(rule.includes(background + part), 'missing feed selector ' + part);
+    }
+    assert.match(rule, /animation-play-state: paused !important/);
+    assert.match(rule, /transition: none !important/);
+    assert.match(rule, /backdrop-filter: none !important/);
+    assert.doesNotMatch(rule, /(?:display:\s*none|visibility:\s*hidden|opacity:\s*0)/);
+
+    const glow = layout.split('}').find(block => block.includes(open + ' #scroll-container .card-ambient'));
+    assert.ok(glow, 'missing background glow rule');
+    assert.match(glow, /display: none !important/);
 });
 
-test('the reader-open flag is set after the fade-in and cleared immediately on close', () => {
+test('the reader freezes the feed at open, through the exit transition and across a quick reopen', () => {
     const src = read('public/js/app/bootstrap.js');
-    const block = src.match(/let readerOpenTimer[\s\S]*?\n\s*\}\);\s*\n/)[0];
-    const attrs = new Map();
-    const timers = [];
-    const root = {setAttribute: (k, v) => attrs.set(k, v), removeAttribute: k => attrs.delete(k)};
-    const app = {articleOverlayOpen: false, $watch(key, fn) { this.cb = fn; }};
-    const run = new Function('app', 'document', 'setTimeout', 'clearTimeout', `const self = app; (function () { ${block.replace(/this\./g, 'self.')} }).call(self);`);
-    run(app, {documentElement: root}, fn => { timers.push(fn); return timers.length; }, () => {});
-    app.articleOverlayOpen = true;
-    app.cb(true);
-    assert.equal(attrs.has('data-reader-open'), false);
-    timers.shift()();
-    assert.equal(attrs.has('data-reader-open'), true);
-    app.articleOverlayOpen = false;
-    app.cb(false);
-    assert.equal(attrs.has('data-reader-open'), false);
+    const block = src.match(/this\.\$watch\('articleOverlayOpen[^']*',[\s\S]*?\n\s*\}\);/)[0];
+    const attrs = new Set();
+    let update;
+    vm.runInNewContext(block, {
+        document: {documentElement: {toggleAttribute(name, on) { on ? attrs.add(name) : attrs.delete(name); }}},
+        $watch(expression, callback) {
+            update = (articleOverlayOpen, articleOverlayClosing) =>
+                callback(vm.runInNewContext(expression, {articleOverlayOpen, articleOverlayClosing}));
+        }
+    });
+    for (const [open, closing, frozen] of [
+        [true, false, true], [false, true, true], [true, false, true], [false, false, false]
+    ]) {
+        update(open, closing);
+        assert.equal(attrs.has('data-reader-open'), frozen);
+    }
 });
 
 test('opaque cards and controls nested in the header/sidebar skip the per-frame backdrop pass', () => {

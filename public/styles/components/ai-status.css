@@ -1,5 +1,6 @@
-        /* AI status modal: single backdrop-filter layer, stable panel compositing,
-           and readable Liquid Glass surfaces without nested blur passes. */
+        /* AI status modal: no backdrop-filter at all (see layout.css: Chrome can
+           drop the whole modal for a frame while it scrolls), stable panel
+           compositing, and readable Liquid Glass surfaces. */
         html.ai-status-scroll-lock,
         html.ai-status-scroll-lock body {
             overflow: hidden !important;
@@ -7,6 +8,7 @@
         }
 
         .ai-status-overlay {
+            background-color: rgba(11, 16, 30, 0.76);
             overscroll-behavior: contain;
         }
 
@@ -38,8 +40,8 @@
 
         .theme-glass .ai-status-overlay {
             background: rgba(8, 12, 22, 0.76) !important;
-            backdrop-filter: blur(16px) saturate(160%) !important;
-            -webkit-backdrop-filter: blur(16px) saturate(160%) !important;
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
             border: none !important;
             box-shadow: none !important;
             transition: none !important;
@@ -77,9 +79,9 @@
             background:
                 radial-gradient(circle at 18% 12%, rgba(196, 181, 253, 0.24), transparent 38%),
                 radial-gradient(circle at 82% 86%, rgba(125, 211, 252, 0.22), transparent 42%),
-                rgba(226, 232, 240, 0.68) !important;
-            backdrop-filter: blur(16px) saturate(165%) !important;
-            -webkit-backdrop-filter: blur(16px) saturate(165%) !important;
+                rgba(226, 232, 240, 0.76) !important;
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
             border: none !important;
             box-shadow: none !important;
             transition: none !important;

@@ -51,19 +51,10 @@ const ReaderAppBootstrap = {
                     document.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') this.toggleSourceTime(event); });
                     this.$watch('isLoggedIn', () => this.loadCacheState());
                     this.$watch('overlayRequestId', requestId => ReaderPublisherVerification.requestChanged(this, requestId));
-                    // While the reader is open the feed behind it is static, dimmed and
-                    // mostly covered. Flag it so CSS can drop the per-frame backdrop
-                    // filters and glow blurs that would otherwise be re-evaluated under
-                    // the scrolling panel. The flag lands after the 300ms fade-in so the
-                    // transition itself is unchanged, and clears the moment it closes.
-                    let readerOpenTimer = 0;
-                    this.$watch('articleOverlayOpen', open => {
-                        clearTimeout(readerOpenTimer);
-                        const root = document.documentElement;
-                        if (!open) { root.removeAttribute('data-reader-open'); return; }
-                        readerOpenTimer = setTimeout(() => {
-                            if (this.articleOverlayOpen) root.setAttribute('data-reader-open', '');
-                        }, 350);
+                    // Freeze the feed before the first reader frame. Keep it still
+                    // until the panel and backdrop have finished their exit.
+                    this.$watch('articleOverlayOpen || articleOverlayClosing', active => {
+                        document.documentElement.toggleAttribute('data-reader-open', active);
                     });
                     setInterval(() => { if (!document.hidden) this.loadCacheState(); }, 60000);
                     this.installTooltipDismissListeners();

@@ -1,7 +1,7 @@
     <!-- AI provider status -->
     <div x-show="geminiStatusOpen" x-cloak x-effect="syncGeminiStatusScrollLock(geminiStatusOpen)"
         @keydown.escape.window="closeGeminiStatus()"
-        class="ai-status-overlay fixed inset-0 bg-[#0B101E]/90 backdrop-blur-sm z-[70] flex items-center justify-center p-4">
+        class="ai-status-overlay fixed inset-0 bg-[#0B101E]/90 z-[70] flex items-center justify-center p-4">
         <div class="ai-status-modal bg-[#111827] rounded-2xl max-w-5xl w-full border border-white/10 shadow-2xl overflow-hidden"
             @click.outside="closeGeminiStatus()">
             <div class="ai-status-header flex items-start justify-between gap-4 px-6 py-5 border-b border-white/10">
